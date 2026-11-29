@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Preview access</title>
+<main>
+  <h1>Preview access</h1>
+  <p id="status" role="status">Open the access link shared with you.</p>
+</main>
+<script>
+  async function enterPreview() {
+    const entryPath = "/_preview/enter";
+    if (location.pathname !== entryPath || !location.hash) return;
+    const token = location.hash.slice(1);
+    history.replaceState(null, "", entryPath);
+    const status = document.getElementById("status");
+    status.textContent = "Opening the preview…";
+    try {
+      if (token.length !== 43 || /[^A-Za-z0-9_-]/.test(token)) throw Error();
+      const response = await fetch(entryPath, {
+        method: "POST",
+        headers: { Authorization: "Bearer " + token },
+        mode: "same-origin",
+        redirect: "error"
+      });
+      if (response.status !== 204) throw Error();
+      location.replace("/");
+    } catch {
+      status.textContent = "This preview access link is invalid, expired, or unavailable.";
+    }
+  }
+  enterPreview();
+</script>
