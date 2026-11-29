@@ -9,6 +9,7 @@
 | `agents-kb-tools/` | כלי בסיס-הידע (`kb-build-agents`, `kb-wiki-index`, `kb-hygiene`…) |
 | `linux-gui/` | קונטיינר דפדפן (webtop+Chrome+playwright-cli) |
 | `android-unlock/` | הזנת תבנית/PIN/סיסמה למכשיר אנדרואיד מרוחק — TS/Bun, SSH או ADB, מסלול עץ-נגישות (קרדנציאל מביטוורדן או ישיר) |
+| [`bw-mcp/`](bw-mcp/README.md) | עטיפת Bitwarden CLI ופקודות לפתיחה ונעילה של סשן משותף עם MCP |
 | `ask/` | חיפוש מאוחד בכל מאגרי הידע, עם הקשר סביב המילה (`ask "מונח"`) |
 | `comms-index/` | אינדקס מקומי להודעות אישיות (ווטסאפ, SMS מארכיון על הטלפון) עבור `ask --comms` — מפורש בלבד |
 | `drive-coding-hooks/` | הוקים לסוכן שמפעיל סוכנים אחרים דרך drive-coding — בדיקת מצב ההרשאות של צאצא לפני שליחת פרומפט |

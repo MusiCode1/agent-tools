@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+
+set -uo pipefail
+
+runtime_dir="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/bitwarden-mcp"
+session_file="${runtime_dir}/session"
+
+if [[ -r "${session_file}" ]]; then
+  IFS= read -r BW_SESSION < "${session_file}"
+  export BW_SESSION
+fi
+
+if [[ "${1:-}" == "lock" || "${1:-}" == "logout" ]]; then
+  /usr/bin/bw "$@"
+  exit_code=$?
+
+  if [[ ${exit_code} -eq 0 ]]; then
+    rm -f -- "${session_file}"
+  fi
+
+  exit "${exit_code}"
+fi
+
+exec /usr/bin/bw "$@"
