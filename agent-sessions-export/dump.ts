@@ -110,9 +110,17 @@ const MSG_COLS = ["id", "content_hash", "session_id", "seq", "role", "model", "t
 const SESS_COLS = ["session_id", "machine", "cli", "project", "cwd", "title",
   "started_at", "ended_at", "model", "model_provider", "parent_session_id", "usage", "meta"];
 
+// 🛑 מסלול כפול לפי `since`, כמו הדפוס המוכח ב-sessions_sync.py:
+//   • since ≥ 0 (דלתא מצטברת): `updated_at > $s` — נכנס ל-idx_msg_upd, מהיר פי ~650
+//     (נמדד 0.01s מול 6.5s). שורות עם updated_at=NULL (היסטוריות) נופלות ממילא,
+//     בדיוק כמו ב-COALESCE, ⇒ אותן תוצאות בדיוק.
+//   • since < 0 (dump מלא): COALESCE כדי *לכלול* שורות NULL היסטוריות — אחרת הן
+//     מושמטות בשקט (האסון שעליו מזהירה ההערה על ה-`-1`).
+const msgWhere = since < 0 ? "COALESCE(updated_at, 0) > $s" : "updated_at > $s";
+const msgOrder = since < 0 ? "COALESCE(updated_at,0), rowid" : "updated_at, rowid";
 const msgs = db.query(
   `SELECT ${MSG_COLS.join(",")} FROM messages
-    WHERE COALESCE(updated_at, 0) > $s ORDER BY COALESCE(updated_at,0), rowid`,
+    WHERE ${msgWhere} ORDER BY ${msgOrder}`,
 ).all({ $s: since }) as Record<string, unknown>[];
 // סשנים של אותן הודעות — כדי שהדלתא תהיה בת-החלה בפני עצמה
 const sessIds = [...new Set(msgs.map((m) => String(m.session_id)))];
