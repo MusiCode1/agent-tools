@@ -23,9 +23,17 @@ bun export.ts --apply
 # 🛑 הדלתא נכתבת לריפו **אחד** — היא של ה-DB כולו, לא פר-ריפו. היעד הוא
 #    הריפו הראשון שקיים מהרשימה, כדי שלא ייווצרו עותקים כפולים.
 echo "=== [2/3] דלתא SQL"
-for R in "$ROOTS/agent-sessions" "$ROOTS/tzlev-agent-sessions"; do
-  if [ -d "$R/.git" ]; then bun dump.ts --dir "$R/dumps"; echo "  דלתא → $R/dumps"; break; fi
-done
+case "${SESSIONS_DB_URL:-}" in
+  ""|file:*)
+    for R in "$ROOTS/agent-sessions" "$ROOTS/tzlev-agent-sessions"; do
+      if [ -d "$R/.git" ]; then bun dump.ts --dir "$R/dumps"; echo "  דלתא → $R/dumps"; break; fi
+    done
+    ;;
+  *)
+    # The central database spans archives. Its dumps go to the central backup job.
+    echo "  גיבוי המסד המרכזי מנוהל בנפרד."
+    ;;
+esac
 
 echo "=== [3/3] קימוט ודחיפה"
 for R in "$ROOTS/agent-sessions" "$ROOTS/tzlev-agent-sessions" "$ROOTS/agent-sessions-personal"; do

@@ -368,6 +368,13 @@ def main(argv=None):
         elif a.cmd == "serve":
             serve()
         else:
+            url = os.environ.get("SESSIONS_DB_URL", "")
+            if url and not url.startswith("file:"):
+                if not a.peer or len(a.peer) != 1:
+                    raise SyncError("central mode requires exactly one --peer (the mission13 pull)")
+                return subprocess.run([os.environ.get("BUN", "bun"),
+                                       str(Path(__file__).resolve().with_name("pull.ts")),
+                                       "--peer", a.peer[0]], check=False).returncode
             print(json.dumps(run(a.peer), ensure_ascii=False))
         return 0
     except (SyncError, sqlite3.Error, OSError, ValueError, KeyError) as exc:

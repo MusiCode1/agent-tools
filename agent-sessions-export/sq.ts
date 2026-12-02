@@ -16,12 +16,10 @@
  * 🔑 הטוקנייזר הוא trigram ⇒ תת-מחרוזת. 'שעות' מוצא גם 'בשעות'
  *    (מה ש-unicode61 ו-cass מפספסים). מינימום 3 תווים בשאילתה.
  */
-import { Database } from "bun:sqlite";
-import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
-import { homedir } from "node:os";
+import type { InValue, Row } from "@libsql/client";
+import { dbTarget, openReadIndex } from "./connection";
+import { existsSync } from "node:fs";
 
-const HOME = homedir();
 const argv = process.argv.slice(2);
 const flag = (k: string, d?: string) => {
   const i = argv.findIndex((a) => a === `--${k}` || a.startsWith(`--${k}=`));
@@ -36,32 +34,24 @@ const query = argv.filter((a) => !a.startsWith("--")).filter((a, i, arr) => {
   return !(prev && prev.startsWith("--") && !prev.includes("="));
 }).join(" ").trim();
 
-/** נתיב ה-DB: דגל → env → config.db_path → ברירת-מחדל. זהה ל-export.ts. */
-function cfgDbPath(): string | undefined {
-  try {
-    const c = JSON.parse(readFileSync(join(HOME, ".config", "agent-sessions", "config.json"), "utf8"));
-    return typeof c.db_path === "string" ? c.db_path : undefined;
-  } catch { return undefined; }
-}
-const DB = flag("db") ?? process.env.AGENT_SESSIONS_DB ?? cfgDbPath()
-  ?? join(HOME, ".cache", "agent-sessions", "sessions.db");
-if (!existsSync(DB)) {
-  console.error(`✗ אין DB ב-${DB}\n  לבנייה: bun export.ts --rebuild-db && bun export.ts --db-backfill --apply`);
+const target = dbTarget(flag("db"));
+if (target.path !== undefined && !existsSync(target.path)) {
+  console.error(`✗ אין DB ב-${target.path}\n  לבנייה: bun export.ts --rebuild-db && bun export.ts --db-backfill --apply`);
   process.exit(1);
 }
-const db = new Database(DB, { readonly: true });
+const db = await openReadIndex(target);
 const JSONOUT = has("json");
-const fmt = (ms: number | null) =>
-  ms ? new Date(ms + 3 * 3600_000).toISOString().replace("T", " ").slice(0, 16) : "?";
+const fmt = (ms: InValue) =>
+  ms ? new Date(Number(ms) + 3 * 3600_000).toISOString().replace("T", " ").slice(0, 16) : "?";
 
 // ───── stats ─────
 if (has("stats")) {
-  const m = db.query("select count(*) n from messages").get() as any;
-  const s = db.query("select count(*) n from sessions").get() as any;
-  const clis = db.query("select cli, count(*) n from sessions group by cli order by n desc").all() as any[];
-  const span = db.query("select min(started_at) a, max(started_at) b from sessions").get() as any;
+  const m = (await db.execute("select count(*) n from messages")).rows[0];
+  const s = (await db.execute("select count(*) n from sessions")).rows[0];
+  const clis = (await db.execute("select cli, count(*) n from sessions group by cli order by n desc")).rows;
+  const span = (await db.execute("select min(started_at) a, max(started_at) b from sessions")).rows[0];
   if (JSONOUT) { console.log(JSON.stringify({ messages: m.n, sessions: s.n, clis, span })); process.exit(0); }
-  console.log(`${m.n.toLocaleString("he-IL")} הודעות · ${s.n.toLocaleString("he-IL")} סשנים`);
+  console.log(`${Number(m.n).toLocaleString("he-IL")} הודעות · ${Number(s.n).toLocaleString("he-IL")} סשנים`);
   console.log(`טווח: ${fmt(span.a)} → ${fmt(span.b)}`);
   for (const c of clis) console.log(`  ${String(c.cli).padEnd(16)} ${c.n}`);
   process.exit(0);
@@ -70,11 +60,19 @@ if (has("stats")) {
 // ───── הצגת סשן ─────
 const sid = flag("session");
 if (sid) {
-  const s = db.query("select * from sessions where session_id = $i").get({ $i: sid }) as any;
+  const s = (await db.execute({ sql: "select * from sessions where session_id = ?", args: [sid] })).rows[0];
   if (!s) { console.error(`✗ אין סשן ${sid}`); process.exit(1); }
-  const msgs = db.query(
-    "select role, model, ts, text from messages where session_id = $i order by seq",
-  ).all({ $i: sid }) as any[];
+  const sql = "select role, model, ts, text from messages where session_id = ? order by seq, rowid";
+  let msgs: Row[] = [];
+  if (target.path !== undefined) msgs = (await db.execute({ sql, args: [sid] })).rows;
+  else {
+    const pageSize = 200;
+    for (let offset = 0; ; offset += pageSize) {
+      const { rows } = await db.execute({ sql: sql + " limit ? offset ?", args: [sid, pageSize, offset] });
+      msgs.push(...rows);
+      if (rows.length < pageSize) break;
+    }
+  }
   if (JSONOUT) { console.log(JSON.stringify({ session: s, messages: msgs })); process.exit(0); }
   console.log(`# ${s.title ?? "(ללא כותרת)"}`);
   console.log(`${s.cli} · ${s.project} · ${fmt(s.started_at)} · ${s.cwd ?? "?"}`);
@@ -93,7 +91,7 @@ if (!query) {
   process.exit(2);
 }
 const where: string[] = ["messages_fts match $q"];
-const params: Record<string, unknown> = { $q: query };
+const params: Record<string, InValue> = { $q: query };
 for (const [k, col] of [["role", "m.role"], ["cli", "s.cli"]] as const) {
   const v = flag(k); if (v) { where.push(`${col} = $${k}`); params[`$${k}`] = v; }
 }
@@ -103,20 +101,22 @@ const since = flag("since");
 if (since) { where.push("m.ts >= $since"); params.$since = Date.parse(since + "T00:00:00+03:00"); }
 const limit = Number(flag("limit", "10"));
 
-const rows = db.query(
-  `SELECT m.ts, m.role, m.model, m.session_id, s.cli, s.project, s.cwd, s.title,
+const rows = (await db.execute({
+  sql: `SELECT m.ts, m.role, m.model, m.session_id, s.cli, s.project, s.cwd, s.title,
           snippet(messages_fts, 0, '[', ']', '…', 18) AS snip
      FROM messages_fts f
      JOIN messages m ON m.rowid = f.rowid
      JOIN sessions s ON s.session_id = m.session_id
     WHERE ${where.join(" AND ")}
-    ORDER BY m.ts DESC LIMIT ${limit}`,
-).all(params) as any[];
+    ORDER BY m.ts DESC LIMIT $limit`,
+  args: { ...params, $limit: limit },
+})).rows;
 
-const total = (db.query(
-  `SELECT count(*) n FROM messages_fts f JOIN messages m ON m.rowid=f.rowid
+const total = Number((await db.execute({
+  sql: `SELECT count(*) n FROM messages_fts f JOIN messages m ON m.rowid=f.rowid
      JOIN sessions s ON s.session_id=m.session_id WHERE ${where.join(" AND ")}`,
-).get(params) as any).n;
+  args: params,
+})).rows[0].n);
 
 if (JSONOUT) { console.log(JSON.stringify({ total, shown: rows.length, hits: rows })); process.exit(0); }
 if (!rows.length) {

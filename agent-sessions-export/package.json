@@ -2,6 +2,7 @@
   "name": "agent-sessions-export",
   "private": true,
   "dependencies": {
+    "@libsql/client": "0.15.15",
     "arktype": "^2.2.9"
   },
   "description": "ייצוא סשני-סוכנים לארכיון ול-DB"

@@ -16,7 +16,9 @@
  *   - מאנדקסים רק user+assistant. פלט-כלי הוא 34% מהטקסט ורעש-חיפוש;
  *     הוא נשמר בטבלה אך לא נכנס ל-FTS.
  */
-import { Database } from "bun:sqlite";
+import type { Client, InStatement, InValue } from "@libsql/client";
+import { dbTarget, openHeavy, openIndex, type DbTarget } from "./connection";
+import { REMOTE_TIMESTAMP, WRITE_BATCH_BYTES, WRITE_BATCH_ROWS, writeBatch, type HeavyRecord } from "./write-batch";
 import { createHash } from "node:crypto";
 import { deflateSync } from "node:zlib";
 import { spawnSync } from "node:child_process";
@@ -223,70 +225,8 @@ export function acquireWriterLock(dbPath: string): () => void {
   return () => closeSync(fd);
 }
 
-export class SessionsDb {
-  private db: Database;
-  private insMsg;
-  private insFts;
-  private insSess;
-  private fillSess;
-  private selId;
-  private updMsg;
-  /** כמה שורות קיימות הועשרו (backfill) — לדיווח. */
-  enrichedTotal = 0;
-  /** `--rebuild-db`: שורת-הסשן ממולאת-בפערים בלבד. ראו ליד `fillSess`. */
-  fillOnly = false;
-
-  constructor(path: string) {
-    mkdirSync(dirname(path), { recursive: true });
-    this.db = new Database(path, { create: true });
-    this.db.exec("PRAGMA journal_mode=WAL");
-    this.db.exec("PRAGMA synchronous=NORMAL");
-    this.db.exec(SCHEMA);
-    this.migrate();
-    this.db.exec(INDEXES);
-    this.insMsg = this.db.query(
-      `INSERT OR IGNORE INTO messages
-       (id, content_hash, session_id, seq, role, model, ts, parent_id, text, extra, heavy, updated_at)
-       VALUES ($id,$ch,$session,$seq,$role,$model,$ts,$parent,$text,$extra,$heavy,$now)`,
-    );
-    // 🛑 INSERT OR IGNORE לבדו הופך backfill ל-no-op: שורה קיימת (אותו id
-    //    מסונתז) נדחית בשקט, והשדות החדשים לעולם לא מגיעים אליה. לכן
-    //    בודקים קיום, ומעשירים שורה קיימת ב-UPDATE נפרד.
-    this.selId = this.db.query(`SELECT rowid FROM messages WHERE id = $id`);
-    // 🛑 ה-WHERE אינו קישוט: בלעדיו ה-UPDATE רץ גם על שורות שכבר
-    //    מועשרות. נמדד ב-mission13 — סשן פעיל אחד (32MB) נקרא מחדש כל
-    //    20 דקות כי חתימתו גדלה, וכל ~11,800 הודעותיו נכתבו שוב לחינם.
-    //    COALESCE ממילא רק *ממלא*, ולכן צמצום לשורות שיש בהן NULL
-    //    שקול בתוצאה ומבטל את הכתיבה המיותרת.
-    this.updMsg = this.db.query(
-      `UPDATE messages SET
-         model     = COALESCE($model, model),
-         parent_id = COALESCE($parent, parent_id),
-         extra     = COALESCE($extra, extra),
-         heavy     = COALESCE($heavy, heavy),
-         updated_at = $now
-       WHERE id = $id AND (
-            (model     IS NULL AND $model  IS NOT NULL)
-         OR (parent_id IS NULL AND $parent IS NOT NULL)
-         OR (extra     IS NULL AND $extra  IS NOT NULL)
-         OR (heavy     IS NULL AND $heavy  IS NOT NULL))`,
-    );
-    // external-content FTS מאוכלס לפי rowid של השורה שזה-עתה נכתבה
-    this.insFts = this.db.query(
-      `INSERT INTO messages_fts(rowid, text) VALUES ($rowid, $text)`,
-    );
-    this.insSess = this.db.query(
-      // 🛑 היה `INSERT OR REPLACE`, ו-REPLACE מוחק את השורה הקיימת לפני
-      //    הכתיבה ⇒ כל שדה שהמקור הנוכחי אינו מספק **נמחק**. זה לא הפריע
-      //    כל עוד המקור היחיד היה ה-JSONL החי, אבל `--rebuild-db` קורא
-      //    מהארכיון — ושם אין את כל השדות ⇒ הרצה אחת הייתה מרוקנת שדות
-      //    ב-3,429 סשנים תקינים (נמדד 23/10/2026).
-      //
-      // 🔑 והסמנטיקה כאן אינה זו של `messages`: שם יש `WHERE … IS NULL`,
-      //    כי תוכן הודעה אינו משתנה. **סשן כן גדל**, ולכן ended_at/title/
-      //    usage חייבים להתעדכן בכל ריצה. ⇒ COALESCE בלי WHERE:
-      //    ערך חדש גובר, ו-NULL חדש **אינו** מוחק ערך קיים.
-      `INSERT INTO sessions
+// Live session values win when present. Archive rebuild only fills nulls.
+const UPSERT_SESSION = `INSERT INTO sessions
        (session_id, machine, cli, project, cwd, title, started_at, ended_at,
         model, model_provider, parent_session_id, usage, meta)
        VALUES ($session,$machine,$cli,$project,$cwd,$title,$started,$ended,
@@ -303,15 +243,8 @@ export class SessionsDb {
          model_provider    = COALESCE(excluded.model_provider,    model_provider),
          parent_session_id = COALESCE(excluded.parent_session_id, parent_session_id),
          usage             = COALESCE(excluded.usage,             usage),
-         meta              = COALESCE(excluded.meta,              meta)`,
-    );
-    // 🔑 נתיב ה-rebuild — **סמנטיקה הפוכה, ובכוונה.**
-    //    `--rebuild-db` קורא מהארכיון, שנכתב ע"י גרסות-ייצוא ישנות. נמדד
-    //    23/10/2026 שהרצה עם COALESCE-דורס החזירה 41 כותרות ל-
-    //    `<timestamp>Sunday, Aug 30…` ו-39 תיוגי-cli מ-`cursor-chats`
-    //    ל-`cursor`. ⇒ שחזור נועד **למלא פערים, לא להצהיר מחדש ערך ישן**.
-    this.fillSess = this.db.query(
-      `INSERT INTO sessions
+         meta              = COALESCE(excluded.meta,              meta)`;
+const FILL_SESSION = `INSERT INTO sessions
        (session_id, machine, cli, project, cwd, title, started_at, ended_at,
         model, model_provider, parent_session_id, usage, meta)
        VALUES ($session,$machine,$cli,$project,$cwd,$title,$started,$ended,
@@ -328,84 +261,142 @@ export class SessionsDb {
          model_provider    = CASE WHEN model_provider IS NULL THEN excluded.model_provider ELSE model_provider END,
          parent_session_id = CASE WHEN parent_session_id IS NULL THEN excluded.parent_session_id ELSE parent_session_id END,
          usage             = CASE WHEN usage IS NULL THEN excluded.usage ELSE usage END,
-         meta              = CASE WHEN meta IS NULL THEN excluded.meta ELSE meta END`,
-    );
-  }
+         meta              = CASE WHEN meta IS NULL THEN excluded.meta ELSE meta END`;
 
-  /** מוסיף עמודות חסרות ל-DB שנוצר בסכמה ישנה. אידמפוטנטי. */
-  private migrate() {
-    for (const [table, cols] of Object.entries(MIGRATIONS)) {
-      const have = new Set(
-        (this.db.query(`PRAGMA table_info(${table})`).all() as { name: string }[])
-          .map((r) => r.name),
-      );
-      for (const [col, decl] of cols) {
-        if (!have.has(col)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${decl}`);
+export class SessionsDb {
+  private constructor(private db: Client, private heavy?: Client) {}
+  enrichedTotal = 0;
+  fillOnly = false;
+
+  static async open(target: DbTarget | string): Promise<SessionsDb> {
+    if (typeof target === "string") target = dbTarget(target);
+    if (target.path !== undefined) mkdirSync(dirname(target.path), { recursive: true });
+    const db = openIndex(target);
+    try {
+      if (target.path === undefined) return new SessionsDb(db, openHeavy(target));
+
+      await db.execute("PRAGMA journal_mode=WAL");
+      await db.execute("PRAGMA synchronous=NORMAL");
+      await db.executeMultiple(SCHEMA);
+      for (const [table, cols] of Object.entries(MIGRATIONS)) {
+        const { rows } = await db.execute(`PRAGMA table_info(${table})`);
+        const have = new Set(rows.map(row => row.name));
+        for (const [col, decl] of cols) {
+          if (!have.has(col)) await db.execute(`ALTER TABLE ${table} ADD COLUMN ${col} ${decl}`);
+        }
       }
+      await db.executeMultiple(INDEXES);
+      return new SessionsDb(db);
+    } catch (error) {
+      db.close();
+      throw error;
     }
   }
 
-  /** כותב סשן אחד (שורת sessions + שורות messages). אידמפוטנטי: הרצה חוזרת
-   *  לא כותבת שוב (INSERT OR IGNORE לפי id מסונתז). מחזיר כמה הודעות חדשות. */
-  upsertSession(s: DbSession, msgs: DbMsg[]): number {
-    // גילוי לפני כתיבה — ולא שער לפניה. נכשל בשקט ואינו משנה דבר.
+  async upsertSession(s: DbSession, msgs: DbMsg[]): Promise<number> {
     if (probe && probeStats) {
       try { probe.schemaProbe(s, msgs, probeStats); } catch { /* גילוי בלבד */ }
     }
     const sid = String(s.external_id ?? `${s.machine}:${s.agent}:${s.title ?? ""}`);
-    (this.fillOnly ? this.fillSess : this.insSess).run({
-      $session: sid, $machine: s.machine, $cli: s.agent, $project: s.project,
-      $cwd: s.workspace ?? null, $title: s.title ?? null,
-      $started: tsMs(s.started_at), $ended: tsMs(s.ended_at),
-      $model: (s.primary_model ?? s.model ?? null) as string | null,
-      $provider: (s.model_provider ?? null) as string | null,
-      $parent: (s.parent_session_id ?? s.parent_id ?? null) as string | null,
-      $usage: extractUsage(s), $meta: sessionMeta(s),
-    });
+    const session = {
+      sql: this.fillOnly ? FILL_SESSION : UPSERT_SESSION,
+      args: {
+        $session: sid, $machine: s.machine, $cli: s.agent, $project: s.project,
+        $cwd: s.workspace ?? null, $title: s.title ?? null,
+        $started: tsMs(s.started_at), $ended: tsMs(s.ended_at),
+        $model: (s.primary_model ?? s.model ?? null) as string | null,
+        $provider: (s.model_provider ?? null) as string | null,
+        $parent: (s.parent_session_id ?? s.parent_id ?? null) as string | null,
+        $usage: extractUsage(s), $meta: sessionMeta(s),
+      },
+    };
+    let statements: InStatement[] = [session];
+    let blobs: HeavyRecord[] = [];
+    let updates: number[] = [];
+    let inserts: number[] = [];
+    let bytes = 0;
     let added = 0;
     let enriched = 0;
-    const tx = this.db.transaction((rows: DbMsg[]) => {
-      rows.forEach((m, seq) => {
-        const text = m.lean ?? m.content ?? "";
-        if (!text) return;
-        const ch = sha(text);
-        const id = sha(`${s.machine}\0${s.agent}\0${sid}\0${seq}\0${ch}`).slice(0, 32);
-        const extra: Record<string, unknown> = { ...(m.extra ?? {}) };
-        if (m.author) extra.author = m.author;
-        if (m.created_at) extra.created_at_raw = m.created_at;
-        // parent_id נייטיבי (parentUuid) — נשמר כפי שהוא, לא ממופה למזהה שלנו
-        const parent = (extra.parentUuid ?? extra.parent_thread_id ?? null) as string | null;
-        const extraJson = Object.keys(extra).length ? JSON.stringify(extra) : null;
-        const heavyBlob = m.heavy?.length
-          ? deflateSync(Buffer.from(JSON.stringify(m.heavy), "utf8"))
-          : null;
-        if (this.selId.get({ $id: id })) {
-          // קיימת — רק מעשירים. הטקסט זהה (אותו content_hash) ⇒ FTS לא נוגע.
-          const up = this.updMsg.run({ $id: id, $model: m.model ?? null,
-            $parent: parent, $extra: extraJson, $heavy: heavyBlob, $now: Date.now() });
-          if (up.changes > 0) enriched++;   // רק העשרה אמיתית נספרת
-          return;
+    const flush = async () => {
+      const results = await writeBatch(this.db, this.heavy, statements, blobs);
+      const updated = new Set(updates.flatMap(i => results[i].rows.map(row => row.id)));
+      const inserted = new Set(inserts.flatMap(i => results[i].rows.map(row => row.id)));
+      if (this.heavy && blobs.length) {
+        for (const row of results[statements.length].rows) {
+          if (!inserted.has(row.id)) updated.add(row.id);
         }
-        const res = this.insMsg.run({
-          $id: id, $ch: ch, $session: sid, $seq: seq, $role: m.role,
-          $model: m.model ?? null, $ts: tsMs(m.created_at), $parent: parent, $text: text,
-          $extra: extraJson, $heavy: heavyBlob, $now: Date.now(),
+      }
+      added += inserted.size;
+      enriched += updated.size;
+      statements = [];
+      blobs = [];
+      updates = [];
+      inserts = [];
+      bytes = 0;
+    };
+    const stamp = this.heavy ? REMOTE_TIMESTAMP : "$now";
+    const heavyColumn = this.heavy ? "" : ", heavy";
+    const heavyValue = this.heavy ? "" : ", $heavy";
+    // Existing messages keep their text and FTS rowid. Reindex only when the
+    // immediately preceding INSERT added a row, inside the same transaction.
+    const updateSql = `UPDATE messages SET model = COALESCE($model, model),
+      parent_id = COALESCE($parent, parent_id), extra = COALESCE($extra, extra),
+      ${this.heavy ? "" : "heavy = COALESCE($heavy, heavy),"} updated_at = ${stamp}
+      WHERE id = $id AND ((model IS NULL AND $model IS NOT NULL)
+        OR (parent_id IS NULL AND $parent IS NOT NULL) OR (extra IS NULL AND $extra IS NOT NULL)
+        ${this.heavy ? "" : "OR (heavy IS NULL AND $heavy IS NOT NULL)"}) RETURNING id`;
+    const insertSql = `INSERT OR IGNORE INTO messages
+      (id, content_hash, session_id, seq, role, model, ts, parent_id, text, extra, updated_at${heavyColumn})
+      VALUES ($id,$ch,$session,$seq,$role,$model,$ts,$parent,$text,$extra,${stamp}${heavyValue}) RETURNING id`;
+
+    for (const [seq, m] of msgs.entries()) {
+      const text = m.lean ?? m.content ?? "";
+      if (!text && !m.heavy?.length) continue;
+      const ch = sha(text);
+      const id = sha(`${s.machine}\0${s.agent}\0${sid}\0${seq}\0${ch}`).slice(0, 32);
+      const extra: Record<string, unknown> = { ...(m.extra ?? {}) };
+      if (m.author) extra.author = m.author;
+      if (m.created_at) extra.created_at_raw = m.created_at;
+      const parent = (extra.parentUuid ?? extra.parent_thread_id ?? null) as string | null;
+      const extraJson = Object.keys(extra).length ? JSON.stringify(extra) : null;
+      const blob = m.heavy?.length ? deflateSync(Buffer.from(JSON.stringify(m.heavy), "utf8")) : null;
+      const rowBytes = Buffer.byteLength(text) * 2 + Buffer.byteLength(extraJson ?? "") * 2 + (blob?.length ?? 0) * 2;
+      if (inserts.length >= WRITE_BATCH_ROWS || (inserts.length && bytes + rowBytes > WRITE_BATCH_BYTES)) {
+        await flush();
+      }
+      bytes += rowBytes;
+      const args: Record<string, InValue> = { $id: id, $model: m.model ?? null, $parent: parent, $extra: extraJson };
+      if (!this.heavy) {
+        args.$heavy = blob;
+        args.$now = Date.now();
+      } else if (blob) {
+        blobs.push({ id, blob });
+      }
+      updates.push(statements.length);
+      statements.push({ sql: updateSql, args });
+      inserts.push(statements.length);
+      statements.push({ sql: insertSql, args: {
+        ...args, $ch: ch, $session: sid, $seq: seq, $role: m.role, $ts: tsMs(m.created_at), $text: text,
+      } });
+      if (INDEXED_ROLES.has(m.role)) {
+        statements.push({
+          sql: "INSERT INTO messages_fts(rowid, text) SELECT rowid, text FROM messages WHERE id = ? AND changes() > 0",
+          args: [id],
         });
-        if (res.changes > 0) {
-          added++;
-          if (INDEXED_ROLES.has(m.role)) {
-            this.insFts.run({ $rowid: res.lastInsertRowid, $text: text });
-          }
-        }
-      });
-    });
-    tx(msgs);
+      }
+    }
+    if (statements.length) await flush();
     this.enrichedTotal += enriched;
     return added;
   }
 
-  close() {
-    try { this.db.exec("PRAGMA wal_checkpoint(TRUNCATE)"); } catch { /* ignore */ }
-    this.db.close();
+  async close() {
+    try {
+      if (!this.heavy) await this.db.execute("PRAGMA wal_checkpoint(TRUNCATE)");
+    } catch { /* ignore */ }
+    finally {
+      this.heavy?.close();
+      this.db.close();
+    }
   }
 }

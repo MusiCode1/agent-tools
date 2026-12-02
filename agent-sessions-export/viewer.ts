@@ -13,19 +13,18 @@
  *   bun viewer.ts                 # 127.0.0.1:4178
  *   bun viewer.ts --port 4200 --days 30
  */
-import { Database } from "bun:sqlite";
+import type { Client } from "@libsql/client";
+import { dbTarget, openReadIndex } from "./connection";
 import { readFileSync, existsSync } from "node:fs";
 import { join, dirname } from "node:path";
-import { homedir } from "node:os";
 
-const HOME = homedir();
 const arg = (k: string, d?: string) =>
   process.argv.find((a) => a.startsWith(`--${k}=`))?.split("=")[1] ??
   (process.argv.includes(`--${k}`)
     ? process.argv[process.argv.indexOf(`--${k}`) + 1]
     : undefined) ?? d;
 
-const DB_PATH = arg("db", join(HOME, ".cache", "agent-sessions", "sessions.db"))!;
+const target = dbTarget(arg("db"));
 const PORT = Number(arg("port", "4178"));
 const DEFAULT_DAYS = Number(arg("days", "7"));
 /** קיצוץ הטקסט בתשדורת. הפאנל צריך הקשר, לא מסמך שלם —
@@ -42,33 +41,42 @@ const DEFAULT_WORK = ["tzlev-docs-repo", "portal", "aac-board", "aac-board-app",
 
 const TZ_OFFSET_MS = 3 * 3600 * 1000;   // שעון ישראל — התבנית קוראת ב-getUTC*
 
-function buildPayload(db: Database, fromMs: number, toMs: number, work: string[]) {
-  const rows = db.query(
-    `SELECT m.ts, m.role, m.text, s.project, s.cwd, s.cli, s.machine
-       FROM messages m JOIN sessions s ON s.session_id = m.session_id
-      WHERE m.ts BETWEEN $from AND $to AND m.role IN ('user','assistant')
-      ORDER BY m.ts`,
-  ).all({ $from: fromMs, $to: toMs }) as Record<string, any>[];
-
+async function buildPayload(db: Client, fromMs: number, toMs: number, work: string[]) {
   const projects: string[] = [], machines: string[] = [], kinds: string[] = [];
   const idx = (arr: string[], v: string) => {
     const i = arr.indexOf(v);
     return i >= 0 ? i : arr.push(v) - 1;
   };
-  const isWork = (p: string, cwd: string) =>
-    work.some((w) => (p ?? "").includes(w) || (cwd ?? "").includes(w));
+  const isWork = (p: unknown, cwd: unknown) =>
+    work.some((w) => String(p ?? "").includes(w) || String(cwd ?? "").includes(w));
 
-  const events = rows.map((r) => [
-    Number(r.ts) + TZ_OFFSET_MS,                     // חותמת מוזזת לשעון המקום
-    idx(projects, r.project || "(ללא פרויקט)"),
-    isWork(r.project, r.cwd) ? 1 : 0,
-    idx(machines, r.machine || "?"),
-    idx(kinds, r.cli || "?"),
-    // בלוק-כלי מכווץ לסימון: ב-Claude ה-tool_use יושב בתוך assistant
-    // וה-tool_result בתוך user, ולכן 74% מהטקסט כאן הוא פלט-כלי.
-    String(r.text ?? "").replace(/\[Tool: ([^\]]{1,40})\][\s\S]*/, "[Tool: $1 …]")
-      .slice(0, SNIPPET),
-  ]);
+  const events: [number, number, number, number, number, string][] = [];
+  let timestamp = fromMs;
+  let rowid = Number.MIN_SAFE_INTEGER;
+  const pageSize = 1000;
+  while (true) {
+    const { rows } = await db.execute({
+      sql: `SELECT m.rowid, m.ts, m.role, substr(m.text, 1, $length) AS text, s.project, s.cwd, s.cli, s.machine
+             FROM messages m JOIN sessions s ON s.session_id = m.session_id
+             WHERE m.ts BETWEEN $from AND $to AND m.role IN ('user','assistant')
+               AND (m.ts, m.rowid) > ($timestamp, $rowid)
+             ORDER BY m.ts, m.rowid LIMIT ${pageSize}`,
+      args: { $from: timestamp, $to: toMs, $timestamp: timestamp, $rowid: rowid, $length: SNIPPET + 50 },
+    });
+    for (const r of rows) {
+      events.push([
+        Number(r.ts) + TZ_OFFSET_MS,
+        idx(projects, String(r.project || "(ללא פרויקט)")),
+        isWork(r.project, r.cwd) ? 1 : 0,
+        idx(machines, String(r.machine || "?")),
+        idx(kinds, String(r.cli || "?")),
+        String(r.text ?? "").replace(/\[Tool: ([^\]]{1,40})\][\s\S]*/, "[Tool: $1 …]").slice(0, SNIPPET),
+      ]);
+      timestamp = Number(r.ts);
+      rowid = Number(r.rowid);
+    }
+    if (rows.length < pageSize) break;
+  }
   return {
     generated: new Date().toISOString(),
     projects, machines, kinds, events,
@@ -81,9 +89,11 @@ if (!existsSync(TEMPLATE)) {
   process.exit(1);
 }
 const tpl = TEMPLATE;
-if (!existsSync(DB_PATH)) { console.error(`✗ DB לא נמצא: ${DB_PATH}`); process.exit(1); }
+if (target.path !== undefined && !existsSync(target.path)) {
+  console.error(`✗ DB לא נמצא: ${target.path}`); process.exit(1);
+}
 const html = readFileSync(tpl, "utf8");
-const db = new Database(DB_PATH, { readonly: true });
+const db = await openReadIndex(target);
 
 /**
  * 🛑 הודעות בלי `ts` **אינן נראות בתצוגה** — הסינון הוא
@@ -101,10 +111,10 @@ const db = new Database(DB_PATH, { readonly: true });
  * לכן המספר מופיע בבאנר ולא מוסתר: תצוגה שמדלגת בשקט גרועה מתצוגה
  * שאומרת על מה היא מדלגת.
  */
-const noTs = db.query(
+const noTs = (await db.execute(
   `SELECT s.cli, count(*) n FROM messages m JOIN sessions s ON s.session_id = m.session_id
     WHERE m.ts IS NULL GROUP BY s.cli ORDER BY n DESC`,
-).all() as { cli: string; n: number }[];
+)).rows.map(r => ({ cli: r.cli, n: Number(r.n) }));
 const noTsTotal = noTs.reduce((a, r) => a + r.n, 0);
 if (noTsTotal) {
   console.log(`⚠️  ${noTsTotal.toLocaleString("he-IL")} הודעות בלי ts — אינן בתצוגה: ` +
@@ -114,7 +124,7 @@ if (noTsTotal) {
 Bun.serve({
   port: PORT,
   hostname: "127.0.0.1",
-  fetch(req) {
+  async fetch(req) {
     const url = new URL(req.url);
     const want = TOKEN ? `/${TOKEN}/` : "/";
     if (url.pathname !== want && url.pathname !== want + "index.html") {
@@ -130,7 +140,7 @@ Bun.serve({
       ? url.searchParams.get("work")!.split(",") : DEFAULT_WORK;
 
     const t0 = performance.now();
-    const payload = buildPayload(db, fromMs, toMs, work);
+    const payload = await buildPayload(db, fromMs, toMs, work);
     const ms = (performance.now() - t0).toFixed(0);
 
     // 🛑 שני טווחי-תאריכים בלתי-תלויים, וזה מה ששבר את התצוגה:
@@ -187,5 +197,5 @@ Bun.serve({
     });
   },
 });
-console.log(`▶ תצוגה מעל ${DB_PATH}\n  http://127.0.0.1:${PORT}/${TOKEN ? TOKEN + "/" : ""}  (ברירת-מחדל: ${DEFAULT_DAYS} ימים)`);
+console.log(`▶ תצוגה מעל ${target.path ?? target.url}\n  http://127.0.0.1:${PORT}/${TOKEN ? TOKEN + "/" : ""}  (ברירת-מחדל: ${DEFAULT_DAYS} ימים)`);
 console.log(`  פרמטרים: ?days=30 · ?from=2026-09-10&to=2026-10-05 · ?work=tzlev,aac`);

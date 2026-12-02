@@ -4,7 +4,12 @@
 מקורות: knowledge (~/.recoll) · sessions (agent-sessions DB) · comms (comms-index DB) · diary (~/.recoll-diary).
 🛑 diary ו-comms לעולם אינם בברירת-מחדל — ראו agents-config .../rules/80-text-search.md.
 """
-import argparse, html, json, os, re, sqlite3, sys, time
+import argparse, base64, html, json, os, re, sqlite3, sys, time
+from contextlib import closing, nullcontext
+from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit, urlunsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 HOME = os.path.expanduser("~")
 CONF_KNOW = os.path.join(HOME, ".recoll")
@@ -57,6 +62,132 @@ def sessions_db():
     except Exception as e:
         die(f"קונפיג agent-sessions פגום ({CFG}): {e}")
     return DB_DEFAULT
+
+
+class SessionsConnectionError(Exception):
+    pass
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+class _RemoteRows:
+    def __init__(self, result):
+        self.description = [(column["name"],) for column in result["cols"]]
+        self.rows = [tuple(_decode_sql_value(cell) for cell in row) for row in result["rows"]]
+
+    def fetchone(self):
+        return self.rows[0] if self.rows else None
+
+    def fetchall(self):
+        return self.rows
+
+
+def _decode_sql_value(cell):
+    kind = cell["type"]
+    if kind == "null":
+        return None
+    if kind == "integer":
+        return int(cell["value"])
+    if kind == "float":
+        return float(cell["value"])
+    if kind == "text":
+        return cell["value"]
+    if kind == "blob":
+        return base64.b64decode(cell["base64"], validate=True)
+    raise ValueError("unexpected Hrana value type")
+
+
+class _RemoteSessions:
+    def __init__(self, url):
+        parts = urlsplit(url)
+        if (parts.scheme not in ("libsql", "http", "https") or not parts.hostname
+                or parts.username is not None or parts.password is not None
+                or parts.query or parts.fragment):
+            raise SessionsConnectionError("SESSIONS_DB_URL must be a full URL without credentials, query, or fragment")
+        scheme = "https" if parts.scheme == "libsql" else parts.scheme
+        self.endpoint = urlunsplit((scheme, parts.netloc, parts.path.rstrip("/") + "/v3/pipeline", "", ""))
+        token_path = os.environ.get("SESSIONS_DB_AUTH_TOKEN_FILE")
+        token = os.environ.get("SESSIONS_DB_AUTH_TOKEN")
+        if token_path:
+            try:
+                token = Path(token_path).read_text(encoding="utf-8").strip()
+            except (OSError, UnicodeError) as exc:
+                raise SessionsConnectionError("cannot read SESSIONS_DB_AUTH_TOKEN_FILE") from exc
+            if not token:
+                raise SessionsConnectionError("SESSIONS_DB_AUTH_TOKEN_FILE is empty")
+        self.headers = {"Content-Type": "application/json"}
+        host = os.environ.get("SESSIONS_DB_HOST")
+        if host:
+            if not re.fullmatch(r"[a-zA-Z0-9_.-]+", host):
+                raise SessionsConnectionError("SESSIONS_DB_HOST must be a hostname")
+            self.headers["Host"] = host
+        if token:
+            self.headers["Authorization"] = "Bearer " + token
+        self.http = build_opener(_NoRedirect)
+
+    def queries(self, statements):
+        requests = []
+        for sql, params in statements:
+            args = []
+            for value in params:
+                if isinstance(value, int):
+                    args.append({"type": "integer", "value": str(value)})
+                elif isinstance(value, str):
+                    args.append({"type": "text", "value": value})
+                else:
+                    raise TypeError("expected text or integer SQLite parameter")
+            requests.append({"type": "execute", "stmt": {"sql": sql, "args": args}})
+        request = Request(self.endpoint, json.dumps({"requests": [*requests, {"type": "close"}]}).encode(),
+                          headers=self.headers)
+        try:
+            with self.http.open(request, timeout=15) as response:
+                results = json.load(response)["results"]
+            if len(results) != len(requests) + 1 or results[-1]["type"] != "ok":
+                raise ValueError("incomplete Hrana response")
+            for item in results[:-1]:
+                if item["type"] == "error":
+                    code = item["error"].get("code") or "SQL_ERROR"
+                    raise SessionsConnectionError(f"libSQL query failed ({code})")
+            return [_RemoteRows(item["response"]["result"]) for item in results[:-1]]
+        except HTTPError as exc:
+            exc.close()
+            raise SessionsConnectionError(f"libSQL HTTP {exc.code}") from exc
+        except (URLError, OSError) as exc:
+            raise SessionsConnectionError("cannot reach sessions database over HTTP") from exc
+        except (KeyError, ValueError, TypeError) as exc:
+            raise SessionsConnectionError("invalid libSQL HTTP response") from exc
+
+    def execute(self, sql, params):
+        return self.queries([(sql, params)])[0]
+
+
+def _sessions_connection():
+    url = os.environ.get("SESSIONS_DB_URL")
+    if url and not url.startswith("file:"):
+        try:
+            return nullcontext(_RemoteSessions(url))
+        except ValueError as exc:
+            raise SessionsConnectionError("invalid SESSIONS_DB_URL") from exc
+    if url:
+        from urllib.request import url2pathname
+        parts = urlsplit(url)
+        if parts.netloc not in ("", "localhost") or parts.query or parts.fragment:
+            raise SessionsConnectionError("invalid file: SESSIONS_DB_URL")
+        db = url2pathname(parts.path)
+    else:
+        db = sessions_db()
+    if not os.path.exists(db):
+        raise SessionsConnectionError(f"אין DB ב-{db}")
+    return closing(sqlite3.connect(Path(db).resolve().as_uri() + "?mode=ro", uri=True))
+
+
+def _session_queries(con, statements):
+    if isinstance(con, _RemoteSessions):
+        return con.queries(statements)
+    return [con.execute(sql, params) for sql, params in statements]
 
 
 def term_parts(term):
@@ -184,10 +315,14 @@ def fts_query(term):
 
 
 def search_sessions(term, limit, ctx, filters, whole_word):
-    db = sessions_db()
-    if not os.path.exists(db):
-        return {"source": "sessions", "total": 0, "hits": [], "error": f"אין DB ב-{db}"}
-    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    try:
+        with _sessions_connection() as con:
+            return _search_sessions(con, term, limit, ctx, filters, whole_word)
+    except SessionsConnectionError as exc:
+        return {"source": "sessions", "total": 0, "hits": [], "error": str(exc)}
+
+
+def _search_sessions(con, term, limit, ctx, filters, whole_word):
     where, params = ["messages_fts match ?"], [fts_query(term)]
     for col, key in (("m.role", "role"), ("s.cli", "cli")):
         if filters.get(key):
@@ -205,15 +340,17 @@ def search_sessions(term, limit, ctx, filters, whole_word):
     # ספירה מלאה עולה 1.1ש על מונח נפוץ (worktree = 66,767). חוסמים ב-10,000
     # ומסמנים "+" — המספר המדויק אינו שווה שנייה בכל חיפוש.
     CAP_COUNT = 10000
-    total = con.execute("select count(*) from (select 1 from messages_fts f "
-                        "join messages m on m.rowid=f.rowid "
-                        "join sessions s on s.session_id=m.session_id "
-                        f"where {' and '.join(where)} limit {CAP_COUNT})", params).fetchone()[0]
+    count_sql = ("select count(*) from (select 1 from messages_fts f "
+                 "join messages m on m.rowid=f.rowid "
+                 "join sessions s on s.session_id=m.session_id "
+                 f"where {' and '.join(where)} limit {CAP_COUNT})")
+    count, first_page = _session_queries(con, [(count_sql, params), (sql, params + [SCAN_STEPS[0]])])
+    total = count.fetchone()[0]
     total_capped = total >= CAP_COUNT
     ok = word_filter(term, need_all=False) if whole_word else None
     hits, scanned = [], 0
-    for cap in SCAN_STEPS:                       # הדרגתי: מונח נפוץ משלם רק מה שצריך
-        rows = con.execute(sql, params + [cap]).fetchall()
+    for i, cap in enumerate(SCAN_STEPS):          # הדרגתי: מונח נפוץ משלם רק מה שצריך
+        rows = (first_page if i == 0 else con.execute(sql, params + [cap])).fetchall()
         hits, scanned = [], len(rows)
         for sid, role, proj, cli, ts, title, cwd, snip in rows:
             txt = clean(snip or "")
@@ -408,10 +545,14 @@ def index_lag(confdir):
 def show_session(sid_frag, jsonout):
     """ask session <id> — קריאת סשן מלא. מקבל גם קיצור (8 תווים מפלט החיפוש),
     מה ש-sq --session אינו עושה: הוא דורש את המזהה המלא."""
-    db = sessions_db()
-    if not os.path.exists(db):
-        die(f"אין DB ב-{db}")
-    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    try:
+        with _sessions_connection() as con:
+            return _show_session(con, sid_frag, jsonout)
+    except SessionsConnectionError as exc:
+        die(str(exc))
+
+
+def _show_session(con, sid_frag, jsonout):
     selection = "select session_id, cli, project, cwd, started_at, title from sessions "
     rows = con.execute(selection + "where session_id = ?", (sid_frag,)).fetchall()
     if not rows:
@@ -439,8 +580,17 @@ def show_session(sid_frag, jsonout):
             print(f"  {short_sid(r[0])}  {r[2]} · {r[1]} · {ttl}", file=sys.stderr)
         sys.exit(2)
     sid, cli, proj, cwd, started, title = rows[0]
-    msgs = con.execute("select role, model, ts, text from messages where session_id = ? order by seq",
-                       (sid,)).fetchall()
+    messages_sql = "select role, model, ts, text from messages where session_id = ? order by seq, rowid"
+    if isinstance(con, _RemoteSessions):
+        msgs = []
+        page_size = 200
+        while True:
+            page = con.execute(messages_sql + " limit ? offset ?", (sid, page_size, len(msgs))).fetchall()
+            msgs.extend(page)
+            if len(page) < page_size:
+                break
+    else:
+        msgs = con.execute(messages_sql, (sid,)).fetchall()
     if jsonout:
         meta_cursor = con.execute("select * from sessions where session_id = ?", (sid,))
         metadata = dict(zip((column[0] for column in meta_cursor.description), meta_cursor.fetchone()))

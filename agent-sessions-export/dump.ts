@@ -20,14 +20,17 @@
  *
  * שחזור: ‏zcat dumps/*.sql.gz | sqlite3 new.db
  */
-import { Database } from "bun:sqlite";
+import type { InValue } from "@libsql/client";
+import { dbTarget, openHeavy, openIndex, serverTargetKey } from "./connection";
+import { MESSAGE_COLUMNS, SESSION_COLUMNS, isTextColumn, sqlBytes } from "./columns";
+import { WRITE_BATCH_BYTES } from "./write-batch";
 import { acquireWriterLock, SCHEMA, INDEXES } from "./db.ts";
-import { existsSync, mkdirSync, writeFileSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { dirname, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { gzipSync } from "node:zlib";
 
-const HOME = homedir();
 const argv = process.argv.slice(2);
 const flag = (k: string, d?: string) => {
   const i = argv.findIndex((a) => a === `--${k}` || a.startsWith(`--${k}=`));
@@ -37,14 +40,7 @@ const flag = (k: string, d?: string) => {
 };
 const has = (k: string) => argv.some((a) => a === `--${k}` || a.startsWith(`--${k}=`));
 
-function cfgDbPath(): string | undefined {
-  try {
-    const c = JSON.parse(readFileSync(join(HOME, ".config", "agent-sessions", "config.json"), "utf8"));
-    return typeof c.db_path === "string" ? c.db_path : undefined;
-  } catch { return undefined; }
-}
-const DB = flag("db") ?? process.env.AGENT_SESSIONS_DB ?? cfgDbPath()
-  ?? join(HOME, ".cache", "agent-sessions", "sessions.db");
+const target = dbTarget(flag("db"));
 const DIR = flag("dir");
 const DRY = has("dry");
 /** תקרת-קטע ב-MB **לא-דחוסים**. ‏🛑 GitHub דוחה קובץ מעל 100MB, ומזהיר מעל 50.
@@ -54,25 +50,28 @@ const DRY = has("dry");
  *  ‏90MB × 1.875 ≈ 48MB ארוז. */
 const MAX_MB = Number(flag("max-mb", "90"));
 if (!DIR && !DRY) { console.error("✗ חסר --dir <תיקיית dumps>  (או --dry)"); process.exit(2); }
-if (!existsSync(DB)) { console.error(`✗ אין DB ב-${DB}`); process.exit(1); }
+if (target.path !== undefined && !existsSync(target.path)) {
+  console.error(`✗ אין DB ב-${target.path}`); process.exit(1);
+}
+if (!Number.isFinite(MAX_MB) || MAX_MB <= 0) throw new Error("--max-mb must be positive");
 
-const releaseWriterLock = acquireWriterLock(DB);
-const db = new Database(DB);
-db.exec("CREATE TABLE IF NOT EXISTS export_state (key TEXT PRIMARY KEY, value TEXT)");
-const WM_KEY = "dump_watermark";
-const since = flag("since") !== undefined
-  ? Number(flag("since"))
-  : Number((db.query("select value from export_state where key=$k").get({ $k: WM_KEY }) as any)?.value ?? -1);
-// 🛑 ‏-1 ולא 0: שורות שקדמו לעמודת `updated_at` נושאות NULL, ו-COALESCE מחזיר
-//    עבורן 0. סף 0 היה **משמיט את כל הארכיון ההיסטורי בשקט** — הדלתא הראשונה
-//    הייתה יוצאת ריקה ונראית כמו "אין שינוי". נמדד 12/10/2026 על mission13.
-
-/** ציטוט ערך ל-SQL. ‏BLOB → X'..' ‏(hex), ‏NULL, מספר, או מחרוזת עם '' מוכפל. */
-function q(v: unknown): string {
-  if (v === null || v === undefined) return "NULL";
-  if (typeof v === "number") return Number.isFinite(v) ? String(v) : "NULL";
-  if (v instanceof Uint8Array) return `X'${Buffer.from(v).toString("hex")}'`;
-  return `'${String(v).replace(/'/g, "''")}'`;
+// Restore as legacy SQLite with inline heavy; undecodable archive text and
+// embedded NULs retain their original bytes rather than crossing JSON as text.
+const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+function quote(value: unknown, asText: boolean): string {
+  if (value === null || value === undefined) return "NULL";
+  if (typeof value === "number" || typeof value === "bigint") return String(value);
+  if (value instanceof Uint8Array || value instanceof ArrayBuffer) {
+    const bytes = Buffer.from(value instanceof Uint8Array ? value : new Uint8Array(value));
+    const blob = `X'${bytes.toString("hex")}'`;
+    if (!asText) return blob;
+    try {
+      const decoded = utf8.decode(bytes);
+      if (!decoded.includes("\0")) return quote(decoded, true);
+    } catch { /* use original bytes below */ }
+    return `CAST(${blob} AS TEXT)`;
+  }
+  return `'${String(value).replace(/'/g, "''")}'`;
 }
 
 /**
@@ -105,103 +104,193 @@ sqlite3 restored.db "select count(*) from messages_fts where messages_fts match 
 תוספת חדשה על DB שכבר שוחזר בלי להתחיל מחדש.
 `;
 
-const MSG_COLS = ["id", "content_hash", "session_id", "seq", "role", "model", "ts",
-  "parent_id", "text", "extra", "heavy", "updated_at"];
-const SESS_COLS = ["session_id", "machine", "cli", "project", "cwd", "title",
-  "started_at", "ended_at", "model", "model_provider", "parent_session_id", "usage", "meta"];
+const WM_KEY = "dump_watermark";
+const statePath = target.path === undefined ? resolve(flag("state") ?? join(homedir(), ".local", "state",
+  "agent-sessions", "dumps", createHash("sha256").update(serverTargetKey(target)).digest("hex").slice(0, 16) + ".watermark")) : undefined;
+const releaseWriterLock = statePath && DRY ? undefined : acquireWriterLock(statePath ?? target.path!);
 
-// 🛑 מסלול כפול לפי `since`, כמו הדפוס המוכח ב-sessions_sync.py:
-//   • since ≥ 0 (דלתא מצטברת): `updated_at > $s` — נכנס ל-idx_msg_upd, מהיר פי ~650
-//     (נמדד 0.01s מול 6.5s). שורות עם updated_at=NULL (היסטוריות) נופלות ממילא,
-//     בדיוק כמו ב-COALESCE, ⇒ אותן תוצאות בדיוק.
-//   • since < 0 (dump מלא): COALESCE כדי *לכלול* שורות NULL היסטוריות — אחרת הן
-//     מושמטות בשקט (האסון שעליו מזהירה ההערה על ה-`-1`).
-const msgWhere = since < 0 ? "COALESCE(updated_at, 0) > $s" : "updated_at > $s";
-const msgOrder = since < 0 ? "COALESCE(updated_at,0), rowid" : "updated_at, rowid";
-const msgs = db.query(
-  `SELECT ${MSG_COLS.join(",")} FROM messages
-    WHERE ${msgWhere} ORDER BY ${msgOrder}`,
-).all({ $s: since }) as Record<string, unknown>[];
-// סשנים של אותן הודעות — כדי שהדלתא תהיה בת-החלה בפני עצמה
-const sessIds = [...new Set(msgs.map((m) => String(m.session_id)))];
-const sess: Record<string, unknown>[] = [];
-for (let i = 0; i < sessIds.length; i += 400) {
-  const chunk = sessIds.slice(i, i + 400);
-  sess.push(...db.query(
-    `SELECT ${SESS_COLS.join(",")} FROM sessions WHERE session_id IN (${chunk.map(() => "?").join(",")})`,
-  ).all(...chunk) as Record<string, unknown>[]);
+function atomicWrite(path: string, value: string | Buffer) {
+  const temp = `${path}.${process.pid}.tmp`;
+  const fd = openSync(temp, "wx", 0o600);
+  try {
+    try { writeFileSync(fd, value); fsyncSync(fd); }
+    finally { closeSync(fd); }
+    renameSync(temp, path);
+  } finally {
+    if (existsSync(temp)) unlinkSync(temp);
+  }
 }
 
-const maxWm = msgs.reduce((a, m) => Math.max(a, Number(m.updated_at ?? 0)), since);
-const sessById = new Map(sess.map((s) => [String(s.session_id), s]));
-const sessLine = (s: Record<string, unknown>) =>
-  `INSERT OR REPLACE INTO sessions(${SESS_COLS.join(",")}) VALUES(${SESS_COLS.map((c) => q(s[c])).join(",")});`;
-const msgLine = (m: Record<string, unknown>) =>
-  `INSERT OR REPLACE INTO messages(${MSG_COLS.join(",")}) VALUES(${MSG_COLS.map((c) => q(m[c])).join(",")});`;
-
-/**
- * חיתוך לקטעים. ‏🛑 כל קטע הוא טרנזקציה שלמה ובת-החלה בפני עצמה: הסשן של
- * הודעה נכתב בקטע שבו ההודעה מופיעה, ולכן אין תלות בין קטעים חוץ מסדר.
- * ‏`INSERT OR REPLACE` הופך כתיבה-כפולה של סשן לחסרת-נזק.
- */
-const BUDGET = MAX_MB * 1e6;
-type Chunk = { lines: string[]; bytes: number; sess: Set<string>; msgs: number };
-// 🛑 הסכמה נכנסת לכל קטע. בלעדיה `zcat … | sqlite3 new.db` נופל על
-//    "no such table" — הקטע מכיל INSERT בלבד. ‏IF NOT EXISTS ⇒ אידמפוטנטי.
-const mkChunk = (): Chunk => ({
-  lines: [SCHEMA.trim(), INDEXES.trim(), "PRAGMA foreign_keys=OFF;", "BEGIN;"],
-  bytes: 0, sess: new Set(), msgs: 0,
-});
-const chunks: Chunk[] = [];
-let cur = mkChunk();
-for (const m of msgs) {
-  const sid = String(m.session_id);
-  const add: string[] = [];
-  if (!cur.sess.has(sid)) { const sr = sessById.get(sid); if (sr) add.push(sessLine(sr)); }
-  add.push(msgLine(m));
-  const addBytes = add.reduce((a, l) => a + Buffer.byteLength(l) + 1, 0);
-  if (cur.msgs && cur.bytes + addBytes > BUDGET) { chunks.push(cur); cur = mkChunk(); }
-  if (!cur.sess.has(sid)) { const sr = sessById.get(sid); if (sr) { cur.lines.push(sessLine(sr)); cur.bytes += Buffer.byteLength(sessLine(sr)) + 1; } cur.sess.add(sid); }
-  const ml = msgLine(m);
-  cur.lines.push(ml); cur.bytes += Buffer.byteLength(ml) + 1; cur.msgs++;
+function syncDirectory(path: string) {
+  const fd = openSync(path, "r");
+  try { fsyncSync(fd); }
+  finally { closeSync(fd); }
 }
-if (cur.msgs) chunks.push(cur);
+try {
+  const db = openIndex(target);
+  try {
+    const heavy = target.path === undefined ? openHeavy(target) : undefined;
+    try {
+      if (!heavy && !DRY) await db.execute("CREATE TABLE IF NOT EXISTS export_state (key TEXT PRIMARY KEY, value TEXT)");
+      const prior = flag("since") ?? (statePath
+        ? (existsSync(statePath) ? readFileSync(statePath, "utf8").trim() : -1)
+        : (await db.execute({ sql: "SELECT value FROM export_state WHERE key = ?", args: [WM_KEY] })).rows[0]?.value ?? -1);
+      const since = Number(prior);
+      if (!Number.isSafeInteger(since)) throw new Error("--since and dump_watermark must be integer milliseconds");
+      // Writers assign updated_at inside their index transaction. New commits
+      // sort after this bound. A row enriched mid-dump belongs to a later delta.
+      const upper = (await db.execute("SELECT MAX(updated_at) AS ceiling FROM messages")).rows[0].ceiling;
+      const messageColumns = heavy ? MESSAGE_COLUMNS.filter(c => c !== "heavy") : MESSAGE_COLUMNS;
+      const pageSize = 100;
+      const sessIdsSeen = new Set<string>();
+      const runStamp = new Date().toISOString().replace(/[:T.]/g, "-").slice(0, -1) + "-" + randomUUID().slice(0, 8);
+      let maxWm = since;
+      let totalRows = 0, rawBytes = 0, gzBytes = 0, part = 0;
 
-const stamp = new Date().toISOString().replace(/[:T]/g, "-").slice(0, 19);
-const built = chunks.map((c, i) => {
-  const head = [
-    `-- agent-sessions delta ${i + 1}/${chunks.length} · ${new Date().toISOString()}`,
-    `-- since=${since} → ${maxWm} · ${c.sess.size} סשנים · ${c.msgs} הודעות`,
-  ];
-  const body = Buffer.from([...head, ...c.lines, "COMMIT;"].join("\n") + "\n", "utf8");
-  return { body, gz: gzipSync(body, { level: 9 }), n: c.msgs, s: c.sess.size };
-});
-const rawTot = built.reduce((a, b) => a + b.body.length, 0);
-const gzTot = built.reduce((a, b) => a + b.gz.length, 0);
+      const insert = (table: string, columns: string[], row: Record<string, unknown>) =>
+        `INSERT OR REPLACE INTO ${table}(${columns.join(",")}) VALUES(${columns.map(c => quote(row[c], isTextColumn(c))).join(",")});`;
+      const newChunk = () => ({
+        lines: [SCHEMA.trim(), INDEXES.trim(), "PRAGMA foreign_keys=OFF;", "BEGIN;"],
+        bytes: 0, sessions: new Set<string>(), messages: 0,
+      });
+      let chunk = newChunk();
+      function saveChunk() {
+        if (!chunk.messages) return;
+        part++;
+        const body = Buffer.from([
+          `-- agent-sessions delta part ${part} · ${new Date().toISOString()}`,
+          `-- since=${since} → ${maxWm} · ${chunk.sessions.size} סשנים · ${chunk.messages} הודעות`,
+          ...chunk.lines, "COMMIT;", "",
+        ].join("\n"), "utf8");
+        const gz = gzipSync(body, { level: 9 });
+        rawBytes += body.length;
+        gzBytes += gz.length;
+        if (!DRY) {
+          mkdirSync(DIR!, { recursive: true });
+          if (part === 1) writeFileSync(join(DIR!, "RESTORE.md"), RESTORE_DOC);
+          const out = join(DIR!, `${runStamp}-part${String(part).padStart(6, "0")}.sql.gz`);
+          atomicWrite(out, gz);
+          console.log(`${out}  (${(gz.length / 1e6).toFixed(1)}MB · ${chunk.messages} הודעות)`);
+        }
+        chunk = newChunk();
+      }
 
-if (DRY || !msgs.length) {
-  console.log(`${msgs.length} הודעות · ${sess.length} סשנים · ${(rawTot / 1e6).toFixed(2)}MB → ${(gzTot / 1e6).toFixed(2)}MB ארוז · ${built.length} קטעים`);
-  for (const [i, b] of built.entries())
-    console.log(`  ${String(i + 1).padStart(2)}/${built.length}  ${(b.gz.length / 1e6).toFixed(1)}MB ארוז · ${b.n} הודעות`);
-  if (!msgs.length) console.log("אין שינוי מאז הדלתא הקודמת — לא נכתב קובץ.");
-  db.close();
-  releaseWriterLock();
-  process.exit(0);
-}
+      // NULL updated_at predates the delta mechanism and belongs to a full dump.
+      for (const historical of since < 0 ? [true, false] : [false]) {
+        let rowid = Number.MIN_SAFE_INTEGER;
+        let time = since;
+        while (historical || upper !== null) {
+          const where = historical ? "updated_at IS NULL AND rowid > ?"
+            : "updated_at > ? AND updated_at <= ? AND (updated_at, rowid) > (?, ?)";
+          const args: InValue[] = historical ? [rowid] : [since, upper, time, rowid];
+          const { rows } = await db.execute({
+            sql: `SELECT rowid, ${sqlBytes(messageColumns)} FROM messages WHERE ${where}
+                  ORDER BY updated_at, rowid LIMIT ${pageSize}`,
+            args,
+          });
+          if (!rows.length) break;
 
-mkdirSync(DIR!, { recursive: true });
-// שם לפי חותמת — ‏append-only: קובץ קיים לעולם לא נדרס
-writeFileSync(join(DIR!, "RESTORE.md"), RESTORE_DOC);
-const outs: string[] = [];
-for (const [i, b] of built.entries()) {
-  const suffix = built.length > 1 ? `-part${String(i + 1).padStart(2, "0")}` : "";
-  const out = join(DIR!, `${stamp}${suffix}.sql.gz`);
-  writeFileSync(out, b.gz);
-  outs.push(`${out}  (${(b.gz.length / 1e6).toFixed(1)}MB · ${b.n} הודעות)`);
-}
-db.query("INSERT OR REPLACE INTO export_state(key,value) VALUES($k,$v)")
-  .run({ $k: WM_KEY, $v: String(maxWm) });
-db.close();
-releaseWriterLock();
-console.log(outs.join("\n"));
-console.log(`  ${msgs.length} הודעות · ${sess.length} סשנים · ${(gzTot / 1e6).toFixed(2)}MB ארוז · watermark → ${maxWm}`);
+          const ids = [...new Set(rows.filter(row => row.session_id !== null)
+            .map(row => Buffer.from(row.session_id as ArrayBuffer).toString("base64")))];
+          const sessions = new Map<string, string>();
+          if (ids.length) {
+            const found = await db.execute({
+              sql: `SELECT ${sqlBytes(SESSION_COLUMNS)} FROM sessions
+                    WHERE session_id IN (${ids.map(() => "CAST(? AS TEXT)").join(",")})`,
+              args: ids.map(id => Buffer.from(id, "base64")),
+            });
+            for (const session of found.rows) {
+              sessions.set(Buffer.from(session.session_id as ArrayBuffer).toString("base64"),
+                insert("sessions", SESSION_COLUMNS, session));
+            }
+          }
+          const heavyById = new Map<string, unknown>();
+          if (heavy) {
+            const ids = rows.map(row => Buffer.from(row.id as ArrayBuffer).toString("utf8"));
+            const columns = `FROM message_heavy WHERE message_id IN (${ids.map(() => "?").join(",")})`;
+            const lengths = (await heavy.execute({
+              sql: `SELECT message_id, length(heavy) AS size ${columns}`, args: ids,
+            })).rows;
+            let group: string[] = [];
+            let size = 0;
+            const fetchBlobs = async () => {
+              if (!group.length) return;
+              const found = await heavy.execute({
+                sql: `SELECT message_id, heavy FROM message_heavy WHERE message_id IN (${group.map(() => "?").join(",")})`,
+                args: group,
+              });
+              if (found.rows.length !== group.length) throw new Error("heavy changed while dumping");
+              for (const entry of found.rows) heavyById.set(String(entry.message_id), entry.heavy);
+              group = [];
+              size = 0;
+            };
+            for (const entry of lengths) {
+              const blobSize = Number(entry.size);
+              const id = String(entry.message_id);
+              if (size + blobSize > WRITE_BATCH_BYTES) await fetchBlobs();
+              if (blobSize > WRITE_BATCH_BYTES) {
+                const chunks: Buffer[] = [];
+                for (let offset = 0; offset < blobSize; offset += WRITE_BATCH_BYTES) {
+                  const { rows } = await heavy.execute({
+                    sql: "SELECT substr(heavy, ?, ?) AS data FROM message_heavy WHERE message_id = ?",
+                    args: [offset + 1, WRITE_BATCH_BYTES, id],
+                  });
+                  if (!rows.length) throw new Error("heavy changed while dumping");
+                  chunks.push(Buffer.from(rows[0].data as ArrayBuffer));
+                }
+                const blob = Buffer.concat(chunks);
+                if (blob.byteLength !== blobSize) throw new Error("heavy changed while dumping");
+                heavyById.set(id, blob);
+              } else {
+                group.push(id);
+                size += blobSize;
+              }
+            }
+            await fetchBlobs();
+          }
+
+          for (const row of rows) {
+            const id = Buffer.from(row.id as ArrayBuffer).toString("utf8");
+            const sid = row.session_id === null ? "" : Buffer.from(row.session_id as ArrayBuffer).toString("base64");
+
+            const sessionLine = sessions.get(sid);
+            const messageLine = insert("messages", MESSAGE_COLUMNS, heavy ? { ...row, heavy: heavyById.get(id) ?? null } : row);
+            const lineBytes = (line: string) => Buffer.byteLength(line) + 1;
+            const addBytes = lineBytes(messageLine) + (sessionLine && !chunk.sessions.has(sid) ? lineBytes(sessionLine) : 0);
+            if (chunk.messages && chunk.bytes + addBytes > MAX_MB * 1e6) saveChunk();
+            if (sessionLine && !chunk.sessions.has(sid)) {
+              chunk.lines.push(sessionLine);
+              chunk.sessions.add(sid);
+              sessIdsSeen.add(sid);
+              chunk.bytes += lineBytes(sessionLine);
+            }
+            chunk.lines.push(messageLine);
+            chunk.bytes += lineBytes(messageLine);
+            chunk.messages++;
+            totalRows++;
+            rowid = Number(row.rowid);
+            time = Number(row.updated_at ?? 0);
+            maxWm = Math.max(maxWm, time);
+          }
+          if (rows.length < pageSize) break;
+        }
+      }
+      saveChunk();
+      if (!DRY && totalRows) {
+        syncDirectory(DIR!);
+        if (statePath) {
+          atomicWrite(statePath, String(maxWm) + "\n");
+          syncDirectory(dirname(statePath));
+        } else {
+          await db.execute({
+            sql: "INSERT OR REPLACE INTO export_state(key, value) VALUES (?, ?)",
+            args: [WM_KEY, String(maxWm)],
+          });
+        }
+      }
+      console.log(`${totalRows} הודעות · ${sessIdsSeen.size} סשנים · ${(rawBytes / 1e6).toFixed(2)}MB → ${(gzBytes / 1e6).toFixed(2)}MB ארוז · ${part} קטעים`);
+      if (!totalRows) console.log("אין שינוי מאז הדלתא הקודמת — לא נכתב קובץ.");
+      else if (!DRY) console.log(`watermark → ${maxWm}`);
+    } finally { heavy?.close(); }
+  } finally { db.close(); }
+} finally { releaseWriterLock?.(); }

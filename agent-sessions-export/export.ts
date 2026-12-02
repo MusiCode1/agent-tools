@@ -8,7 +8,8 @@
  * dry-run כברירת מחדל. --apply כדי לכתוב.
  */
 import { Database } from "bun:sqlite";
-import { mkdirSync, existsSync, readFileSync, writeFileSync, appendFileSync, realpathSync } from "node:fs";
+import { mkdirSync, existsSync, readFileSync, writeFileSync, appendFileSync, realpathSync, renameSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { join, dirname } from "node:path";
 import { homedir } from "node:os";
 import { findStores, readStore, storeSignature } from "./cursor-store";
@@ -16,7 +17,8 @@ import { redact, type RedactStats } from "./redact";
 import { readOpencode, opencodeDbPath, opencodeSignature } from "./opencode-store";
 import { indexClaudeJsonl, readJsonlMeta, readJsonlSession } from "./jsonl-meta";
 import { indexCodexSessions, readCodexSession, codexTitles } from "./codex-store";
-import { acquireWriterLock, SessionsDb, schemaProbeReport } from "./db";
+import { acquireWriterLock, SessionsDb, schemaProbeReport, type DbMsg, type DbSession } from "./db";
+import { dbTarget, serverTargetKey } from "./connection";
 
 type Route = { match?: string; match_source?: string; repo: string | null; label?: string };
 type Config = {
@@ -43,16 +45,6 @@ const OUT = OUT_RAW as "files" | "db" | "both";
 const DB_BACKFILL = process.argv.includes("--db-backfill");
 const WANT_FILES = DB_BACKFILL ? false : OUT !== "db";
 const WANT_DB = DB_BACKFILL ? true : OUT !== "files";
-/** נתיב ה-DB: דגל → env → config.db_path → ברירת-מחדל.
- *  🛑 בקונטיינר, ~/.cache אינו bind — DB שם נמחק בכל restart.
- *  ~/.config/agent-sessions כן bind, ולכן db_path בקונפיג הוא הדרך
- *  להצביע לנתיב ששורד. */
-function resolveDbPath(cfgDbPath?: string): string {
-  return process.argv.find((a) => a.startsWith("--db-path="))?.split("=")[1]
-    ?? process.env.AGENT_SESSIONS_DB
-    ?? cfgDbPath
-    ?? join(HOME, ".cache", "agent-sessions", "sessions.db");
-}
 const REBUILD_DB = process.argv.includes("--rebuild-db");
 
 /** גרסת סכימת הייצוא. העלאה גורמת לכתיבה מחדש של קבצים ישנים בריצה הבאה,
@@ -77,32 +69,41 @@ for (const r of cfg.project_roots) {
 }
 if (!cfg.repos[cfg.default]) die(`default '${cfg.default}' אינו ברשימת repos`);
 
-const SESSIONS_DB_PATH = resolveDbPath((cfg as { db_path?: string }).db_path);
+const target = dbTarget(process.argv.find(a => a.startsWith("--db-path="))?.slice("--db-path=".length), cfg.db_path);
+const targetLabel = target.path ?? target.url;
+const remoteWriter = WANT_DB && target.path === undefined;
+const stateSuffix = remoteWriter && target.path === undefined
+  ? ".libsql-" + createHash("sha256").update(serverTargetKey(target)).digest("hex").slice(0, 16) + (WANT_FILES ? "" : "-db")
+  : "";
+const statePath = join(HOME, ".config", "agent-sessions", `export-state${stateSuffix}.json`);
+const lockPath = target.path ?? statePath;
 /** עקיפת שם-המכונה — לטעינת ארכיון של מכונה אחרת לאותו DB. */
 const MACHINE = process.argv.find((a) => a.startsWith("--machine="))?.split("=")[1] ?? cfg.machine;
 
 // ---------- rebuild-db: בונה את ה-DB מהארכיון הקיים (meta/*.json), בלי cass ----------
 if (REBUILD_DB) {
-  const releaseWriterLock = acquireWriterLock(SESSIONS_DB_PATH);
-  const sdb = new SessionsDb(SESSIONS_DB_PATH);
-  sdb.fillOnly = true;   // הארכיון ממלא פערים ואינו מצהיר מחדש ערך ישן
+  const releaseWriterLock = acquireWriterLock(lockPath);
   let files = 0, added = 0, bad = 0;
-  for (const root of Object.values(cfg.repos)) {
-    if (!root) continue;
-    const metaDir = join(root, "data", MACHINE, "meta");
-    if (!existsSync(metaDir)) continue;
-    for (const rel of new Bun.Glob("**/*.json").scanSync(metaDir)) {
-      try {
-        const { session, messages } = JSON.parse(readFileSync(join(metaDir, rel), "utf8"));
-        if (!session || !Array.isArray(messages)) { bad++; continue; }
-        added += sdb.upsertSession(session, messages);
-        files++;
-      } catch { bad++; }
-    }
-  }
-  sdb.close();
-  releaseWriterLock();
-  console.log(`rebuild-db [${MACHINE}] → ${SESSIONS_DB_PATH}\n  ${files} קבצי-מטא · ${added} הודעות חדשות · ${bad} דילוגים`);
+  try {
+    const sdb = await SessionsDb.open(target);
+    try {
+      sdb.fillOnly = true;
+      for (const root of Object.values(cfg.repos)) {
+        if (!root) continue;
+        const metaDir = join(root, "data", MACHINE, "meta");
+        if (!existsSync(metaDir)) continue;
+        for (const rel of new Bun.Glob("**/*.json").scanSync(metaDir)) {
+          let entry: { session: DbSession; messages: DbMsg[] };
+          try { entry = JSON.parse(readFileSync(join(metaDir, rel), "utf8")); }
+          catch { bad++; continue; }
+          if (!entry?.session || !Array.isArray(entry.messages)) { bad++; continue; }
+          added += await sdb.upsertSession(entry.session, entry.messages);
+          files++;
+        }
+      }
+    } finally { await sdb.close(); }
+  } finally { releaseWriterLock(); }
+  console.log(`rebuild-db [${MACHINE}] → ${targetLabel}\n  ${files} קבצי-מטא · ${added} הודעות חדשות · ${bad} דילוגים`);
   process.exit(0);
 }
 
@@ -231,8 +232,16 @@ let skippedRoute = 0, alreadyDone = 0, written = 0, totalBytes = 0;
 const redactStats: RedactStats = {};
 // DB נגזר — מקביל לקבצים. upsert אידמפוטנטי; מאוכלס רק לסשנים שנכתבים
 // בריצה הזו. לאכלוס מהארכיון הקיים: --rebuild-db.
-const releaseWriterLock = APPLY && WANT_DB ? acquireWriterLock(SESSIONS_DB_PATH) : null;
-const sdb = releaseWriterLock ? new SessionsDb(SESSIONS_DB_PATH) : null;
+const releaseWriterLock = APPLY && WANT_DB ? acquireWriterLock(lockPath) : null;
+const sdb = releaseWriterLock ? await SessionsDb.open(target) : null;
+let state: Record<string, string> = {};
+if (existsSync(statePath)) { try { state = JSON.parse(readFileSync(statePath, "utf8")); } catch { state = {}; } }
+const nextState: Record<string, string> = {};
+
+function currentArchive(jsonPath: string, mdPath: string, messageCount: number): boolean {
+  return !DB_BACKFILL && existsSync(jsonPath) && (!remoteWriter || existsSync(mdPath))
+    && isCurrent(jsonPath, messageCount);
+}
 let dbAdded = 0;
 
 for (const c of convs) {
@@ -256,7 +265,15 @@ for (const c of convs) {
   const mdPath = join(mdDir, base + ".md");
 
   const msgs = msgStmt!.all(c.id) as any[];
-  if (!DB_BACKFILL && existsSync(jsonPath) && isCurrent(jsonPath, msgs.length)) { alreadyDone++; continue; }
+  const cassKey = `cass:${repoName}/${String(c.id)}`;
+  const cassSignature = JSON.stringify([c.external_id, c.ended_at, msgs.length, c.title, c.primary_model]);
+  if (remoteWriter && !DB_BACKFILL && state[cassKey] === cassSignature) {
+    nextState[cassKey] = cassSignature;
+    alreadyDone++;
+    continue;
+  }
+  const archiveCurrent = currentArchive(jsonPath, mdPath, msgs.length);
+  if (archiveCurrent && (!sdb || !remoteWriter)) { alreadyDone++; continue; }
   const session = {
     export_version: EXPORT_VERSION,
     external_id: c.external_id, title: c.title, agent, machine: cfg.machine, project,
@@ -281,7 +298,9 @@ for (const c of convs) {
   const safeMsgs = msgs.map(m => ({
     role: m.role, author: m.author, created_at: iso(m.created_at),
     content: redact(m.content ?? "", redactStats) }));
-  if (sdb) dbAdded += sdb.upsertSession(session, safeMsgs);
+  if (sdb) dbAdded += await sdb.upsertSession(session, safeMsgs);
+  if (remoteWriter) nextState[cassKey] = cassSignature;
+  if (archiveCurrent) { alreadyDone++; continue; }
   const jsonBody = JSON.stringify({ session, messages: safeMsgs }, null, 2);
 
   const md = [
@@ -320,10 +339,6 @@ for (const c of convs) {
 // קריאת כל 342 המאגרים עולה ~67 שניות גם כשאין שינוי, ולכן יש דילוג
 // לפי חתימת גודל+mtime של ה-DB וה-WAL. מצב נשמר ב-.export-state.json
 // שיושב מחוץ לגיט (הוא מקומי למכונה ומשתנה בכל ריצה).
-const statePath = join(HOME, ".config", "agent-sessions", "export-state.json");
-let state: Record<string, string> = {};
-if (existsSync(statePath)) { try { state = JSON.parse(readFileSync(statePath, "utf8")); } catch { state = {}; } }
-const nextState: Record<string, string> = {};
 
 const stores = findStores(HOME);
 let cursorRead = 0, cursorSkipped = 0, cursorUnchanged = 0;
@@ -332,7 +347,11 @@ for (const st of stores) {
   nextState[st.path] = sig;
   if (!DB_BACKFILL && state[st.path] === sig) { cursorUnchanged++; continue; }
   const s = readStore(st.path, st.kind);
-  if (!s || !s.messages.length) { cursorSkipped++; continue; }
+  if (!s || !s.messages.length) {
+    if (remoteWriter && !s) delete nextState[st.path];
+    cursorSkipped++;
+    continue;
+  }
   cursorRead++;
   const wsRaw = s.cwd ?? null;
   const ws = wsRaw ? resolvePath(wsRaw) : null;
@@ -350,7 +369,8 @@ for (const st of stores) {
   const jsonDir = join(rs.root, "data", cfg.machine, "meta", project, agent);
   const jsonPath = join(jsonDir, base + ".json");
   const mdPath = join(mdDir, base + ".md");
-  if (!DB_BACKFILL && existsSync(jsonPath) && isCurrent(jsonPath, s.messages.length)) { alreadyDone++; continue; }
+  const archiveCurrent = currentArchive(jsonPath, mdPath, s.messages.length);
+  if (archiveCurrent && (!sdb || !remoteWriter)) { alreadyDone++; continue; }
 
   const session = {
     export_version: EXPORT_VERSION,
@@ -361,7 +381,8 @@ for (const st of stores) {
     blob_stats: s.blobStats,
   };
   const safeCursor = s.messages.map((m) => ({ ...m, content: redact(m.content, redactStats) }));
-  if (sdb) dbAdded += sdb.upsertSession(session, safeCursor);
+  if (sdb) dbAdded += await sdb.upsertSession(session, safeCursor);
+  if (archiveCurrent) { alreadyDone++; continue; }
   const jsonBody = JSON.stringify({ session, messages: safeCursor }, null, 2);
   const md = [
     `# ${s.title ?? "(ללא כותרת)"}`, "",
@@ -399,8 +420,11 @@ const ocDb = opencodeDbPath(HOME);
 let ocRead = 0, ocUnchanged = 0;
 const ocSig = opencodeSignature(ocDb);
 nextState[ocDb] = ocSig;
-if (!DB_BACKFILL && state[ocDb] === ocSig) { ocUnchanged = 1; }
-else for (const s of readOpencode(ocDb)) {
+if (!DB_BACKFILL && state[ocDb] === ocSig) ocUnchanged = 1;
+const ocSessions = ocUnchanged ? [] : readOpencode(ocDb);
+// The reader also returns [] on a temporary open or query failure.
+if (remoteWriter && !ocUnchanged && !ocSessions.length && existsSync(ocDb)) delete nextState[ocDb];
+for (const s of ocSessions) {
   const wsRaw = s.directory ?? null;
   const ws = wsRaw ? resolvePath(wsRaw) : null;
   const routed = routeOf(ws, ocDb);
@@ -417,7 +441,8 @@ else for (const s of readOpencode(ocDb)) {
   const jsonDir = join(rs.root, "data", cfg.machine, "meta", project, agent);
   const jsonPath = join(jsonDir, base + ".json");
   const mdPath = join(mdDir, base + ".md");
-  if (!DB_BACKFILL && existsSync(jsonPath) && isCurrent(jsonPath, s.messages.length)) { alreadyDone++; continue; }
+  const archiveCurrent = currentArchive(jsonPath, mdPath, s.messages.length);
+  if (archiveCurrent && (!sdb || !remoteWriter)) { alreadyDone++; continue; }
   ocRead++;
   const session = {
     export_version: EXPORT_VERSION,
@@ -431,7 +456,8 @@ else for (const s of readOpencode(ocDb)) {
     message_count: s.messages.length,
   };
   const safe = s.messages.map((m) => ({ ...m, content: redact(m.content, redactStats) }));
-  if (sdb) dbAdded += sdb.upsertSession(session, safe);
+  if (sdb) dbAdded += await sdb.upsertSession(session, safe);
+  if (archiveCurrent) { alreadyDone++; continue; }
   const jsonBody = JSON.stringify({ session, messages: safe }, null, 2);
   const md = [
     `# ${s.title ?? "(ללא כותרת)"}`, "",
@@ -472,7 +498,10 @@ for (const [sid, jsonlPath] of jsonlIdx) {
   nextState[sigKey] = sig;
   if (!DB_BACKFILL && state[sigKey] === sig) continue;
   const r = readJsonlSession(jsonlPath);
-  if (!r) continue;
+  if (!r) {
+    if (remoteWriter) delete nextState[sigKey];
+    continue;
+  }
   const wsRaw = r.meta.cwd ?? null;
   const ws = wsRaw ? resolvePath(wsRaw) : null;
   const routed = routeOf(ws, jsonlPath);
@@ -489,7 +518,8 @@ for (const [sid, jsonlPath] of jsonlIdx) {
   const jsonDir = join(rs.root, "data", cfg.machine, "meta", project, agent);
   const jsonPath = join(jsonDir, base + ".json");
   const mdPath = join(mdDir, base + ".md");
-  if (!DB_BACKFILL && existsSync(jsonPath) && isCurrent(jsonPath, r.messages.length)) { alreadyDone++; continue; }
+  const archiveCurrent = currentArchive(jsonPath, mdPath, r.messages.length);
+  if (archiveCurrent && (!sdb || !remoteWriter)) { alreadyDone++; continue; }
   claudeRead++;
   const session = {
     export_version: EXPORT_VERSION,
@@ -505,7 +535,8 @@ for (const [sid, jsonlPath] of jsonlIdx) {
     extra: redactDeep(m.extra, redactStats),
     heavy: redactDeep(m.heavy, redactStats),
   }));
-  if (sdb) dbAdded += sdb.upsertSession(session, safe);
+  if (sdb) dbAdded += await sdb.upsertSession(session, safe);
+  if (archiveCurrent) { alreadyDone++; continue; }
   // heavy נשמר דחוס ב-DB בלבד. ב-JSON של הארכיון הוא לא-דחוס ⇒ היה מנפח את
   // ריפו-הדאטה בגיט. extra (המטא) כן נכנס — הוא קטן ובעל-ערך.
   const jsonBody = JSON.stringify(
@@ -547,7 +578,10 @@ for (const [sid, rolloutPath] of codexIdx) {
   nextState[sigKey] = sig;
   if (!DB_BACKFILL && state[sigKey] === sig) continue;
   const r = readCodexSession(rolloutPath);
-  if (!r) continue;
+  if (!r) {
+    if (remoteWriter) delete nextState[sigKey];
+    continue;
+  }
   const wsRaw = r.meta.cwd ?? null;
   const ws = wsRaw ? resolvePath(wsRaw) : null;
   const routed = routeOf(ws, rolloutPath);
@@ -564,7 +598,8 @@ for (const [sid, rolloutPath] of codexIdx) {
   const jsonDir = join(rs.root, "data", cfg.machine, "meta", project, agent);
   const jsonPath = join(jsonDir, base + ".json");
   const mdPath = join(mdDir, base + ".md");
-  if (!DB_BACKFILL && existsSync(jsonPath) && isCurrent(jsonPath, r.messages.length)) { alreadyDone++; continue; }
+  const archiveCurrent = currentArchive(jsonPath, mdPath, r.messages.length);
+  if (archiveCurrent && (!sdb || !remoteWriter)) { alreadyDone++; continue; }
   codexRead++;
   // כותרת: thread_name מ-session_index אם יש; אחרת ההודעה האמיתית הראשונה
   // (ולא רשומת-בקרה, שהיא לרוב הראשונה בקובץ).
@@ -583,7 +618,8 @@ for (const [sid, rolloutPath] of codexIdx) {
     extra: redactDeep(m.extra, redactStats),
     heavy: redactDeep(m.heavy, redactStats),
   }));
-  if (sdb) dbAdded += sdb.upsertSession(session, safe);
+  if (sdb) dbAdded += await sdb.upsertSession(session, safe);
+  if (archiveCurrent) { alreadyDone++; continue; }
   const jsonBody = JSON.stringify(
     { session, messages: safe.map(({ heavy, ...rest }) => rest) }, null, 2);
   const md = [
@@ -614,14 +650,8 @@ for (const [sid, rolloutPath] of codexIdx) {
 
 // ---------- persist ----------
 const dbEnriched = sdb?.enrichedTotal ?? 0;
-if (sdb) sdb.close();
+if (sdb) await sdb.close();
 if (APPLY) {
-  // 🛑 ב-backfill *אין* לכתוב state: הוא היה מסמן מקורות כ"נראו", וייצוא
-  // הקבצים הבא היה מדלג על סשנים שמעולם לא אורכבו.
-  if (!DB_BACKFILL) {
-    mkdirSync(dirname(statePath), { recursive: true });
-    writeFileSync(statePath, JSON.stringify(nextState, null, 2));
-  }
   // index.jsonl ו-config.json הם ארטיפקטים של ארכיון-הקבצים — רק אם כותבים קבצים.
   if (WANT_FILES) for (const [name, st] of Object.entries(repoState)) {
     if (!st.indexLines.length && !st.dirty) continue;
@@ -629,6 +659,14 @@ if (APPLY) {
     mkdirSync(base, { recursive: true });
     if (st.dirty) writeFileSync(join(base, "config.json"), JSON.stringify({ paths: st.paths }, null, 2));
     if (st.indexLines.length) appendFileSync(join(base, "index.jsonl"), st.indexLines.join("\n") + "\n");
+  }
+  // Commit source signatures only after all database and archive writes.
+  // An offline route has unprocessed sessions, even when its source signature changed.
+  if (!DB_BACKFILL && (!remoteWriter || !offlineRepos.size)) {
+    mkdirSync(dirname(statePath), { recursive: true });
+    const tempState = `${statePath}.${process.pid}.tmp`;
+    writeFileSync(tempState, JSON.stringify(nextState, null, 2));
+    renameSync(tempState, statePath);
   }
 }
 releaseWriterLock?.();
@@ -645,7 +683,7 @@ for (const [repo, projects] of Object.entries(stats)) {
     console.log(`      ${String(s.convs).padStart(5)}  ${p.padEnd(34)} ${mb(s.bytes).padStart(8)}`);
   console.log();
 }
-console.log(`\nפלט: ${DB_BACKFILL ? "backfill" : OUT}${WANT_DB ? ` · DB ${SESSIONS_DB_PATH}${sdb ? ` · ${dbAdded} חדשות · ${dbEnriched} הועשרו` : ""}` : ""}`);
+console.log(`\nפלט: ${DB_BACKFILL ? "backfill" : OUT}${WANT_DB ? ` · DB ${targetLabel}${sdb ? ` · ${dbAdded} חדשות · ${dbEnriched} הועשרו` : ""}` : ""}`);
 console.log(`סה"כ לכתיבה: ${written} שיחות · ${mb(totalBytes)}`);
 console.log(`כבר קיימים (דילוג): ${alreadyDone}`);
 console.log(`דולגו ע"י routing (repo:null): ${skippedRoute}`);
