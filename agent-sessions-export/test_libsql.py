@@ -350,15 +350,18 @@ class HttpMode(FileMode):
             self.server.kill()
             self.server.wait()
 
-    def sql(self, namespace, sql, token="writer"):
+    def sql(self, namespace, sql, token="writer", *, query=False):
+        request = {"type": "execute", "stmt": {"sql": sql}} if query else {"type": "sequence", "sql": sql}
         auth = (self.temp / f"{token}.token").read_text().strip()
         req = Request(f"http://127.0.0.1:{self.api}/v3/pipeline", headers={
             "Content-Type": "application/json", "Authorization": "Bearer " + auth,
             "Host": f"{namespace}.localhost",
-        }, data=json.dumps({"requests": [{"type": "sequence", "sql": sql}, {"type": "close"}]}).encode())
+        }, data=json.dumps({"requests": [request, {"type": "close"}]}).encode())
         with urlopen(req, timeout=3) as response:
             result = json.load(response)["results"][0]
         self.assertEqual(result["type"], "ok", result)
+        if query:
+            return [[cell.get("value") for cell in row] for row in result["response"]["result"]["rows"]]
 
     def check_ask(self, env, *args, ok=True):
         env = env | {"SESSIONS_SEARCH_URL": self.search_url}
@@ -521,7 +524,14 @@ class HttpMode(FileMode):
         source_db = self.temp / "source.sqlite"
         source_cfg.write_text(json.dumps({"machine": "source-primary", "db_path": str(source_db)}))
         stamp = 1_800_000_000_000
-        large_blob = bytes(range(256)) * 9000
+        large_blob = bytes(range(256)) * 31_250
+        self.sql("sessions_heavy", """
+            CREATE TABLE message_heavy_parts (
+                message_id TEXT NOT NULL, part INTEGER NOT NULL,
+                total_bytes INTEGER NOT NULL, data BLOB NOT NULL,
+                PRIMARY KEY(message_id, part)
+            ) WITHOUT ROWID;
+        """)
         with closing(sqlite3.connect(source_db)) as con, con:
             con.executescript(SESSIONS_SQL)
             con.execute("ALTER TABLE messages ADD COLUMN heavy BLOB")
@@ -529,9 +539,11 @@ class HttpMode(FileMode):
             con.execute("INSERT INTO messages(id,content_hash,session_id,seq,role,text,updated_at,heavy) "
                         "VALUES('remote-message','hash','remote',0,'user','legacyneedle',?,?)",
                         (stamp, b"\x00\xff"))
-            con.execute("INSERT INTO messages(id,content_hash,session_id,seq,role,text,updated_at) "
-                        "VALUES('old-text','hash2','remote',1,'tool',CAST(X'61FF00' AS TEXT),?)", (stamp,))
-            con.execute("UPDATE messages SET heavy=? WHERE id='old-text'", (large_blob,))
+            con.execute("INSERT INTO messages(id,content_hash,session_id,seq,role,text,updated_at,heavy) "
+                        "VALUES('empty-heavy','hash-empty','remote',1,'tool','empty',?,X'')", (stamp,))
+            con.execute("INSERT INTO messages(id,content_hash,session_id,seq,role,text,updated_at,heavy) "
+                        "VALUES('old-text','hash2','remote',2,'tool',CAST(X'61FF00' AS TEXT),?,?)",
+                        (stamp, large_blob))
         ssh = self.temp / "source.py"
         ssh.write_text(
             "import os, shlex, subprocess, sys\n"
@@ -551,16 +563,53 @@ class HttpMode(FileMode):
         self.cli(*cli, env=writer, ok=False)
         peer["direction"] = "pull"
         sync_cfg.write_text(json.dumps({"peers": [peer]}))
+        # A failed part must roll back both the empty parent and previous parts.
+        self.sql("sessions_heavy", """CREATE TRIGGER fail_part BEFORE INSERT ON message_heavy_parts
+            WHEN NEW.part = 1 BEGIN SELECT RAISE(ABORT, 'synthetic part failure'); END;""")
+        self.assertIn("synthetic part failure", self.cli(*cli, env=writer, ok=False).stderr)
+        self.assertEqual(self.sql("sessions_heavy", """
+            SELECT (SELECT count(*) FROM message_heavy WHERE message_id='old-text'),
+                   (SELECT count(*) FROM message_heavy_parts WHERE message_id='old-text')
+        """, query=True), [["0", "0"]])
+        self.sql("sessions_heavy", "DROP TRIGGER fail_part")
+
+        # After the heavyweight transaction commits, a failed index transaction
+        # must leave the receipt, the prior cursor and a retryable complete BLOB.
+        self.sql("sessions", """CREATE TRIGGER fail_insert BEFORE INSERT ON messages
+            WHEN NEW.id = 'old-text' BEGIN SELECT RAISE(ABORT, 'synthetic index failure'); END;""")
+        self.assertIn("synthetic index failure", self.cli(*cli, env=writer, ok=False).stderr)
+        self.assertEqual(self.sql("sessions", """
+            SELECT key FROM export_state WHERE key IN
+                   ('sync:pulled:source-primary', 'sessions:pending_heavy:old-text')
+        """, query=True), [["sessions:pending_heavy:old-text"]])
+        self.assertEqual(self.sql("sessions", "SELECT id FROM messages WHERE id='old-text'", query=True), [])
+        self.assertEqual(self.sql("sessions_heavy", """
+            SELECT length(heavy), count(part), sum(length(data)), min(total_bytes), max(total_bytes)
+            FROM message_heavy JOIN message_heavy_parts USING (message_id) WHERE message_id='old-text'
+        """, query=True), [["0", "4", str(len(large_blob)), str(len(large_blob)), str(len(large_blob))]])
+        self.sql("sessions", "DROP TRIGGER fail_insert")
         result = json.loads(self.cli(*cli, env=writer).stdout)
-        self.assertEqual((result["since"], result["next"], result["message"]), (-1, stamp - 120_000, 2))
+        self.assertEqual((result["since"], result["next"], result["message"]), (-1, stamp - 120_000, 3))
+        self.assertEqual(self.sql("sessions", """
+            SELECT key FROM export_state WHERE key='sessions:pending_heavy:old-text'
+        """, query=True), [])
         self.assertEqual(json.loads(self.cli(*cli, env=writer).stdout)["since"], stamp - 120_000)
         out = self.temp / "backup"
         self.cli(BUN, "dump.ts", "--dir", str(out), env=backup)
         con = self.restored(out)
         self.assertEqual(con.execute("SELECT heavy FROM messages WHERE id='remote-message'").fetchone()[0], b"\x00\xff")
+        self.assertEqual(con.execute("SELECT heavy FROM messages WHERE id='empty-heavy'").fetchone()[0], b"")
         self.assertEqual(con.execute("SELECT hex(text) FROM messages WHERE id='old-text'").fetchone()[0], "61FF00")
         restored_blob = con.execute("SELECT heavy FROM messages WHERE id='old-text'").fetchone()[0]
-        self.assertTrue(restored_blob == large_blob, "multi-request BLOB must round-trip byte for byte")
+        self.assertTrue(restored_blob == large_blob, "partitioned BLOB must round-trip byte for byte")
+
+        # A missing final part must fail the dump before advancing its watermark.
+        self.sql("sessions_heavy", "DELETE FROM message_heavy_parts WHERE message_id='old-text' AND part=3")
+        state = self.temp / "invalid-dump.state"
+        broken = self.cli(BUN, "dump.ts", "--dir", str(self.temp / "invalid-dump"), "--state", str(state),
+                          env=backup, ok=False)
+        self.assertIn("incomplete heavy parts", broken.stderr)
+        self.assertFalse(state.exists())
         self.assertEqual(self.check_ask(self.reader, "legacyneedle", "--sessions")["results"][0]["total"], 1)
 
         # Shared receiver, independent peer cursor, and an export-only endpoint.

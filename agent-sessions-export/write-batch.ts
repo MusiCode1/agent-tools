@@ -1,7 +1,7 @@
 import type { Client, InStatement, ResultSet } from "@libsql/client";
 
-// Bound the number of statements and typical Hrana request size. A single
-// large record still travels intact and a rejected batch can be replayed.
+// Bound the number of statements and typical Hrana request size. A
+// large heavy value is committed as a set of bounded parts.
 export const WRITE_BATCH_ROWS = 100;
 export const WRITE_BATCH_BYTES = 2 * 1024 * 1024;
 
@@ -55,10 +55,12 @@ export async function writeBatch(index: Client, heavy: Client | undefined, state
             args: [id],
           });
           if (rowsAffected > 0) {
-            for (let offset = 0; offset < blob.byteLength; offset += WRITE_BATCH_BYTES) {
+            // The empty parent and all parts become visible together. A replay
+            // sees the parent only after the heavyweight payload has committed.
+            for (let offset = 0, part = 0; offset < blob.byteLength; offset += WRITE_BATCH_BYTES, part++) {
               await tx.execute({
-                sql: "UPDATE message_heavy SET heavy = CAST(heavy || ? AS BLOB) WHERE message_id = ?",
-                args: [blob.subarray(offset, offset + WRITE_BATCH_BYTES), id],
+                sql: "INSERT INTO message_heavy_parts(message_id, part, total_bytes, data) VALUES (?, ?, ?, ?)",
+                args: [id, part, blob.byteLength, blob.subarray(offset, offset + WRITE_BATCH_BYTES)],
               });
             }
           }

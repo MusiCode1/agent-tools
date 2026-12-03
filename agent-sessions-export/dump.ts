@@ -20,7 +20,7 @@
  *
  * שחזור: ‏zcat dumps/*.sql.gz | sqlite3 new.db
  */
-import type { InValue } from "@libsql/client";
+import type { Client, InValue } from "@libsql/client";
 import { dbTarget, openHeavy, openIndex, serverTargetKey } from "./connection";
 import { MESSAGE_COLUMNS, SESSION_COLUMNS, isTextColumn, sqlBytes } from "./columns";
 import { WRITE_BATCH_BYTES } from "./write-batch";
@@ -126,6 +126,34 @@ function syncDirectory(path: string) {
   try { fsyncSync(fd); }
   finally { closeSync(fd); }
 }
+
+async function readHeavyParts(heavy: Client, id: string): Promise<Buffer | undefined> {
+  const chunks: Buffer[] = [];
+  let total = 0, bytes = 0;
+  // Limit each Hrana response independently of the size of the full payload.
+  for (let part = 0; ; part++) {
+    const { rows: [row] } = await heavy.execute({
+      sql: `SELECT part, total_bytes, data FROM message_heavy_parts
+            WHERE message_id = ? ${part > 0 ? "AND part >= ?" : ""} ORDER BY part LIMIT 1`,
+      args: part > 0 ? [id, part] : [id],
+    });
+    if (!row) break;
+    const size = Number(row.total_bytes);
+    const data = Buffer.from(row.data as ArrayBuffer);
+    if (Number(row.part) !== part || !Number.isSafeInteger(size) || size <= 0
+        || (part > 0 && size !== total) || !data.byteLength || data.byteLength > WRITE_BATCH_BYTES
+        || bytes + data.byteLength > size) {
+      throw new Error(`invalid heavy parts for message ${id}`);
+    }
+    total = size;
+    bytes += data.byteLength;
+    chunks.push(data);
+  }
+  if (!chunks.length) return undefined; // Legacy empty inline BLOB.
+  if (bytes !== total) throw new Error(`incomplete heavy parts for message ${id}`);
+  return Buffer.concat(chunks, total);
+}
+
 try {
   const db = openIndex(target);
   try {
@@ -140,6 +168,9 @@ try {
       // Writers assign updated_at inside their index transaction. New commits
       // sort after this bound. A row enriched mid-dump belongs to a later delta.
       const upper = (await db.execute("SELECT MAX(updated_at) AS ceiling FROM messages")).rows[0].ceiling;
+      const hasHeavyParts = heavy && (await heavy.execute(
+        "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'message_heavy_parts'",
+      )).rows.length > 0;
       const messageColumns = heavy ? MESSAGE_COLUMNS.filter(c => c !== "heavy") : MESSAGE_COLUMNS;
       const pageSize = 100;
       const sessIdsSeen = new Set<string>();
@@ -228,7 +259,9 @@ try {
               const blobSize = Number(entry.size);
               const id = String(entry.message_id);
               if (size + blobSize > WRITE_BATCH_BYTES) await fetchBlobs();
-              if (blobSize > WRITE_BATCH_BYTES) {
+              if (blobSize === 0 && hasHeavyParts) {
+                heavyById.set(id, await readHeavyParts(heavy, id) ?? Buffer.alloc(0));
+              } else if (blobSize > WRITE_BATCH_BYTES) {
                 const chunks: Buffer[] = [];
                 for (let offset = 0; offset < blobSize; offset += WRITE_BATCH_BYTES) {
                   const { rows } = await heavy.execute({
