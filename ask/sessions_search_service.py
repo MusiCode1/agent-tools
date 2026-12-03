@@ -17,7 +17,7 @@ from sessions_search_http import (
     SessionsError, endpoint, post,
 )
 
-COUNT_CAP = 10_000
+COUNT_CAP = 500
 PROJECT_ROWID_BUDGET = 4096
 SCAN_STEPS = (40, 200, 800)
 SESSION_PAGE = 200

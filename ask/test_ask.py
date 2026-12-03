@@ -246,7 +246,7 @@ class SessionLookupTest(unittest.TestCase):
         self.assertEqual(self.server.calls, 1)
         out = json.loads(result.stdout)["results"][0]
         self.assertEqual((out["total"], out["capped"], out["scanned"], out["hits"]),
-                         (10_000, True, 800, []))
+                         (500, True, 800, []))
         scans = [(sql, params) for sql, params in self.upstream.queries if "with page(rowid)" in sql]
         probe, probe_params = self.upstream.queries[0]
         self.assertIn("idx_msg_session", probe)

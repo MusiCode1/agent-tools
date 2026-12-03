@@ -459,6 +459,7 @@ class HttpMode(FileMode):
             ("hello", ("--project", "fix", "--cli", "codex", "--role", "user", "--since", "2026-02-28"),
              ["hello סשנים cli-tool"]),
             ("cli-tool", (), ["hello סשנים cli-tool"]),
+            ("סשנים", (), ["hello סשנים cli-tool"]),
             ("סשנים", ("--no-word",), ["hello סשנים cli-tool"]),
             ("hiddenneedle", (), []),
         ):
