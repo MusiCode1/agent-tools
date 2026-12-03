@@ -117,8 +117,9 @@ class SessionLookupTest(unittest.TestCase):
         self.target = '--home-user--/common-d3bf0b65/2026-11-05_d3bf0b65_target'
         sibling = '--home-user--/common-d3bf0b65/2026-11-05_a88383c9_sibling'
         with closing(sqlite3.connect(db)) as con, con:
-            con.execute('create table sessions (session_id text, machine text, cli text, project text, cwd text, title text, started_at integer, ended_at integer, model text, model_provider text, parent_session_id text, usage text, meta text)')
+            con.execute('create table sessions (session_id text primary key, machine text, cli text, project text, cwd text, title text, started_at integer, ended_at integer, model text, model_provider text, parent_session_id text, usage text, meta text)')
             con.execute('create table messages (session_id text, role text, model text, ts integer, text text, seq integer, id text primary key)')
+            con.execute('create index idx_msg_session on messages(session_id)')
             for sid, project in ((self.target, 'fixture-project'), (sibling, 'foreign-project')):
                 con.execute('insert into sessions values (?,?,?,?,?,?,?,?,?,?,?,?,?)',
                             (sid,'test-machine','codex',project,'/tmp','Example',1,2,'test-model','test-provider',None,'{"tokens":3}','{"key":"value"}'))
@@ -169,6 +170,18 @@ class SessionLookupTest(unittest.TestCase):
         self.assertEqual([hit['session'] for hit in sessions['hits']],[self.target])
         self.assertEqual(sessions['hits'][0]['title'],'Example')
         self.assertEqual(sessions['hits'][0]['cwd'],'/tmp')
+        with closing(sqlite3.connect(self.upstream.db)) as con:
+            for sql, params in self.upstream.queries[:2]:
+                plan = [row[3] for row in con.execute("explain query plan " + sql, params)]
+                self.assertTrue(any("idx_msg_session (session_id=?)" in line for line in plan), plan)
+        with closing(sqlite3.connect(self.upstream.db)) as con, con:
+            con.execute("update sessions set cwd='/tmp/fixture'")
+        result = self.ask('hello', '--sessions', '--project', 'fixture', '--json', '-n', '2')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        out = json.loads(result.stdout)['results'][0]
+        self.assertEqual((out['total'], out['scanned']), (2, 2))
+        self.assertEqual([hit['project'] for hit in out['hits']],
+                         ['foreign-project', 'fixture-project'])
 
     def test_search_prefers_recently_ingested_messages(self):
         result = self.ask('hello','--sessions','--json','-n','2')
@@ -220,7 +233,7 @@ class SessionLookupTest(unittest.TestCase):
                         for seq in range(3, 10_005)]
             con.executemany("insert into messages values (?,?,?,?,?,?,?)", records)
             con.execute("insert into messages_fts(messages_fts) values('rebuild')")
-        result = self.ask("rust", "--sessions", "--json", "-n", str(2**80))
+        result = self.ask("rust", "--sessions", "--project", "xture", "--json", "-n", str(2**80))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.server.calls, 1)
         out = json.loads(result.stdout)["results"][0]

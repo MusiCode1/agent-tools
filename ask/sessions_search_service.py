@@ -113,8 +113,15 @@ def short_sid(sid):
     return match.group(1) if match else tail[:12]
 
 
-FTS_JOIN = (" from messages_fts f join messages m on m.rowid=f.rowid"
-            " join sessions s on s.session_id=m.session_id where messages_fts match ?")
+FTS_FROM = " from messages_fts f"
+MESSAGE_JOIN = " join messages m on m.rowid=f.rowid"
+FTS_MATCH = " where messages_fts match ?"
+FTS_JOIN = FTS_FROM + MESSAGE_JOIN + " join sessions s on s.session_id=m.session_id" + FTS_MATCH
+# Keep MATCH as an ordered FTS scan. A bare f.rowid IN can turn it into
+# one FTS seek per eligible rowid instead.
+PROJECT_ROWIDS = (" and +f.rowid in (select m.rowid from sessions s"
+                  " cross join messages m indexed by idx_msg_session"
+                  " on m.session_id=s.session_id where (s.project like ? or s.cwd like ?)")
 WINNER_SQL = ("select m.id, m.session_id, m.role, s.project, s.cli, m.ts, s.title, s.cwd,"
               " snippet(messages_fts,0,?,?,'…',?)" + FTS_JOIN + " and f.rowid=?")
 
@@ -131,25 +138,35 @@ def search(db, body):
     message_ids = body.get("message_ids", False)
     if not isinstance(filters, dict) or type(whole_word) is not bool or type(message_ids) is not bool:
         raise SessionsError("invalid sessions search options", 400)
+    if any(filters.get(key) is not None and not isinstance(filters[key], str)
+           for key in ("role", "cli", "project")):
+        raise SessionsError("invalid sessions search filter", 400)
     query = fts_query(term)
-    cond = FTS_JOIN
+    regs = [regex for part in term_parts(term) if (regex := part_re(part))]
+    read_text = whole_word and bool(regs)
+    project = filters.get("project")
     params = [query]
-    for key, clause in (("role", " and m.role = ?"), ("cli", " and s.cli = ?"),
-                        ("project", " and (s.project like ? or s.cwd like ?)")):
+    cond = FTS_JOIN
+    if project:
+        cond = PROJECT_ROWIDS
+        params.extend([f"%{project}%"] * 2)
+    for key, clause in (("role", " and m.role = ?"), ("cli", " and s.cli = ?")):
         value = filters.get(key)
-        if value is not None and not isinstance(value, str):
-            raise SessionsError("invalid sessions search filter", 400)
         if value:
             cond += clause
-            params.extend([f"%{value}%"] * 2 if key == "project" else [value])
+            params.append(value)
     if "since_ms" in filters:
         cond += " and m.ts >= ?"
         params.append(integer(filters, "since_ms", -(2**63), 2**63 - 1))
 
-    regs = [regex for part in term_parts(term) if (regex := part_re(part))]
-    columns = "select f.rowid, m.text" if whole_word and regs else "select f.rowid, null"
+    page_cond = cond
+    if project:
+        project_match = FTS_MATCH + cond + ")"
+        cond = FTS_FROM + project_match
+        page_cond = FTS_FROM + (MESSAGE_JOIN if read_text else "") + project_match
+    columns = "select f.rowid, m.text" if read_text else "select f.rowid, null"
     count_sql = "select count(*) from (select 1" + cond + " limit ?)"
-    page_sql = columns + cond
+    page_sql = columns + page_cond
     order = " order by f.rowid desc limit ?"
     count, first = db.queries([
         (count_sql, [*params, COUNT_CAP]),
