@@ -124,8 +124,10 @@ FTS_JOIN = FTS_FROM + MESSAGE_JOIN + " join sessions s on s.session_id=m.session
 PROJECT_SESSIONS = " from sessions s where (s.project like ? or s.cwd like ?)"
 PROJECT_MESSAGES = (" from sessions s cross join messages m indexed by idx_msg_session"
                     " on m.session_id=s.session_id where (s.project like ? or s.cwd like ?)")
-WINNER_SQL = ("select m.id, m.session_id, m.role, s.project, s.cli, m.ts, s.title, s.cwd,"
-              " snippet(messages_fts,0,?,?,'…',?)" + FTS_JOIN + " and f.rowid=?")
+WINNER_SQL = ("select f.rowid, m.id, m.session_id, m.role, s.project, s.cli, m.ts, s.title, s.cwd,"
+              " snippet(messages_fts,0,?,?,'…',?) from wanted cross join messages_fts f"
+              + MESSAGE_JOIN + " join sessions s on s.session_id=m.session_id" + FTS_MATCH
+              + " and f.rowid=wanted.rowid")
 # Trigram requires at least three characters. Bound the size of the Hebrew
 # OR expansion and leave longer literals on the existing path.
 SINGLE_WORD = re.compile(r'[ \t\r\n]*("?)([a-zA-Z0-9_]{3,128}|[א-ת]{3,128})\1[ \t\r\n]*')
@@ -247,7 +249,8 @@ def search(db, body):
         columns = "select f.rowid"
     else:
         columns = "select f.rowid, m.text" if read_text else "select f.rowid, null"
-    count_sql = "select count(*) from (select 1" + cond + " limit ?)"
+    count_order = " order by f.rowid desc" if project else ""
+    count_sql = "select count(*) from (select 1" + cond + count_order + " limit ?)"
     page_sql = columns + page_cond
     order = " order by f.rowid desc limit ?"
     count, first = db.queries([
@@ -275,12 +278,16 @@ def search(db, body):
                 break
         if winners:
             token_count = min(max(ctx * 5, 10), 64)
-            snippets = db.queries([(WINNER_SQL, [HL_OPEN, HL_CLOSE, token_count, query, rowid])
-                                   for rowid, _ in winners], search=True)
-            for result, (_, full_text) in zip(snippets, winners):
-                if not result.rows:
+            rowids = [rowid for rowid, _ in winners]
+            values = ",".join("(?)" for _ in rowids)
+            snippets = db.query(f"with wanted(rowid) as (values {values}) " + WINNER_SQL,
+                                [*rowids, HL_OPEN, HL_CLOSE, token_count, query], search=True)
+            by_rowid = {rowid: fields for rowid, *fields in snippets.rows}
+            for rowid, full_text in winners:
+                fields = by_rowid.get(rowid)
+                if fields is None:
                     continue
-                mid, sid, role, project, cli, ts, title, cwd, snip = result.rows[0]
+                mid, sid, role, project, cli, ts, title, cwd, snip = fields
                 text = html.unescape((snip or "").replace(HL_OPEN, "").replace(HL_CLOSE, ""))
                 if full_text is not None and not any(reg.search(text) for reg in regs):
                     text = window(full_text, regs, min(ctx, 64))

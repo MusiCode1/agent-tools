@@ -255,7 +255,7 @@ class SessionLookupTest(unittest.TestCase):
         self.assertEqual([scans[0][1][3:4], *[params[3:5] for _, params in scans[1:]]],
                          [[40], [9966, 160], [9806, 600]])
         self.assertTrue(all("f.rowid < ?" in sql for sql, _ in scans[1:]))
-        self.assertFalse(any(sql == WINNER_SQL for sql, _ in self.upstream.queries))
+        self.assertFalse(any(sql.endswith(WINNER_SQL) for sql, _ in self.upstream.queries))
         with closing(sqlite3.connect(self.upstream.db)) as con:
             sent_text = [value for sql, params in scans
                          for _, value in con.execute(sql, params) if value is not None]
@@ -268,7 +268,9 @@ class SessionLookupTest(unittest.TestCase):
         out = json.loads(result.stdout)["results"][0]
         self.assertEqual(out["scanned"], 40)
         self.assertEqual(len(out["hits"]), 3)
-        self.assertEqual(sum(sql == WINNER_SQL for sql, _ in self.upstream.queries), 3)
+        snippets = [(sql, params) for sql, params in self.upstream.queries if sql.endswith(WINNER_SQL)]
+        self.assertEqual(len(snippets), 1)
+        self.assertEqual(len(snippets[0][1]), 7)
         self.assertFalse(any("messages_words_fts" in sql for sql, _ in self.upstream.queries))
 
     def test_full_messages_and_suffix_star(self):
