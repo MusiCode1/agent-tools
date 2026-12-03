@@ -94,9 +94,13 @@ def fts_query(term):
     """מונח → שאילתת FTS5. מילה עם מקף, נקודה, נתיב או נקודתיים נעטפת במרכאות.
 
     בלי זה `agents-kb-tools` נקרא כביטוי עם אופרטור ו-`gui-portal` כעמודה,
-    וה-DB זורק `no such column`. מחרוזת שכבר מכילה מרכאות עוברת כמו שהיא —
-    המשתמש בחר בה תחביר FTS במפורש.
+    וה-DB זורק `no such column`. מחרוזת שכבר מכילה מרכאות משתמשת בתחביר FTS.
     """
+    # A complete trigram cannot be a proper prefix of another trigram.
+    # Avoid FTS5's more expensive prefix lookup for a single quoted ASCII term.
+    quoted_prefix = re.fullmatch(r'\s*("[A-Za-z0-9_]{3,}")\s*\*\s*', term)
+    if quoted_prefix:
+        return quoted_prefix.group(1)
     if '"' in term:
         return term
     return " ".join(tok if re.fullmatch(r"\w+", tok) else '"' + tok + '"'
