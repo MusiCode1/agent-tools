@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Regression checks for session IDs, JSON metadata, word filtering and the comms source."""
+from contextlib import closing
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.machinery
 import importlib.util
 import json
@@ -9,11 +11,101 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+from threading import Thread
 import time
 import unittest
+from unittest.mock import patch
 
 
 ASK = Path(__file__).with_name('ask')
+from sessions_search_http import SessionsError, post
+from sessions_search_service import SearchHandler, SearchServer, WINNER_SQL
+
+
+def start_server(test, server):
+    thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
+    thread.start()
+    test.addCleanup(thread.join)
+    test.addCleanup(server.server_close)
+    test.addCleanup(server.shutdown)
+    return f"http://127.0.0.1:{server.server_port}"
+
+
+def hrana_cell(value):
+    if value is None:
+        return {"type": "null"}
+    if isinstance(value, int):
+        return {"type": "integer", "value": str(value)}
+    return {"type": "text", "value": value}
+
+
+class TestHranaHandler(BaseHTTPRequestHandler):
+    """Run the actual service's SQL against a small SQLite trigram fixture."""
+    def log_message(self, format, *args):
+        pass
+
+    def do_POST(self):
+        server = self.server
+        server.auth_calls += 1
+        if self.headers.get("Host") != "sessions.localhost":
+            self.send_error(404)
+            return
+        if self.headers.get("Authorization") != "Bearer synthetic":
+            self.send_error(401)
+            return
+        if server.status:
+            self.send_response(server.status)
+            self.send_header("Location", "/redirect-target")
+            self.end_headers()
+            return
+        requests = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["requests"]
+        results = []
+        with closing(sqlite3.connect(server.db.as_uri() + "?mode=ro", uri=True)) as con:
+            for request in requests:
+                if request["type"] == "close":
+                    results.append({"type": "ok"})
+                    continue
+                sql = request["stmt"]["sql"]
+                params = [int(a["value"]) if a["type"] == "integer" else a["value"]
+                          for a in request["stmt"]["args"]]
+                server.queries.append((sql, params))
+                try:
+                    cur = con.execute(sql, params)
+                    result = {"cols": [{"name": c[0]} for c in cur.description],
+                              "rows": [[hrana_cell(v) for v in row] for row in cur]}
+                    results.append({"type": "ok", "response": {"result": result}})
+                except sqlite3.Error:
+                    results.append({"type": "error", "error": {"code": "SQLITE_ERROR"}})
+        wire = json.dumps({"results": results}).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(wire)))
+        self.end_headers()
+        self.wfile.write(wire)
+
+
+class CountSearchHandler(SearchHandler):
+    def do_POST(self):
+        self.server.calls += 1
+        super().do_POST()
+
+
+
+class SessionsTransportTest(unittest.TestCase):
+    def test_connect_timeout_means_server_unavailable(self):
+        # Let urllib itself wrap the socket exception in URLError.
+        with patch("http.client.HTTPConnection.connect", side_effect=TimeoutError):
+            with self.assertRaises(SessionsError) as raised:
+                post("http://127.0.0.1:1/search", {}, {}, timeout=1)
+        self.assertEqual(raised.exception.status, 503)
+        self.assertEqual(str(raised.exception), "sessions search server unavailable")
+
+    def test_read_timeout_means_query_timed_out(self):
+        with patch("http.client.HTTPConnection.request"), patch(
+                "http.client.HTTPConnection.getresponse", side_effect=TimeoutError):
+            with self.assertRaises(SessionsError) as raised:
+                post("http://127.0.0.1:1/search", {}, {}, timeout=1)
+        self.assertEqual(raised.exception.status, 504)
+        self.assertEqual(str(raised.exception), "sessions search query timed out")
 
 
 class SessionLookupTest(unittest.TestCase):
@@ -22,24 +114,32 @@ class SessionLookupTest(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.home = Path(self.temp.name)
         db = self.home / 'sessions.db'
-        config = self.home / '.config/agent-sessions/config.json'
-        config.parent.mkdir(parents=True)
-        config.write_text(json.dumps({'db_path':str(db)}))
         self.target = '--home-user--/common-d3bf0b65/2026-11-05_d3bf0b65_target'
         sibling = '--home-user--/common-d3bf0b65/2026-11-05_a88383c9_sibling'
-        with sqlite3.connect(db) as con:
+        with closing(sqlite3.connect(db)) as con, con:
             con.execute('create table sessions (session_id text, machine text, cli text, project text, cwd text, title text, started_at integer, ended_at integer, model text, model_provider text, parent_session_id text, usage text, meta text)')
-            con.execute('create table messages (session_id text, role text, model text, ts integer, text text, seq integer)')
+            con.execute('create table messages (session_id text, role text, model text, ts integer, text text, seq integer, id text primary key)')
             for sid, project in ((self.target, 'fixture-project'), (sibling, 'foreign-project')):
                 con.execute('insert into sessions values (?,?,?,?,?,?,?,?,?,?,?,?,?)',
                             (sid,'test-machine','codex',project,'/tmp','Example',1,2,'test-model','test-provider',None,'{"tokens":3}','{"key":"value"}'))
-                con.execute('insert into messages values (?,?,?,?,?,?)', (sid,'user','test-model',1,'hello',1))
+                con.execute('insert into messages values (?,?,?,?,?,?,?)', (sid,'user','test-model',1,'hello',1,project + '-1'))
             con.execute("create virtual table messages_fts using fts5(text, content='messages', content_rowid='rowid', tokenize='trigram')")
             con.execute("insert into messages_fts(messages_fts) values('rebuild')")
 
-    def ask(self, *args):
-        env = {**os.environ, 'HOME':str(self.home)}
-        return subprocess.run([sys.executable,str(ASK),*args],env=env,text=True,capture_output=True)
+        upstream = ThreadingHTTPServer(("127.0.0.1", 0), TestHranaHandler)
+        upstream.db, upstream.queries = db, []
+        upstream.status = upstream.auth_calls = 0
+        self.upstream = upstream
+        db_url = start_server(self, upstream) + "/v3/pipeline"
+        self.server = SearchServer(("127.0.0.1", 0), db_url, "sessions.localhost")
+        self.server.RequestHandlerClass = CountSearchHandler
+        self.server.calls = 0
+        self.url = start_server(self, self.server)
+
+    def ask(self, *args, **overrides):
+        env = {**os.environ, 'HOME': str(self.home), 'SESSIONS_SEARCH_URL': self.url,
+               'SESSIONS_DB_AUTH_TOKEN_FILE': '', 'SESSIONS_DB_AUTH_TOKEN': 'synthetic', **overrides}
+        return subprocess.run([sys.executable, str(ASK), *args], env=env, text=True, capture_output=True)
 
     def test_short_id_ignores_parent_directory_matches(self):
         result = self.ask('session','d3bf0b65','--json')
@@ -78,10 +178,25 @@ class SessionLookupTest(unittest.TestCase):
         self.assertEqual([hit['project'] for hit in sessions['hits']],
                          ['foreign-project','fixture-project'])
 
+    def test_message_ids_are_opt_in(self):
+        default = self.ask("hello", "--sessions", "--json")
+        self.assertEqual(default.returncode, 0, default.stderr)
+        hit = json.loads(default.stdout)["results"][0]["hits"][0]
+        self.assertEqual(set(hit), {"session", "short", "role", "project", "cli",
+                                    "ts", "title", "cwd", "text"})
+        explicit = self.ask("hello", "--sessions", "--json", "--message-ids")
+        self.assertEqual(explicit.returncode, 0, explicit.stderr)
+        with_id = json.loads(explicit.stdout)["results"][0]["hits"][0]
+        self.assertEqual(with_id, {**hit, "id": "foreign-project-1"})
+
+        human = self.ask("hello", "--sessions", "--message-ids")
+        self.assertEqual(human.returncode, 0, human.stderr)
+        self.assertIn("ask msg foreign-project-1 --sessions", human.stdout)
+
     def test_search_term_with_hyphen_and_path(self):
-        with sqlite3.connect(self.home / 'sessions.db') as con:
-            con.execute('insert into messages values (?,?,?,?,?,?)',
-                        (self.target,'user','test-model',3,'run agents-kb-tools from portal/scripts',2))
+        with closing(sqlite3.connect(self.home / 'sessions.db')) as con, con:
+            con.execute('insert into messages values (?,?,?,?,?,?,?)',
+                        (self.target,'user','test-model',3,'run agents-kb-tools from portal/scripts',2,'path-case'))
             con.execute("insert into messages_fts(messages_fts) values('rebuild')")
         for term in ('agents-kb-tools', 'portal/scripts'):
             result = self.ask(term,'--sessions','--json')
@@ -89,14 +204,130 @@ class SessionLookupTest(unittest.TestCase):
             self.assertEqual(json.loads(result.stdout)['results'][0]['total'],1)
 
     def test_phrase_and_hebrew_prefix_survive_word_filter(self):
-        with sqlite3.connect(self.home / 'sessions.db') as con:
+        with closing(sqlite3.connect(self.home / 'sessions.db')) as con, con:
             for seq, text in ((3, 'run git worktree prune now'), (4, 'אני מאחר לפגישה של הצוות')):
-                con.execute('insert into messages values (?,?,?,?,?,?)', (self.target,'user','test-model',seq,text,seq))
+                con.execute('insert into messages values (?,?,?,?,?,?,?)', (self.target,'user','test-model',seq,text,seq,f"msg-{seq}"))
             con.execute("insert into messages_fts(messages_fts) values('rebuild')")
         for term in ('"worktree prune"', 'פגישה'):
             result = self.ask(term,'--sessions','--json')
             self.assertEqual(result.returncode,0,result.stderr)
             self.assertEqual(len(json.loads(result.stdout)['results'][0]['hits']),1,term)
+
+    def test_search_resumes_by_rowid_caps_candidates_and_snippets_only_winners(self):
+        with closing(sqlite3.connect(self.upstream.db)) as con, con:
+            records = [(self.target, "user", None, 2, "rust", 2, "winner")]
+            records += [(self.target, "user", None, 3, "trust " * 2, seq, f"loser-{seq}")
+                        for seq in range(3, 10_005)]
+            con.executemany("insert into messages values (?,?,?,?,?,?,?)", records)
+            con.execute("insert into messages_fts(messages_fts) values('rebuild')")
+        result = self.ask("rust", "--sessions", "--json", "-n", str(2**80))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.server.calls, 1)
+        out = json.loads(result.stdout)["results"][0]
+        self.assertEqual((out["total"], out["capped"], out["scanned"], out["hits"]),
+                         (10_000, True, 800, []))
+        scans = [(sql, params) for sql, params in self.upstream.queries if sql.startswith("select f.rowid")]
+        self.assertEqual([params[-1] for _, params in scans], [40, 160, 600])
+        self.assertEqual([params[-2] for _, params in scans[1:]], [9966, 9806])
+        self.assertTrue(all("f.rowid < ?" in sql for sql, _ in scans[1:]))
+        self.assertFalse(any(sql == WINNER_SQL for sql, _ in self.upstream.queries))
+
+        self.upstream.queries.clear()
+        result = self.ask("rust", "--sessions", "--no-word", "--json", "-n", "3")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.server.calls, 2)
+        out = json.loads(result.stdout)["results"][0]
+        self.assertEqual(out["scanned"], 40)
+        self.assertEqual(len(out["hits"]), 3)
+        self.assertEqual(sum(sql == WINNER_SQL for sql, _ in self.upstream.queries), 3)
+
+    def test_full_messages_and_suffix_star(self):
+        with closing(sqlite3.connect(self.upstream.db)) as con, con:
+            for seq, text in enumerate(("trust", "trust " * 100 + " rust ",
+                                        "rustic", "בפגישות", "prefix phrasebook"), 2):
+                con.execute("insert into messages values (?,?,?,?,?,?,?)",
+                            (self.target, "user", None, None, text, seq, f"word-{seq}"))
+            con.execute("insert into messages_fts(messages_fts) values('rebuild')")
+        for query, options, total, expected in (
+                ("rust", (), 3, ["word-3"]),
+                ("rust*", (), 0, []),
+                ("פגיש*", (), 0, []),
+                ("rust*", ("--no-word",), 0, []),
+                ('"rust"*', (), 3, ["word-3"]),
+                ('"rust"*', ("--no-word",), 3, ["word-4", "word-3", "word-2"]),
+                ('"פגיש"*', ("--no-word",), 1, ["word-5"]),
+                ('"prefix phrase"*', (), 1, []),
+                ('"prefix phrase"*', ("--no-word",), 1, ["word-6"]),
+                ("rust", ("--stem",), 3, ["word-3"])):
+            result = self.ask(query, "--sessions", "--json", "--message-ids", "--context", "2", *options)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            sessions = json.loads(result.stdout)["results"][0]
+            hits = sessions["hits"]
+            self.assertEqual(sessions["total"], total, query)
+            self.assertEqual([hit["id"] for hit in hits], expected, query)
+            if query == "rust":
+                self.assertIn("rust", hits[0]["text"].split())
+
+    def test_since_uses_reader_midnight_and_other_filters(self):
+        with closing(sqlite3.connect(self.upstream.db)) as con, con:
+            cutoff = 1767218400000  # 2026-01-01 00:00 in Asia/Jerusalem.
+            records = [(self.target, "assistant", None, cutoff, "hello", 2, "expected"),
+                       (self.target, "assistant", None, cutoff - 1, "hello", 3, "too-early"),
+                       (self.target, "user", None, cutoff, "hello", 4, "wrong-role")]
+            con.executemany("insert into messages values (?,?,?,?,?,?,?)", records)
+            con.execute("insert into messages_fts(messages_fts) values('rebuild')")
+        result = self.ask("hello", "--sessions", "--json", "--message-ids", "--since", "2026-01-01",
+                          "--role", "assistant", "--cli", "codex", "--project", "xture",
+                          TZ="Asia/Jerusalem")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        out = json.loads(result.stdout)["results"][0]
+        self.assertEqual(out["total"], 1)
+        self.assertEqual([hit["id"] for hit in out["hits"]], ["expected"])
+
+    def test_session_message_lookup_and_literal_prefix(self):
+        with closing(sqlite3.connect(self.upstream.db)) as con, con:
+            for seq, id_ in [(2, "fixture[2]-exact"), (3, "fixture[2]-other"), (4, "fixture2")]:
+                con.execute("insert into messages values (?,?,?,?,?,?,?)",
+                            (self.target, "assistant", None, 1, id_, seq, id_))
+        cases = [("fixture[2]-exact", "fixture[2]-exact"), ("fixture[2]-e", "fixture[2]-exact"),
+                 ("fixture-project-1", "fixture-project-1"), ("fixture2", "fixture2")]
+        for ref, target in cases:
+            result = self.ask("msg", ref, "--sessions", "--json", "--around", "1")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            data = json.loads(result.stdout)
+            self.assertEqual(data["session"]["id"], self.target)
+            matched = [msg["id"] for msg in data["messages"] if msg["match"]]
+            self.assertEqual(matched, [target])
+        self.assertEqual(self.server.calls, len(cases))
+        result = self.ask("msg", "fixture[2]", "--sessions")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("להאריך את המזהה", result.stderr)
+
+    def test_authentication_and_errors(self):
+        for args in (("nothing", "--sessions"), ("session", "missing"),
+                     ("msg", "fixture", "--sessions")):
+            before = self.upstream.auth_calls
+            result = self.ask(*args, SESSIONS_DB_AUTH_TOKEN="bogus")
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("authentication failed", result.stdout + result.stderr)
+            self.assertEqual(self.upstream.auth_calls, before + 1)
+        self.assertEqual(self.ask("nothing", "--sessions").returncode, 0)
+        self.assertEqual(self.ask("session", "missing").returncode, 2)
+        result = self.ask("hello", "--sessions", "--json", SESSIONS_DB_AUTH_TOKEN="")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("token missing", json.loads(result.stdout)["results"][0]["error"])
+        result = self.ask("hello", "--sessions", SESSIONS_SEARCH_URL="http://127.0.0.1:1")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("server unavailable", result.stdout)
+        self.upstream.status = 504
+        result = self.ask("hello", "--sessions")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("query timed out", result.stdout)
+        self.upstream.status = 307
+        before = self.upstream.auth_calls
+        result = self.ask("hello", "--sessions")
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(self.upstream.auth_calls, before + 1)
 
 
 def load_script(path, name):
@@ -215,8 +446,9 @@ class CommsSearchTest(unittest.TestCase):
         out, _ = self.search('פגישה', '--comms')
         self.assertTrue(any('wa/personal' in w for w in out['warnings']), out['warnings'])
         self.db.unlink()
-        _, comms = self.search('פגישה', '--comms')
-        self.assertIn('comms-index update', comms['error'])
+        result = self.ask('פגישה', '--comms', '--json')
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('comms-index update', json.loads(result.stdout)['results'][0]['error'])
 
 
 if __name__ == '__main__':

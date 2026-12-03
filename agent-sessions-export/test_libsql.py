@@ -8,7 +8,9 @@ from pathlib import Path
 import socket
 import sqlite3
 import subprocess
+import sys
 import tempfile
+from threading import Thread
 import time
 import unittest
 from urllib.error import HTTPError, URLError
@@ -16,6 +18,9 @@ from urllib.request import Request, urlopen
 import zlib
 
 ROOT = Path(__file__).resolve().parent
+ASK_DIR = ROOT.parent / "ask"
+sys.path.insert(0, str(ASK_DIR))
+from sessions_search_service import SearchServer
 BUN = os.environ.get("BUN", "bun")
 SESSIONS_SQL = """
 CREATE TABLE sessions (session_id TEXT PRIMARY KEY, machine TEXT, cli TEXT, project TEXT,
@@ -325,6 +330,17 @@ class HttpMode(FileMode):
         }
         self.sql("sessions", SESSIONS_SQL)
         self.sql("sessions_heavy", HEAVY_SQL)
+        self.search_server = SearchServer(
+            ("127.0.0.1", 0), f"http://127.0.0.1:{self.api}/v3/pipeline",
+            "sessions.sessions-db.internal",
+        )
+        self.addCleanup(self.search_server.server_close)
+        search_thread = Thread(target=self.search_server.serve_forever,
+                               kwargs={"poll_interval": 0.02})
+        search_thread.start()
+        self.addCleanup(search_thread.join)
+        self.addCleanup(self.search_server.shutdown)
+        self.search_url = f"http://127.0.0.1:{self.search_server.server_port}"
 
     def stop_server(self):
         self.server.terminate()
@@ -344,8 +360,12 @@ class HttpMode(FileMode):
             result = json.load(response)["results"][0]
         self.assertEqual(result["type"], "ok", result)
 
-    def check_ask(self, env, *args):
-        return json.loads(self.cli("python3", str(ROOT.parent / "ask/ask"), *args, "--json", env=env).stdout)
+    def check_ask(self, env, *args, ok=True):
+        env = env | {"SESSIONS_SEARCH_URL": self.search_url}
+        result = self.cli(sys.executable, str(ASK_DIR / "ask"), *args, "--json", env=env, ok=ok)
+        if not ok:
+            self.assertEqual(result.returncode, 2, result.stderr + result.stdout)
+        return json.loads(result.stdout)
 
     def route_by_host(self, env):
         url = f"http://127.0.0.1:{self.api}"
@@ -380,22 +400,34 @@ class HttpMode(FileMode):
         self.assertEqual(json.loads(zlib.decompress(con.execute(
             "SELECT heavy FROM messages WHERE role='assistant'").fetchone()[0])), [{"answer": "fixture"}])
         for term, args, expected in (
-            ("hello", ("--project", "fix", "--cli", "codex", "--role", "user", "--since", "2026-02-28"), 1),
-            ("cli-tool", (), 1), ("סשנים", ("--no-word",), 1), ("hiddenneedle", (), 0),
+            ("hello", ("--project", "fix", "--cli", "codex", "--role", "user", "--since", "2026-02-28"),
+             ["hello סשנים cli-tool"]),
+            ("cli-tool", (), ["hello סשנים cli-tool"]),
+            ("סשנים", ("--no-word",), ["hello סשנים cli-tool"]),
+            ("hiddenneedle", (), []),
         ):
-            actual = self.check_ask(self.reader, term, "--sessions", *args)
-            local = self.check_ask(self.env, term, "--sessions", *args)
-            self.assertEqual(actual, local)
-            self.assertEqual(actual["results"][0]["total"], expected)
+            with self.subTest(term=term, args=args):
+                actual = self.check_ask(self.reader, term, "--sessions", *args)["results"][0]
+                self.assertEqual(actual["total"], len(expected))
+                self.assertEqual([hit["text"] for hit in actual["hits"]], expected)
+        with closing(sqlite3.connect(self.file_db)) as local:
+            local.row_factory = sqlite3.Row
+            session = dict(local.execute("SELECT * FROM sessions").fetchone())
+            messages = [dict(row) for row in local.execute(
+                "SELECT role, model, ts, text FROM messages ORDER BY seq, rowid")]
         self.assertEqual(self.check_ask(self.reader, "session", "fixture"),
-                         self.check_ask(self.env, "session", "fixture"))
+                         {"session": {"id": session["session_id"], **session}, "messages": messages})
         self.assertEqual(json.loads(self.cli(BUN, "sq.ts", "--session", "fixture", "--json",
                                              env=self.reader).stdout)["session"]["title"], "Original")
         self.assertEqual(json.loads(self.cli(BUN, "sq.ts", "hello", "--json", env=self.reader).stdout)["total"], 2)
-        self.assertIn("error", self.check_ask(self.writer | {
-            "SESSIONS_DB_AUTH_TOKEN_FILE": str(self.temp / "reader.token"),
-            "SESSIONS_DB_URL": self.writer["SESSIONS_DB_HEAVY_URL"],
-        }, "hello", "--sessions")["results"][0])
+
+        invalid_token = self.temp / "invalid.token"
+        invalid_token.write_text("invalid.jwt.signature")
+        failed = self.check_ask(
+            self.reader | {"SESSIONS_DB_AUTH_TOKEN_FILE": str(invalid_token)},
+            "missingneedle", "--sessions", ok=False,
+        )["results"][0]
+        self.assertEqual(failed["error"], "sessions search authentication failed")
 
     def test_normal_export_retry_viewer_and_paged_session(self):
         writer = self.route_by_host(self.writer)
@@ -439,10 +471,21 @@ class HttpMode(FileMode):
         actual = self.check_ask(reader, "session", "cass-session")
         self.assertEqual(len(actual["messages"]), 205)
         self.assertEqual(actual["messages"][-1]["text"], "sample row 204")
-        self.assertEqual(self.check_ask(reader, "sample", "--sessions")["results"][0]["total"], 205)
-        for bad_route in ("", "sessions_heavy.sessions-db.internal"):
-            result = self.check_ask(reader | {"SESSIONS_DB_HOST": bad_route}, "sample", "--sessions")
-            self.assertIn("error", result["results"][0])
+        search = self.check_ask(reader, "sample", "--sessions")
+        self.assertEqual(search["results"][0]["total"], 205)
+        # Both DB routing settings belong to SearchServer, independent of the client environment.
+        for client_host in ("", "sessions_heavy.sessions-db.internal"):
+            overridden = reader | {"SESSIONS_DB_HOST": client_host, "SESSIONS_DB_URL": "http://127.0.0.1:1"}
+            self.assertEqual(self.check_ask(overridden, "sample", "--sessions"), search)
+        lookup = self.check_ask(reader, '"sample row 200"', "--sessions", "--message-ids")
+        hit, = lookup["results"][0]["hits"]
+        for ref in (hit["id"], hit["id"][:16]):
+            message = self.check_ask(reader, "msg", ref, "--sessions", "--around", "1")
+            self.assertEqual(message["session"]["id"], actual["session"]["id"])
+            self.assertEqual([row["text"] for row in message["messages"]],
+                             ["sample row 199", "sample row 200", "sample row 201"])
+            self.assertEqual([row["match"] for row in message["messages"]], [False, True, False])
+            self.assertEqual(message["messages"][1]["id"], hit["id"])
         sq = json.loads(self.cli(BUN, "sq.ts", "--session", "cass-session", "--json", env=reader).stdout)
         self.assertEqual(sq["messages"], actual["messages"])
         stats = json.loads(self.cli(BUN, "sq.ts", "--stats", "--json", env=reader).stdout)

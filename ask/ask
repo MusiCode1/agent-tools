@@ -4,30 +4,20 @@
 מקורות: knowledge (~/.recoll) · sessions (agent-sessions DB) · comms (comms-index DB) · diary (~/.recoll-diary).
 🛑 diary ו-comms לעולם אינם בברירת-מחדל — ראו agents-config .../rules/80-text-search.md.
 """
-import argparse, base64, html, json, os, re, sqlite3, sys, time
-from contextlib import closing, nullcontext
-from pathlib import Path
-from urllib.error import HTTPError, URLError
-from urllib.parse import urlsplit, urlunsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+import argparse, html, json, os, re, sqlite3, sys, time
+
+from search_text import part_re, term_parts, window, word_filter
+from sessions_search_http import SessionsError, sessions_request
 
 HOME = os.path.expanduser("~")
 CONF_KNOW = os.path.join(HOME, ".recoll")
 CONF_DIARY = os.path.join(HOME, ".recoll-diary")
-CFG = os.path.join(HOME, ".config/agent-sessions/config.json")
-DB_DEFAULT = os.path.join(HOME, ".local/state/agent-sessions/sessions.db")
 CFG_COMMS = os.path.join(HOME, ".config/comms-index/config.json")
 DB_COMMS_DEFAULT = os.path.join(HOME, ".local/state/comms-index/comms.db")
 SOURCES = ("knowledge", "sessions", "comms", "diary")
 PRIVATE = ("comms", "diary")         # 🔒 מפורש בלבד
-HL_OPEN, HL_CLOSE = "«", "»"
-SCAN_STEPS = (40, 200, 800)          # סריקה הדרגתית: rust דורש 400+, codeshark די לו ב-40
 COMMS_SCAN_STEPS = (40, 200, 1000, 5000)
 CHANNELS = {"wa": "wa", "whatsapp": "wa", "sms": "sms", "rcs": "rcs", "gm": "rcs"}
-HEB = "\u05d0-\u05ea"
-WORDCH = "\\w\u0590-\u05ff"          # אות לצורך גבול-מילה, כולל ניקוד וטעמים
-HEB_PREFIX = "[ובהלמשכ]{0,3}"        # ו/ה/ב/ל/מ/ש/כ נצמדות למילה, גם בצירופים (וכש, שב, מה)
-FTS_OPS = {"AND", "OR", "NOT", "NEAR"}
 
 
 class _Quiet:
@@ -48,217 +38,6 @@ class _Quiet:
 def die(msg, code=2):
     print(f"ask: {msg}", file=sys.stderr)
     sys.exit(code)
-
-
-def sessions_db():
-    """נתיב ה-DB מהקונפיג ולא מנתיב קשיח — הסכמה שייכת לריפו אחר."""
-    try:
-        with open(CFG, encoding="utf-8") as f:
-            p = json.load(f).get("db_path")
-        if p:
-            return os.path.expanduser(p)
-    except FileNotFoundError:
-        pass
-    except Exception as e:
-        die(f"קונפיג agent-sessions פגום ({CFG}): {e}")
-    return DB_DEFAULT
-
-
-class SessionsConnectionError(Exception):
-    pass
-
-
-class _NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
-class _RemoteRows:
-    def __init__(self, result):
-        self.description = [(column["name"],) for column in result["cols"]]
-        self.rows = [tuple(_decode_sql_value(cell) for cell in row) for row in result["rows"]]
-
-    def fetchone(self):
-        return self.rows[0] if self.rows else None
-
-    def fetchall(self):
-        return self.rows
-
-
-def _decode_sql_value(cell):
-    kind = cell["type"]
-    if kind == "null":
-        return None
-    if kind == "integer":
-        return int(cell["value"])
-    if kind == "float":
-        return float(cell["value"])
-    if kind == "text":
-        return cell["value"]
-    if kind == "blob":
-        return base64.b64decode(cell["base64"], validate=True)
-    raise ValueError("unexpected Hrana value type")
-
-
-class _RemoteSessions:
-    def __init__(self, url):
-        parts = urlsplit(url)
-        if (parts.scheme not in ("libsql", "http", "https") or not parts.hostname
-                or parts.username is not None or parts.password is not None
-                or parts.query or parts.fragment):
-            raise SessionsConnectionError("SESSIONS_DB_URL must be a full URL without credentials, query, or fragment")
-        scheme = "https" if parts.scheme == "libsql" else parts.scheme
-        self.endpoint = urlunsplit((scheme, parts.netloc, parts.path.rstrip("/") + "/v3/pipeline", "", ""))
-        token_path = os.environ.get("SESSIONS_DB_AUTH_TOKEN_FILE")
-        token = os.environ.get("SESSIONS_DB_AUTH_TOKEN")
-        if token_path:
-            try:
-                token = Path(token_path).read_text(encoding="utf-8").strip()
-            except (OSError, UnicodeError) as exc:
-                raise SessionsConnectionError("cannot read SESSIONS_DB_AUTH_TOKEN_FILE") from exc
-            if not token:
-                raise SessionsConnectionError("SESSIONS_DB_AUTH_TOKEN_FILE is empty")
-        self.headers = {"Content-Type": "application/json"}
-        host = os.environ.get("SESSIONS_DB_HOST")
-        if host:
-            if not re.fullmatch(r"[a-zA-Z0-9_.-]+", host):
-                raise SessionsConnectionError("SESSIONS_DB_HOST must be a hostname")
-            self.headers["Host"] = host
-        if token:
-            self.headers["Authorization"] = "Bearer " + token
-        self.http = build_opener(_NoRedirect)
-
-    def queries(self, statements):
-        requests = []
-        for sql, params in statements:
-            args = []
-            for value in params:
-                if isinstance(value, int):
-                    args.append({"type": "integer", "value": str(value)})
-                elif isinstance(value, str):
-                    args.append({"type": "text", "value": value})
-                else:
-                    raise TypeError("expected text or integer SQLite parameter")
-            requests.append({"type": "execute", "stmt": {"sql": sql, "args": args}})
-        request = Request(self.endpoint, json.dumps({"requests": [*requests, {"type": "close"}]}).encode(),
-                          headers=self.headers)
-        try:
-            with self.http.open(request, timeout=15) as response:
-                results = json.load(response)["results"]
-            if len(results) != len(requests) + 1 or results[-1]["type"] != "ok":
-                raise ValueError("incomplete Hrana response")
-            for item in results[:-1]:
-                if item["type"] == "error":
-                    code = item["error"].get("code") or "SQL_ERROR"
-                    raise SessionsConnectionError(f"libSQL query failed ({code})")
-            return [_RemoteRows(item["response"]["result"]) for item in results[:-1]]
-        except HTTPError as exc:
-            exc.close()
-            raise SessionsConnectionError(f"libSQL HTTP {exc.code}") from exc
-        except (URLError, OSError) as exc:
-            raise SessionsConnectionError("cannot reach sessions database over HTTP") from exc
-        except (KeyError, ValueError, TypeError) as exc:
-            raise SessionsConnectionError("invalid libSQL HTTP response") from exc
-
-    def execute(self, sql, params):
-        return self.queries([(sql, params)])[0]
-
-
-def _sessions_connection():
-    url = os.environ.get("SESSIONS_DB_URL")
-    if url and not url.startswith("file:"):
-        try:
-            return nullcontext(_RemoteSessions(url))
-        except ValueError as exc:
-            raise SessionsConnectionError("invalid SESSIONS_DB_URL") from exc
-    if url:
-        from urllib.request import url2pathname
-        parts = urlsplit(url)
-        if parts.netloc not in ("", "localhost") or parts.query or parts.fragment:
-            raise SessionsConnectionError("invalid file: SESSIONS_DB_URL")
-        db = url2pathname(parts.path)
-    else:
-        db = sessions_db()
-    if not os.path.exists(db):
-        raise SessionsConnectionError(f"אין DB ב-{db}")
-    return closing(sqlite3.connect(Path(db).resolve().as_uri() + "?mode=ro", uri=True))
-
-
-def _session_queries(con, statements):
-    if isinstance(con, _RemoteSessions):
-        return con.queries(statements)
-    return [con.execute(sql, params) for sql, params in statements]
-
-
-def term_parts(term):
-    """מונח → חלקים לסינון. ביטוי במרכאות הוא חלק אחד; כל מילה אחרת חלק משלה.
-
-    🛑 תחביר FTS (מרכאות, סוגריים, AND/OR/NOT) אינו טקסט: גרסה קודמת חיפשה את תו
-    המרכאה עצמו, ו-'"worktree prune"' השאיר 5 תוצאות מתוך 674.
-    """
-    parts = [p.split() for p in re.findall(r'"([^"]*)"', term) if p.split()]
-    rest = re.sub(r'"[^"]*"', " ", term).replace('"', " ")
-    parts += [[w] for w in (t.strip("()") for t in rest.split()) if w and w not in FTS_OPS]
-    return parts
-
-
-def part_re(words, whole_word=True):
-    """חלק → regex. מילה שלמה, ולפני מילה עברית מותרות תחיליות.
-
-    🔑 בעברית ו/ה/ב/ל/מ/ש/כ נצמדות למילה: "פגישה" צריך למצוא גם "בפגישה". גבול-מילה
-    קשיח זרק אותן — נמדד: ‏29 מתוך 40 תוצאות על "פגישה" נעלמו. כוכבית בסוף = בלי
-    גבול מימין. whole_word=False: רצף התווים בלבד, למרכוז הקטע.
-    """
-    star = words[-1].endswith("*")
-    words = [w.strip("*") for w in words if w.strip("*")]
-    if not words:
-        return None
-    body = r"\s+".join(re.escape(w) for w in words)
-    if not whole_word:
-        return re.compile(body, re.I)
-    lead = HEB_PREFIX if re.match(f"[{HEB}]", words[0]) else ""
-    tail = "" if star else f"(?![{WORDCH}])"
-    return re.compile(f"(?<![{WORDCH}]){lead}{body}{tail}", re.I)
-
-
-def word_filter(term, need_all):
-    """פרדיקט מילה-שלמה. need_all: כל החלקים בטקסט (הודעה שלמה); אחרת די באחד —
-    קטע מתוך שיחה ארוכה אינו מכיל בהכרח את כל המילים."""
-    regs = [r for r in (part_re(p) for p in term_parts(term)) if r]
-    if not regs:
-        return None
-    if not need_all or re.search(r"\b(OR|NOT)\b", term):
-        return lambda text: any(r.search(text) for r in regs)
-    return lambda text: all(r.search(text) for r in regs)
-
-
-def window(text, regs, ctx):
-    """קטע של ctx מילים מכל צד סביב ההתאמה הראשונה."""
-    flat = " ".join(text.split())
-    m = next((m for m in (r.search(flat) for r in regs) if m), None)
-    if not m:
-        words = flat.split()
-        return " ".join(words[:ctx * 2]) + (" …" if len(words) > ctx * 2 else "")
-    s, e = m.start(), m.end()
-    for _ in range(ctx):
-        k = flat.rfind(" ", 0, max(s - 1, 0))
-        if k < 0:
-            s = 0
-            break
-        s = k + 1
-    for _ in range(ctx):
-        k = flat.find(" ", e + 1)
-        if k < 0:
-            e = len(flat)
-            break
-        e = k
-    return ("… " if s > 0 else "") + flat[s:e] + (" …" if e < len(flat) else "")
-
-
-def clean(text):
-    """🛑 להסיר את סימני ההדגשה לפני בדיקת מילה-שלמה.
-    t«rust»cache נראה כמילה שלמה אם בודקים אחרי העטיפה — נמדד ונשבר כך פעם אחת."""
-    return html.unescape(text.replace(HL_OPEN, "").replace(HL_CLOSE, ""))
 
 
 def search_recoll(confdir, term, limit, ctx, label, stem=False):
@@ -299,79 +78,6 @@ def search_recoll(confdir, term, limit, ctx, label, stem=False):
         if len(hits) >= limit or scanned >= cap:
             break
     return {"source": label, "total": total, "hits": hits, "scanned": scanned}
-
-
-def fts_query(term):
-    """מונח → שאילתת FTS5. מילה עם מקף, נקודה, נתיב או נקודתיים נעטפת במרכאות.
-
-    בלי זה `agents-kb-tools` נקרא כביטוי עם אופרטור ו-`gui-portal` כעמודה,
-    וה-DB זורק `no such column`. מחרוזת שכבר מכילה מרכאות עוברת כמו שהיא —
-    המשתמש בחר בה תחביר FTS במפורש.
-    """
-    if '"' in term:
-        return term
-    return " ".join(tok if re.fullmatch(r"\w+", tok) else '"' + tok + '"'
-                    for tok in term.split())
-
-
-def search_sessions(term, limit, ctx, filters, whole_word):
-    try:
-        with _sessions_connection() as con:
-            return _search_sessions(con, term, limit, ctx, filters, whole_word)
-    except SessionsConnectionError as exc:
-        return {"source": "sessions", "total": 0, "hits": [], "error": str(exc)}
-
-
-def _search_sessions(con, term, limit, ctx, filters, whole_word):
-    where, params = ["messages_fts match ?"], [fts_query(term)]
-    for col, key in (("m.role", "role"), ("s.cli", "cli")):
-        if filters.get(key):
-            where.append(f"{col} = ?"); params.append(filters[key])
-    if filters.get("project"):
-        where.append("(s.project like ? or s.cwd like ?)")
-        params.extend((f"%{filters['project']}%", f"%{filters['project']}%"))
-    if filters.get("since"):
-        where.append("m.ts >= ?"); params.append(int(time.mktime(time.strptime(filters["since"], "%Y-%m-%d")) * 1000))
-    sql = (f"select m.session_id, m.role, s.project, s.cli, m.ts, s.title, s.cwd, "
-           f"snippet(messages_fts,0,'{HL_OPEN}','{HL_CLOSE}','…',{min(max(ctx * 5, 10), 64)}) "
-           "from messages_fts f join messages m on m.rowid=f.rowid "
-           "join sessions s on s.session_id=m.session_id "
-           f"where {' and '.join(where)} order by f.rowid desc limit ?")
-    # ספירה מלאה עולה 1.1ש על מונח נפוץ (worktree = 66,767). חוסמים ב-10,000
-    # ומסמנים "+" — המספר המדויק אינו שווה שנייה בכל חיפוש.
-    CAP_COUNT = 10000
-    count_sql = ("select count(*) from (select 1 from messages_fts f "
-                 "join messages m on m.rowid=f.rowid "
-                 "join sessions s on s.session_id=m.session_id "
-                 f"where {' and '.join(where)} limit {CAP_COUNT})")
-    count, first_page = _session_queries(con, [(count_sql, params), (sql, params + [SCAN_STEPS[0]])])
-    total = count.fetchone()[0]
-    total_capped = total >= CAP_COUNT
-    ok = word_filter(term, need_all=False) if whole_word else None
-    hits, scanned = [], 0
-    for i, cap in enumerate(SCAN_STEPS):          # הדרגתי: מונח נפוץ משלם רק מה שצריך
-        rows = (first_page if i == 0 else con.execute(sql, params + [cap])).fetchall()
-        hits, scanned = [], len(rows)
-        for sid, role, proj, cli, ts, title, cwd, snip in rows:
-            txt = clean(snip or "")
-            if ok and not ok(txt):
-                continue
-            hits.append({"session": sid, "short": short_sid(sid), "role": role, "project": proj, "cli": cli,
-                         "title": title, "cwd": cwd,
-                         "ts": ts, "text": " ".join(txt.split())})
-            if len(hits) >= limit:
-                break
-        if len(hits) >= limit or scanned < cap:
-            break
-    return {"source": "sessions", "total": total, "capped": total_capped,
-            "hits": hits, "scanned": scanned}
-
-
-def short_sid(sid):
-    """session_id הוא נתיב (--home-user--/2026-07-30T…_019fb35a…) או UUID. להציג מזהה קריא."""
-    tail = sid.rsplit("/", 1)[-1]
-    m = re.search(r"([0-9a-f]{8})(?:[-_][0-9a-f]{4}){0,3}", tail)
-    return m.group(1) if m else tail[:12]
 
 
 # ── comms: הודעות אישיות (comms-index) ──────────────────────────────────────
@@ -542,68 +248,62 @@ def index_lag(confdir):
     return hours if hours > 24 else None
 
 
-def show_session(sid_frag, jsonout):
-    """ask session <id> — קריאת סשן מלא. מקבל גם קיצור (8 תווים מפלט החיפוש),
-    מה ש-sq --session אינו עושה: הוא דורש את המזהה המלא."""
+def search_sessions(term, limit, ctx, filters, whole_word, message_ids=False):
     try:
-        with _sessions_connection() as con:
-            return _show_session(con, sid_frag, jsonout)
-    except SessionsConnectionError as exc:
+        # The midnight belongs to the reader's timezone, even when the service
+        # runs in another timezone. All document processing happens remotely.
+        filters = dict(filters)
+        since = filters.pop("since")
+        if since:
+            try:
+                filters["since_ms"] = int(time.mktime(time.strptime(since, "%Y-%m-%d")) * 1000)
+            except (ValueError, OverflowError):
+                raise SessionsError("invalid --since date (expected YYYY-MM-DD)") from None
+        return sessions_request("/search", term=term, limit=limit, context=ctx,
+                                filters=filters, whole_word=whole_word, message_ids=message_ids)
+    except SessionsError as exc:
+        return {"source": "sessions", "total": 0, "hits": [], "error": str(exc)}
+
+
+def show_session(ref, jsonout):
+    try:
+        data = sessions_request("/session", ref=ref)
+    except SessionsError as exc:
         die(str(exc))
-
-
-def _show_session(con, sid_frag, jsonout):
-    selection = "select session_id, cli, project, cwd, started_at, title from sessions "
-    rows = con.execute(selection + "where session_id = ?", (sid_frag,)).fetchall()
-    if not rows:
-        # Search-result short IDs belong to the filename, not to a shared parent
-        # directory. A broad LIKE alone can match unrelated siblings.
-        candidates = con.execute(selection + "where session_id like ?", (f"%{sid_frag}%",)).fetchall()
-        rows = [row for row in candidates if sid_frag in row[0].rsplit("/", 1)[-1]]
-    if not rows:
-        die(f"אין סשן התואם {sid_frag!r}")
-    # ה-DB מחזיק סשן גם לפי נתיב וגם לפי UUID — נמדד: 611 "התנגשויות" ב-8 תווים,
-    # ורובן אותו סשן פעמיים. מאחדים לפי המזהה המחולץ ובוחרים את העשיר ביותר.
-    if len(rows) > 1:
-        by_id = {}
-        for r in rows:
-            by_id.setdefault(short_sid(r[0]), []).append(r)
-        if len(by_id) == 1:
-            rows = [max(next(iter(by_id.values())),
-                        key=lambda r: con.execute(
-                            "select count(*) from messages where session_id = ?", (r[0],)
-                        ).fetchone()[0])]
-    if len(rows) > 1:
-        print(f"{len(rows)} סשנים תואמים — להרחיב את המזהה:", file=sys.stderr)
-        for r in rows[:8]:
-            ttl = " ".join((r[5] or "").split())[:52]
-            print(f"  {short_sid(r[0])}  {r[2]} · {r[1]} · {ttl}", file=sys.stderr)
+    if "matches" in data:
+        print(f"{data['total']} סשנים תואמים — להרחיב את המזהה:", file=sys.stderr)
+        for match in data["matches"]:
+            print(f"  {match['short']}  {match['project']} · {match['cli']} · {match['title']}",
+                  file=sys.stderr)
         sys.exit(2)
-    sid, cli, proj, cwd, started, title = rows[0]
-    messages_sql = "select role, model, ts, text from messages where session_id = ? order by seq, rowid"
-    if isinstance(con, _RemoteSessions):
-        msgs = []
-        page_size = 200
-        while True:
-            page = con.execute(messages_sql + " limit ? offset ?", (sid, page_size, len(msgs))).fetchall()
-            msgs.extend(page)
-            if len(page) < page_size:
-                break
-    else:
-        msgs = con.execute(messages_sql, (sid,)).fetchall()
     if jsonout:
-        meta_cursor = con.execute("select * from sessions where session_id = ?", (sid,))
-        metadata = dict(zip((column[0] for column in meta_cursor.description), meta_cursor.fetchone()))
-        print(json.dumps({"session": {"id": sid, **metadata},
-                          "messages": [{"role": r, "model": m, "ts": t, "text": x}
-                                       for r, m, t, x in msgs]}, ensure_ascii=False))
+        print(json.dumps(data, ensure_ascii=False))
         return
-    print(f"# {' '.join((title or '(ללא כותרת)').split())}")
-    print(f"{cli} · {proj} · {cwd or '?'} · {len(msgs)} הודעות")
+    session, msgs = data["session"], data["messages"]
+    print(f"# {' '.join((session['title'] or '(ללא כותרת)').split())}")
+    print(f"{session['cli']} · {session['project']} · {session['cwd'] or '?'} · {len(msgs)} הודעות")
     print("─" * 60)
-    for role, model, ts, text in msgs:
-        print(f"\n## {role}{f' ({model})' if model else ''} · {fmt_ts(ts)}")
-        print(text)
+    for msg in msgs:
+        model = f" ({msg['model']})" if msg["model"] else ""
+        print(f"\n## {msg['role']}{model} · {fmt_ts(msg['ts'])}")
+        print(msg["text"])
+
+
+def show_session_msg(ref, around, jsonout):
+    try:
+        data = sessions_request("/msg", ref=ref, around=around)
+    except SessionsError as exc:
+        die(str(exc))
+    if jsonout:
+        print(json.dumps(data, ensure_ascii=False))
+        return
+    session = data["session"]
+    print(f"# {session['title'] or '(ללא כותרת)'} · {session['project']} · {session['cli']}")
+    print("─" * 60)
+    for msg in data["messages"]:
+        mark = "▶" if msg["match"] else " "
+        print(f"{mark} {fmt_ts(msg['ts'])} · {msg['role']} · {msg['id']}")
+        print(msg["text"])
 
 
 def fmt_ts(ms):
@@ -643,8 +343,9 @@ def render(term, results, used, ctx, jsonout, warnings=()):
                 print(f"  {head}{' ' * 4}ask msg {h['ref']}")
                 print(f"     {h['text'][:240]}")
             elif r["source"] == "sessions":
+                message = f"    ask msg {h['id']} --sessions" if "id" in h else ""
                 print(f"  {fmt_ts(h['ts'])} · {h['project']} · {h['cli']}"
-                      f"{' ' * 4}ask session {h['short']}")
+                      f"{' ' * 4}ask session {h['short']}{message}")
                 print(f"     {h['text'][:240]}")
             else:
                 tags = "·".join(x for x in (h["space"], h["lifecycle"]) if x)
@@ -676,7 +377,10 @@ def main():
         sp.add_argument("ref", help="מזהה מפלט החיפוש (ask msg <ref>)")
         sp.add_argument("--around", type=int, default=8, metavar="N", help="הודעות לפני ואחרי (8)")
         sp.add_argument("--json", action="store_true")
+        sp.add_argument("--sessions", action="store_true", help="הודעה מארכיון הסוכנים")
         a = sp.parse_args(sys.argv[2:])
+        if a.sessions:
+            return show_session_msg(a.ref, max(0, a.around), a.json)
         return show_msg(a.ref, max(0, a.around), a.json)
     if len(sys.argv) > 1 and sys.argv[1] == "--":
         sys.argv.pop(1)
@@ -707,6 +411,8 @@ def main():
                    help="בלי סינון מילה-שלמה בשיחות (ה-FTS הוא trigram: rust⊂trust)")
     p.add_argument("--stem", action="store_true",
                    help="הרחבת גזירה (inotify→notify/notifier). כבוי — recoll הוא צורה מדויקת")
+    p.add_argument("--message-ids", action="store_true",
+                   help="מזהי הודעות בתוצאות חיפוש הסשנים")
     p.add_argument("--json", action="store_true")
     args = p.parse_args()          # 🛑 argparse נכשל על דגל לא-מוכר — ולא בולע אותו בשקט
 
@@ -736,7 +442,7 @@ def main():
             results.append(search_sessions(args.term, args.limit, ctx,
                                            {"project": args.project, "cli": args.cli,
                                             "role": args.role, "since": args.since},
-                                           not args.no_word))
+                                           not args.no_word, args.message_ids))
     warnings = []
     for s_name, conf in (("knowledge", CONF_KNOW), ("diary", CONF_DIARY)):
         if s_name in used:
@@ -746,6 +452,8 @@ def main():
     if "comms" in used:
         warnings += [f"comms: {w}" for w in comms_lags(comms_db())]
     render(args.term, results, used, ctx, args.json, warnings)
+    if len(results) == 1 and results[0].get("error"):
+        sys.exit(2)
 
 
 if __name__ == "__main__":
