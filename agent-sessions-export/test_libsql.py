@@ -1,5 +1,6 @@
 """Small file: and real sqld tests. Set SQLD_TEST_BIN to enable the loopback tests."""
 import base64
+from contextlib import closing
 import gzip
 import json
 import os
@@ -61,7 +62,7 @@ class FileMode(unittest.TestCase):
         if ok:
             self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         else:
-            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertNotEqual(result.returncode, 0, result.stdout[:500])
         return result
 
     def rebuild(self, session, messages, env=None, ok=True):
@@ -95,6 +96,153 @@ class FileMode(unittest.TestCase):
         self.assertEqual(json.loads(self.cli(BUN, "sq.ts", "hiddenneedle", "--json", env=env).stdout)["total"], 0)
 
 
+    def test_secondary_stage_seed_and_continue_without_legacy_db(self):
+        cass = self.temp / "cass.sqlite"
+        self.config.update(machine="source-secondary", cass_db=str(cass))
+        (self.cfg / "config.json").write_text(json.dumps(self.config))
+        with closing(sqlite3.connect(cass)) as con, con:
+            con.executescript("""
+                CREATE TABLE agents(id, name);
+                CREATE TABLE workspaces(id, path);
+                CREATE TABLE conversations(id, agent_id, workspace_id, title, external_id, started_at);
+                CREATE TABLE messages(conversation_id, idx, role, author, created_at, content);
+                INSERT INTO conversations VALUES(1, NULL, NULL, 'Old', 'old', 1772359200000),
+                                                (2, NULL, NULL, 'New', 'new', 1772359200000);
+                INSERT INTO messages VALUES(1, 0, 'user', 'user', 1772359200000, 'old message'),
+                                           (2, 0, 'user', 'user', 1772359200000, 'new message');
+            """)
+        seed = self.temp / "acknowledged-signatures.json"
+        seed.write_text(json.dumps({"cass:local/1": json.dumps(["old", None, 1, "Old", None],
+                                                               separators=(",", ":"))}))
+        cli = ("python3", "sessions_sync.py", "serve-source", "--stage-max-mib", "1")
+        checked_bun = self.temp / "checked-bun"
+        checked_bun.write_text(
+            "#!/usr/bin/env python3\n"
+            "import os, sys\n"
+            "assert not any(key.startswith('SESSIONS_DB_') for key in os.environ)\n"
+            f"os.execvp({BUN!r}, [{BUN!r}, *sys.argv[1:]])\n"
+        )
+        checked_bun.chmod(0o700)
+        env = self.env | {"SSH_ORIGINAL_COMMAND": "export --since -1", "BUN": str(checked_bun),
+                          "SESSIONS_DB_URL": "http://unused.invalid",
+                          "SESSIONS_DB_HEAVY_AUTH_TOKEN": "synthetic-token"}
+        self.assertIn("one of the arguments", self.cli(
+            "python3", "sessions_sync.py", "serve-source", env=env, ok=False).stderr)
+        self.assertIn("only 'export --since", self.cli(
+            *cli, env=env | {"SSH_ORIGINAL_COMMAND": "import"}, ok=False).stderr)
+        self.assertIn("requires --stage-seed", self.cli(*cli, env=env, ok=False).stderr)
+        first = self.cli(*cli, "--stage-seed", str(seed), env=env)
+        rows = [json.loads(line) for line in first.stdout.splitlines()]
+        self.assertEqual([kind for kind, _ in rows], ["session", "message", "end"])
+        self.assertEqual(base64.b64decode(rows[0][1][0]["bytes"]), b"new")
+        stamp = rows[-1][1]["max_updated_at"]
+        self.assertGreater(stamp, 0)
+        self.assertFalse(self.file_db.exists())
+        with closing(sqlite3.connect(cass)) as con, con:
+            con.execute("UPDATE conversations SET title='New title' WHERE id=2")
+        incremental = env | {"SSH_ORIGINAL_COMMAND": f"export --since {stamp}"}
+        seed.unlink()  # the bootstrap input is no longer needed
+        result = self.cli(*cli, env=incremental)
+        rows = [json.loads(line) for line in result.stdout.splitlines()]
+        self.assertEqual([kind for kind, _ in rows], ["session", "end"])
+        self.assertEqual(base64.b64decode(rows[0][1][5]["bytes"]), b"New title")
+        self.assertEqual(rows[-1][1]["max_updated_at"], stamp)
+
+        stage = self.home / ".local/state/agent-sessions/source-stage.sqlite3"
+        signatures = Path(str(stage) + ".signatures.json")
+        previous = signatures.read_bytes()
+        with closing(sqlite3.connect(cass)) as con, con:
+            con.execute("INSERT INTO messages VALUES(2, 1, 'user', 'user', 1772359200000, ?)",
+                        ("z" * 2_000_000,))
+        with closing(sqlite3.connect(self.file_db)) as old_db, old_db:
+            old_db.executescript(SESSIONS_SQL)
+            old_db.execute("ALTER TABLE messages ADD COLUMN heavy BLOB")
+        fallback = self.cli("python3", "sessions_sync.py", "serve-source", "--legacy-db", env=incremental)
+        self.assertEqual(json.loads(fallback.stdout)[0], "end")
+        failed = self.cli(*cli, env=incremental, ok=False)
+        self.assertIn("database or disk is full", failed.stderr)
+        self.assertEqual(failed.stdout, "")
+        self.assertEqual(signatures.read_bytes(), previous)
+        self.assertLessEqual(stage.stat().st_size, 1024**2)
+
+
+    def test_secondary_stage_drains_only_acknowledged_pre_capture_rows(self):
+        cass = self.temp / "cass.sqlite"
+        self.config.update(machine="source-secondary", cass_db=str(cass))
+        (self.cfg / "config.json").write_text(json.dumps(self.config))
+        stage = self.home / ".local/state/agent-sessions/source-stage.sqlite3"
+        seed = self.temp / "empty-seed.json"
+        seed.write_text("{}")
+        cli = ("python3", "sessions_sync.py", "serve-source", "--stage-max-mib", "1",
+               "--stage-seed", str(seed))
+
+        def pull(since, ok=True):
+            return self.cli(*cli, env=self.env | {"BUN": BUN,
+                            "SSH_ORIGINAL_COMMAND": f"export --since {since}"}, ok=ok)
+
+        def state():
+            with closing(sqlite3.connect(stage)) as con:
+                floor = con.execute("SELECT value FROM export_state WHERE key='staging:replay_floor'").fetchone()
+                rows = dict(con.execute("SELECT id, updated_at FROM messages"))
+                return (int(floor[0]) if floor else -1), rows
+
+        pull(-1)
+        minute = 60_000
+        newest = int(time.time() * 1000) - 60 * minute
+        first_ack = newest - 60 * minute
+        first_floor = first_ack - 30 * minute
+        cap = newest - 30 * minute
+        rows = [("old", first_floor - 1), ("edge", first_floor), ("kept", first_floor + 1),
+                ("capped-edge", cap), ("overlap", cap + 1), ("newest", newest)]
+        with closing(sqlite3.connect(stage)) as con, con:
+            con.executemany("INSERT INTO sessions(session_id,machine,cli) VALUES(?,'source-secondary','codex')",
+                            [("historic",), ("recent",)])
+            con.executemany(
+                "INSERT INTO messages(id,content_hash,session_id,seq,role,text,updated_at,heavy) "
+                "VALUES(?, 'hash', ?, 0, 'tool', '', ?, zeroblob(65536))",
+                ((key, "historic" if key in {"old", "edge"} else "recent", value) for key, value in rows))
+        first = [json.loads(line) for line in pull(first_ack).stdout.splitlines()]
+        self.assertEqual(first[-1][1]["sessions"], 2, "metadata survives the last message being reclaimed")
+        self.assertEqual(state(), (first_floor, dict(rows[2:])))
+        with closing(sqlite3.connect(stage)) as con, con:
+            self.assertGreater(con.execute("PRAGMA freelist_count").fetchone()[0], 0)
+            initial_pages = con.execute("PRAGMA page_count").fetchone()[0]
+            con.execute("""CREATE TRIGGER fail_floor BEFORE INSERT ON export_state
+                          WHEN NEW.key = 'staging:replay_floor'
+                          BEGIN SELECT RAISE(ABORT, 'synthetic drain rollback'); END;""")
+
+        for cursor, error in ((newest, "synthetic drain rollback"),
+                              (first_floor - 1, "below replay floor"),
+                              (newest + 1_000 * minute, "cursor is in the future")):
+            failed = pull(cursor, ok=False)
+            self.assertIn(error, failed.stderr)
+            self.assertEqual(failed.stdout, "")
+            self.assertEqual(state(), (first_floor, dict(rows[2:])))
+
+        with closing(sqlite3.connect(stage)) as con, con:
+            con.execute("DROP TRIGGER fail_floor")
+        with closing(sqlite3.connect(cass)) as con, con:
+            con.executescript("""
+                CREATE TABLE agents(id, name);
+                CREATE TABLE workspaces(id, path);
+                CREATE TABLE conversations(id, agent_id, workspace_id, title, external_id, started_at);
+                CREATE TABLE messages(conversation_id, idx, role, author, created_at, content);
+                INSERT INTO conversations VALUES(7, NULL, NULL, 'New capture', 'fresh', 1772359200000);
+            """)
+            con.execute("INSERT INTO messages VALUES(7, 0, 'user', 'user', 1772359200000, ?)",
+                        ("fresh staged message" * 5500,))
+        ahead = newest + 20 * minute
+        result = [json.loads(line) for line in pull(ahead).stdout.splitlines()]
+        self.assertEqual(result[-1][1]["messages"], 1)
+        self.assertGreater(result[-1][1]["max_updated_at"], ahead)
+        floor, persisted = state()
+        self.assertEqual(floor, cap)
+        self.assertEqual({key: stamp for key, stamp in persisted.items() if stamp <= newest}, dict(rows[-2:]))
+        self.assertEqual(len(persisted), 3)
+        with closing(sqlite3.connect(stage)) as con:
+            self.assertEqual(con.execute("PRAGMA page_count").fetchone()[0], initial_pages)
+
+
 def free_port():
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -109,9 +257,15 @@ def b64(data):
 class HttpMode(FileMode):
     # The base test runs once under FileMode.
     test_file_legacy_heavy_and_restore = None
+    test_secondary_stage_seed_and_continue_without_legacy_db = None
+    test_secondary_stage_drains_only_acknowledged_pre_capture_rows = None
 
     def setUp(self):
         super().setUp()
+        self.config["machine"] = "central-host"
+        (self.cfg / "config.json").write_text(json.dumps(self.config))
+        self.meta = self.repo / "data/central-host/meta"
+        self.meta.mkdir(parents=True)
         self.api = free_port()
         self.admin = free_port()
         self.key = self.temp / "test.key"
@@ -252,7 +406,7 @@ class HttpMode(FileMode):
         broken_source.write_bytes(b"synthetic unreadable sqlite")
         self.config["cass_db"] = str(cass)
         (self.cfg / "config.json").write_text(json.dumps(self.config))
-        with sqlite3.connect(cass) as con:
+        with closing(sqlite3.connect(cass)) as con, con:
             con.executescript("""
                 CREATE TABLE agents(id, name);
                 INSERT INTO agents VALUES(1, 'synthetic');
@@ -267,6 +421,8 @@ class HttpMode(FileMode):
         export = (BUN, "export.ts", "--apply", "--no-probe")
         self.sql("sessions", """CREATE TRIGGER fail_insert BEFORE INSERT ON messages
                                BEGIN SELECT RAISE(ABORT, 'synthetic insert failure'); END;""")
+        self.assertIn("configured writer machine", self.cli(
+            *export, env=writer | {"AGENT_SESSIONS_WRITER_MACHINE": "elsewhere"}, ok=False).stderr)
         invalid_route = writer | {"SESSIONS_DB_HEAVY_HOST": "sessions.another.internal"}
         result = self.cli(*export, env=invalid_route, ok=False)
         self.assertIn("must address a separate namespace", result.stderr)
@@ -315,18 +471,18 @@ class HttpMode(FileMode):
                 viewer.terminate()
                 viewer.wait(timeout=5)
 
-    def test_mission13_pull_legacy_stream_and_retry(self):
+    def test_primary_pull_legacy_stream_and_retry(self):
         writer = self.route_by_host(self.writer)
         backup = self.route_by_host(self.backup)
         source_cfg = self.temp / "source.json"
         source_db = self.temp / "source.sqlite"
-        source_cfg.write_text(json.dumps({"machine": "netcup-tzlev", "db_path": str(source_db)}))
+        source_cfg.write_text(json.dumps({"machine": "source-primary", "db_path": str(source_db)}))
         stamp = 1_800_000_000_000
         large_blob = bytes(range(256)) * 9000
-        with sqlite3.connect(source_db) as con:
+        with closing(sqlite3.connect(source_db)) as con, con:
             con.executescript(SESSIONS_SQL)
             con.execute("ALTER TABLE messages ADD COLUMN heavy BLOB")
-            con.execute("INSERT INTO sessions(session_id,machine,cli) VALUES('remote','netcup-tzlev','codex')")
+            con.execute("INSERT INTO sessions(session_id,machine,cli) VALUES('remote','source-primary','codex')")
             con.execute("INSERT INTO messages(id,content_hash,session_id,seq,role,text,updated_at,heavy) "
                         "VALUES('remote-message','hash','remote',0,'user','legacyneedle',?,?)",
                         (stamp, b"\x00\xff"))
@@ -343,9 +499,9 @@ class HttpMode(FileMode):
             "sys.exit(rc or int(os.environ.get('FIXTURE_SOURCE_FAIL','0')))\n"
         )
         sync_cfg = self.cfg / "sync.json"
-        peer = {"name": "mission13", "direction": "pull", "machine": "netcup-tzlev", "ssh": ["python3", str(ssh)]}
+        peer = {"name": "peer-primary", "direction": "pull", "machine": "source-primary", "ssh": ["python3", str(ssh)]}
         sync_cfg.write_text(json.dumps({"peers": [peer]}))
-        cli = ("python3", "sessions_sync.py", "run", "--peer", "mission13")
+        cli = ("python3", "sessions_sync.py", "run", "--peer", "peer-primary")
         self.cli(*cli, env=writer | {"FIXTURE_SOURCE_FAIL": "17"}, ok=False)
         peer["direction"] = "both"
         sync_cfg.write_text(json.dumps({"peers": [peer]}))
@@ -363,6 +519,51 @@ class HttpMode(FileMode):
         restored_blob = con.execute("SELECT heavy FROM messages WHERE id='old-text'").fetchone()[0]
         self.assertTrue(restored_blob == large_blob, "multi-request BLOB must round-trip byte for byte")
         self.assertEqual(self.check_ask(self.reader, "legacyneedle", "--sessions")["results"][0]["total"], 1)
+
+        # Shared receiver, independent peer cursor, and an export-only endpoint.
+        violate_stamp = stamp + 1_000_000
+        with closing(sqlite3.connect(source_db)) as source, source:
+            source.execute("INSERT INTO sessions(session_id,machine,cli,title) "
+                           "VALUES('vi-session','source-secondary','codex','First title')")
+            source.execute("INSERT INTO messages(id,content_hash,session_id,seq,role,text,updated_at,heavy) "
+                           "VALUES('vi-message','hash3','vi-session',0,'user','violate needle',?,?)",
+                           (violate_stamp, b"private-blob"))
+        source_cfg.write_text(json.dumps({"machine": "source-secondary", "db_path": str(source_db)}))
+        ssh.write_text(
+            "import os, subprocess, sys\n"
+            f"os.environ['AGENT_SESSIONS_CONFIG'] = {str(source_cfg)!r}\n"
+            "os.environ['SSH_ORIGINAL_COMMAND'] = sys.argv[1]\n"
+            f"sys.exit(subprocess.run([sys.executable,{str(ROOT / 'sessions_sync.py')!r},"
+            "'serve-source','--legacy-db']).returncode)\n"
+        )
+        secondary = dict(peer, name="peer-secondary", machine="source-secondary")
+        sync_cfg.write_text(json.dumps({"peers": [peer, secondary]}))
+        cli = ("python3", "sessions_sync.py", "run", "--peer", "peer-secondary")
+        wrong_receiver = self.temp / "wrong-receiver.json"
+        wrong_receiver.write_text(json.dumps({"machine": "source-secondary"}))
+        writer["AGENT_SESSIONS_WRITER_MACHINE"] = "central-host"
+        self.assertIn("configured writer machine", self.cli(
+            *cli, env=writer | {"AGENT_SESSIONS_CONFIG": str(wrong_receiver)}, ok=False).stderr)
+        self.assertIn("source stream contains another machine", self.cli(
+            "python3", "sessions_sync.py", "run", "--peer", "peer-primary", env=writer, ok=False).stderr)
+        result = json.loads(self.cli(*cli, env=writer).stdout)
+        self.assertEqual((result["since"], result["next"], result["message"]),
+                         (-1, violate_stamp - 120_000, 1))
+        with closing(sqlite3.connect(source_db)) as source, source:
+            source.execute("UPDATE sessions SET title='Metadata only' WHERE session_id='vi-session'")
+        self.sql("sessions", "UPDATE export_state SET value = '" + str(violate_stamp) +
+                 "' WHERE key = 'sync:pulled:source-secondary'")
+        result = json.loads(self.cli(*cli, env=writer).stdout)
+        self.assertEqual((result["session"], result["message"]), (1, 0))
+        result = self.check_ask(self.reader, "session", "vi-session")
+        self.assertIn("Metadata only", json.dumps(result))
+        with closing(sqlite3.connect(source_db)) as source, source:
+            source.execute("UPDATE sessions SET machine='source-secondary' WHERE session_id='remote'")
+        self.assertIn("session identity collision: remote", self.cli(*cli, env=writer, ok=False).stderr)
+        with closing(sqlite3.connect(source_db)) as source, source:
+            source.execute("UPDATE sessions SET machine='source-primary' WHERE session_id='remote'")
+        self.assertEqual(json.loads(self.cli(*cli, env=writer).stdout)["since"], violate_stamp)
+
 
 
 if __name__ == "__main__":

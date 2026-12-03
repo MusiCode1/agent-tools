@@ -8,7 +8,7 @@
  * dry-run כברירת מחדל. --apply כדי לכתוב.
  */
 import { Database } from "bun:sqlite";
-import { mkdirSync, existsSync, readFileSync, writeFileSync, appendFileSync, realpathSync, renameSync } from "node:fs";
+import { mkdirSync, existsSync, readFileSync, writeFileSync, appendFileSync, realpathSync, renameSync, lstatSync, statSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { join, dirname } from "node:path";
 import { homedir } from "node:os";
@@ -33,7 +33,7 @@ type Config = {
 };
 
 const HOME = homedir();
-const CONFIG_PATH = join(HOME, ".config", "agent-sessions", "config.json");
+const CONFIG_PATH = process.env.AGENT_SESSIONS_CONFIG ?? join(HOME, ".config", "agent-sessions", "config.json");
 const APPLY = process.argv.includes("--apply");
 
 // ---------- בורר פלט: קבצים / DB / שניהם ----------
@@ -69,13 +69,40 @@ for (const r of cfg.project_roots) {
 }
 if (!cfg.repos[cfg.default]) die(`default '${cfg.default}' אינו ברשימת repos`);
 
-const target = dbTarget(process.argv.find(a => a.startsWith("--db-path="))?.slice("--db-path=".length), cfg.db_path);
+const stageArg = process.argv.find(a => a.startsWith("--stage-max-mib="));
+const stageMiB = stageArg === undefined ? undefined : Number(stageArg.slice("--stage-max-mib=".length));
+const stageSinceArg = process.argv.find(a => a.startsWith("--stage-since="));
+const stageSince = stageSinceArg === undefined ? undefined : Number(stageSinceArg.slice("--stage-since=".length));
+const stageSeed = process.argv.find(a => a.startsWith("--stage-seed="))?.slice("--stage-seed=".length);
+const dbPathArg = process.argv.find(a => a.startsWith("--db-path="))?.slice("--db-path=".length);
+const stagePath = join(HOME, ".local", "state", "agent-sessions", "source-stage.sqlite3");
+if (stageMiB !== undefined && (!Number.isSafeInteger(stageMiB) || stageMiB < 1 || stageMiB > 128
+    || !APPLY || OUT !== "db" || DB_BACKFILL || REBUILD_DB
+    || dbPathArg !== undefined || process.argv.some(a => a.startsWith("--machine=")))) {
+  die("staging requires --apply --out=db and a budget of 1–128 MiB");
+}
+if ((stageSeed !== undefined || stageSince !== undefined) && stageMiB === undefined) {
+  die("--stage-seed and --stage-since require --stage-max-mib");
+}
+if (stageSince !== undefined && (!Number.isSafeInteger(stageSince) || stageSince < -1
+    || stageSinceArg !== `--stage-since=${stageSince}`)) {
+  die("invalid staging acknowledgement cursor");
+}
+const staging = stageMiB !== undefined;
+const target = dbTarget(staging ? stagePath : dbPathArg, cfg.db_path);
 const targetLabel = target.path ?? target.url;
 const remoteWriter = WANT_DB && target.path === undefined;
+const writerMachine = process.env.AGENT_SESSIONS_WRITER_MACHINE;
+if (writerMachine && target.path === undefined && (REBUILD_DB || (APPLY && WANT_DB))
+    && cfg.machine !== writerMachine) {
+  die("central export writes require the configured writer machine");
+}
+const useDbSignatures = remoteWriter || staging;
 const stateSuffix = remoteWriter && target.path === undefined
   ? ".libsql-" + createHash("sha256").update(serverTargetKey(target)).digest("hex").slice(0, 16) + (WANT_FILES ? "" : "-db")
   : "";
-const statePath = join(HOME, ".config", "agent-sessions", `export-state${stateSuffix}.json`);
+const statePath = staging ? stagePath + ".signatures.json"
+  : join(HOME, ".config", "agent-sessions", `export-state${stateSuffix}.json`);
 const lockPath = target.path ?? statePath;
 /** עקיפת שם-המכונה — לטעינת ארכיון של מכונה אחרת לאותו DB. */
 const MACHINE = process.argv.find((a) => a.startsWith("--machine="))?.split("=")[1] ?? cfg.machine;
@@ -207,6 +234,8 @@ for (const [name, root] of Object.entries(cfg.repos)) {
   repoState[name] = { root, paths, dirty: false, indexLines: [] };
 }
 
+if (staging && offlineRepos.size) die("staging requires all configured archive routes to be online");
+
 // ---------- read archive ----------
 const db = HAVE_CASS ? new Database(DB_PATH, { readonly: true }) : null;
 const convs = !db ? [] : db.query(`
@@ -233,13 +262,42 @@ const redactStats: RedactStats = {};
 // DB נגזר — מקביל לקבצים. upsert אידמפוטנטי; מאוכלס רק לסשנים שנכתבים
 // בריצה הזו. לאכלוס מהארכיון הקיים: --rebuild-db.
 const releaseWriterLock = APPLY && WANT_DB ? acquireWriterLock(lockPath) : null;
-const sdb = releaseWriterLock ? await SessionsDb.open(target) : null;
 let state: Record<string, string> = {};
-if (existsSync(statePath)) { try { state = JSON.parse(readFileSync(statePath, "utf8")); } catch { state = {}; } }
+if (staging) {
+  const stageFile = lstatSync(stagePath, { throwIfNoEntry: false });
+  if (stageFile && (!stageFile.isFile() || stageFile.nlink !== 1)) die("unsafe staging DB path");
+  const legacy = dbTarget(cfg.db_path ?? join(HOME, ".cache", "agent-sessions", "sessions.db"));
+  const legacyFile = legacy.path && statSync(legacy.path, { throwIfNoEntry: false });
+  if (legacy.path === stagePath
+      || (stageFile && legacyFile && stageFile.dev === legacyFile.dev && stageFile.ino === legacyFile.ino)) {
+    die("staging DB aliases the legacy DB");
+  }
+  const hasState = existsSync(statePath);
+  if (hasState && !stageFile) die("staging DB is missing while its signatures still exist");
+  const seedPath = hasState ? statePath : stageSeed;
+  if (!seedPath) die("first staging run requires --stage-seed from a verified baseline");
+  state = JSON.parse(readFileSync(seedPath, "utf8"));
+  if (!state || typeof state !== "object" || Array.isArray(state)
+      || Object.values(state).some(value => typeof value !== "string")) {
+    die("invalid staging signatures");
+  }
+} else if (existsSync(statePath)) {
+  try { state = JSON.parse(readFileSync(statePath, "utf8")); } catch { state = {}; }
+}
+const sdb = releaseWriterLock ? await SessionsDb.open(target, stageMiB) : null;
+if (sdb && stageSince !== undefined) {
+  try {
+    await sdb.drainStage(stageSince, cfg.machine);
+  } catch (error) {
+    await sdb.close();
+    releaseWriterLock?.();
+    throw error;
+  }
+}
 const nextState: Record<string, string> = {};
 
 function currentArchive(jsonPath: string, mdPath: string, messageCount: number): boolean {
-  return !DB_BACKFILL && existsSync(jsonPath) && (!remoteWriter || existsSync(mdPath))
+  return !staging && !DB_BACKFILL && existsSync(jsonPath) && (!useDbSignatures || existsSync(mdPath))
     && isCurrent(jsonPath, messageCount);
 }
 let dbAdded = 0;
@@ -267,13 +325,13 @@ for (const c of convs) {
   const msgs = msgStmt!.all(c.id) as any[];
   const cassKey = `cass:${repoName}/${String(c.id)}`;
   const cassSignature = JSON.stringify([c.external_id, c.ended_at, msgs.length, c.title, c.primary_model]);
-  if (remoteWriter && !DB_BACKFILL && state[cassKey] === cassSignature) {
+  if (useDbSignatures && !DB_BACKFILL && state[cassKey] === cassSignature) {
     nextState[cassKey] = cassSignature;
     alreadyDone++;
     continue;
   }
   const archiveCurrent = currentArchive(jsonPath, mdPath, msgs.length);
-  if (archiveCurrent && (!sdb || !remoteWriter)) { alreadyDone++; continue; }
+  if (archiveCurrent && (!sdb || !useDbSignatures)) { alreadyDone++; continue; }
   const session = {
     export_version: EXPORT_VERSION,
     external_id: c.external_id, title: c.title, agent, machine: cfg.machine, project,
@@ -299,8 +357,9 @@ for (const c of convs) {
     role: m.role, author: m.author, created_at: iso(m.created_at),
     content: redact(m.content ?? "", redactStats) }));
   if (sdb) dbAdded += await sdb.upsertSession(session, safeMsgs);
-  if (remoteWriter) nextState[cassKey] = cassSignature;
+  if (useDbSignatures) nextState[cassKey] = cassSignature;
   if (archiveCurrent) { alreadyDone++; continue; }
+  if (staging) continue;
   const jsonBody = JSON.stringify({ session, messages: safeMsgs }, null, 2);
 
   const md = [
@@ -348,7 +407,7 @@ for (const st of stores) {
   if (!DB_BACKFILL && state[st.path] === sig) { cursorUnchanged++; continue; }
   const s = readStore(st.path, st.kind);
   if (!s || !s.messages.length) {
-    if (remoteWriter && !s) delete nextState[st.path];
+    if (useDbSignatures && !s) delete nextState[st.path];
     cursorSkipped++;
     continue;
   }
@@ -370,7 +429,7 @@ for (const st of stores) {
   const jsonPath = join(jsonDir, base + ".json");
   const mdPath = join(mdDir, base + ".md");
   const archiveCurrent = currentArchive(jsonPath, mdPath, s.messages.length);
-  if (archiveCurrent && (!sdb || !remoteWriter)) { alreadyDone++; continue; }
+  if (archiveCurrent && (!sdb || !useDbSignatures)) { alreadyDone++; continue; }
 
   const session = {
     export_version: EXPORT_VERSION,
@@ -383,6 +442,7 @@ for (const st of stores) {
   const safeCursor = s.messages.map((m) => ({ ...m, content: redact(m.content, redactStats) }));
   if (sdb) dbAdded += await sdb.upsertSession(session, safeCursor);
   if (archiveCurrent) { alreadyDone++; continue; }
+  if (staging) continue;
   const jsonBody = JSON.stringify({ session, messages: safeCursor }, null, 2);
   const md = [
     `# ${s.title ?? "(ללא כותרת)"}`, "",
@@ -423,7 +483,7 @@ nextState[ocDb] = ocSig;
 if (!DB_BACKFILL && state[ocDb] === ocSig) ocUnchanged = 1;
 const ocSessions = ocUnchanged ? [] : readOpencode(ocDb);
 // The reader also returns [] on a temporary open or query failure.
-if (remoteWriter && !ocUnchanged && !ocSessions.length && existsSync(ocDb)) delete nextState[ocDb];
+if (useDbSignatures && !ocUnchanged && !ocSessions.length && existsSync(ocDb)) delete nextState[ocDb];
 for (const s of ocSessions) {
   const wsRaw = s.directory ?? null;
   const ws = wsRaw ? resolvePath(wsRaw) : null;
@@ -442,7 +502,7 @@ for (const s of ocSessions) {
   const jsonPath = join(jsonDir, base + ".json");
   const mdPath = join(mdDir, base + ".md");
   const archiveCurrent = currentArchive(jsonPath, mdPath, s.messages.length);
-  if (archiveCurrent && (!sdb || !remoteWriter)) { alreadyDone++; continue; }
+  if (archiveCurrent && (!sdb || !useDbSignatures)) { alreadyDone++; continue; }
   ocRead++;
   const session = {
     export_version: EXPORT_VERSION,
@@ -458,6 +518,7 @@ for (const s of ocSessions) {
   const safe = s.messages.map((m) => ({ ...m, content: redact(m.content, redactStats) }));
   if (sdb) dbAdded += await sdb.upsertSession(session, safe);
   if (archiveCurrent) { alreadyDone++; continue; }
+  if (staging) continue;
   const jsonBody = JSON.stringify({ session, messages: safe }, null, 2);
   const md = [
     `# ${s.title ?? "(ללא כותרת)"}`, "",
@@ -499,7 +560,7 @@ for (const [sid, jsonlPath] of jsonlIdx) {
   if (!DB_BACKFILL && state[sigKey] === sig) continue;
   const r = readJsonlSession(jsonlPath);
   if (!r) {
-    if (remoteWriter) delete nextState[sigKey];
+    if (useDbSignatures) delete nextState[sigKey];
     continue;
   }
   const wsRaw = r.meta.cwd ?? null;
@@ -519,7 +580,7 @@ for (const [sid, jsonlPath] of jsonlIdx) {
   const jsonPath = join(jsonDir, base + ".json");
   const mdPath = join(mdDir, base + ".md");
   const archiveCurrent = currentArchive(jsonPath, mdPath, r.messages.length);
-  if (archiveCurrent && (!sdb || !remoteWriter)) { alreadyDone++; continue; }
+  if (archiveCurrent && (!sdb || !useDbSignatures)) { alreadyDone++; continue; }
   claudeRead++;
   const session = {
     export_version: EXPORT_VERSION,
@@ -537,6 +598,7 @@ for (const [sid, jsonlPath] of jsonlIdx) {
   }));
   if (sdb) dbAdded += await sdb.upsertSession(session, safe);
   if (archiveCurrent) { alreadyDone++; continue; }
+  if (staging) continue;
   // heavy נשמר דחוס ב-DB בלבד. ב-JSON של הארכיון הוא לא-דחוס ⇒ היה מנפח את
   // ריפו-הדאטה בגיט. extra (המטא) כן נכנס — הוא קטן ובעל-ערך.
   const jsonBody = JSON.stringify(
@@ -579,7 +641,7 @@ for (const [sid, rolloutPath] of codexIdx) {
   if (!DB_BACKFILL && state[sigKey] === sig) continue;
   const r = readCodexSession(rolloutPath);
   if (!r) {
-    if (remoteWriter) delete nextState[sigKey];
+    if (useDbSignatures) delete nextState[sigKey];
     continue;
   }
   const wsRaw = r.meta.cwd ?? null;
@@ -599,7 +661,7 @@ for (const [sid, rolloutPath] of codexIdx) {
   const jsonPath = join(jsonDir, base + ".json");
   const mdPath = join(mdDir, base + ".md");
   const archiveCurrent = currentArchive(jsonPath, mdPath, r.messages.length);
-  if (archiveCurrent && (!sdb || !remoteWriter)) { alreadyDone++; continue; }
+  if (archiveCurrent && (!sdb || !useDbSignatures)) { alreadyDone++; continue; }
   codexRead++;
   // כותרת: thread_name מ-session_index אם יש; אחרת ההודעה האמיתית הראשונה
   // (ולא רשומת-בקרה, שהיא לרוב הראשונה בקובץ).
@@ -620,6 +682,7 @@ for (const [sid, rolloutPath] of codexIdx) {
   }));
   if (sdb) dbAdded += await sdb.upsertSession(session, safe);
   if (archiveCurrent) { alreadyDone++; continue; }
+  if (staging) continue;
   const jsonBody = JSON.stringify(
     { session, messages: safe.map(({ heavy, ...rest }) => rest) }, null, 2);
   const md = [
@@ -662,7 +725,7 @@ if (APPLY) {
   }
   // Commit source signatures only after all database and archive writes.
   // An offline route has unprocessed sessions, even when its source signature changed.
-  if (!DB_BACKFILL && (!remoteWriter || !offlineRepos.size)) {
+  if (!DB_BACKFILL && (!useDbSignatures || !offlineRepos.size)) {
     mkdirSync(dirname(statePath), { recursive: true });
     const tempState = `${statePath}.${process.pid}.tmp`;
     writeFileSync(tempState, JSON.stringify(nextState, null, 2));

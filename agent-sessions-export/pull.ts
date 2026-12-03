@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-/** Pull the existing mission13 wire stream into the central database. */
+/** Pull the existing pull-only wire streams into the central database. */
 import type { Client, InStatement, InValue, Row } from "@libsql/client";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -12,7 +12,6 @@ import { dbTarget, openHeavy, openIndex } from "./connection";
 import { INDEXED_ROLES, acquireWriterLock } from "./db";
 import { REMOTE_TIMESTAMP, WRITE_BATCH_BYTES, WRITE_BATCH_ROWS, writeBatch, type HeavyRecord } from "./write-batch";
 
-const SOURCE_MACHINE = "netcup-tzlev";
 const MARGIN_MS = 120_000;
 const INDEX_MESSAGE_COLUMNS = MESSAGE_COLUMNS.filter(c => c !== "heavy");
 type WireRow = Record<string, InValue>;
@@ -31,7 +30,7 @@ function equals(left: InValue, right: InValue): boolean {
 function id(value: InValue): string {
   const raw = bytes(value);
   const decoded = raw?.toString("utf8") ?? value;
-  if (typeof decoded !== "string" || !decoded || (raw && !raw.equals(Buffer.from(decoded)))) {
+  if (typeof decoded !== "string" || !decoded || decoded.includes("\0") || (raw && !raw.equals(Buffer.from(decoded)))) {
     throw new Error("invalid session or message ID in source stream");
   }
   return decoded;
@@ -59,11 +58,11 @@ async function existingRows(db: Client, table: string, columns: string[], key: s
   return new Map(rows.map(row => [id(row[key]), row]));
 }
 
-function sourceSession(row: WireRow, old?: Row): InStatement {
+function sourceSession(row: WireRow, machine: string, old?: Row): InStatement {
   const previous = old && text(old.cli);
   const incoming = text(row.cli);
   const clis = new Set([previous, incoming]);
-  if (old && (text(old.machine) !== SOURCE_MACHINE || (previous !== incoming
+  if (old && (text(old.machine) !== machine || (previous !== incoming
       && !(clis.has("cursor") && clis.has("cursor-chats"))))) {
     throw new Error("session identity collision: " + id(row.session_id));
   }
@@ -154,7 +153,7 @@ async function importSource(index: Client, heavy: Client, peer: Peer, since: num
       if (sessions.length) {
         const old = await existingRows(index, "sessions", ["session_id", "machine", "cli"], "session_id",
           sessions.map(row => id(row.session_id)));
-        await index.batch(sessions.map(row => sourceSession(row, old.get(id(row.session_id)))), "write");
+        await index.batch(sessions.map(row => sourceSession(row, peer.machine, old.get(id(row.session_id)))), "write");
       }
       if (messages.length) {
         const old = await existingRows(index, "messages", INDEX_MESSAGE_COLUMNS, "id",
@@ -176,7 +175,7 @@ async function importSource(index: Client, heavy: Client, peer: Peer, since: num
       if (footer) throw new Error("data after source footer");
       const [kind, payload] = JSON.parse(line);
       if (kind === "end") {
-        if (!payload || payload.machine !== SOURCE_MACHINE || payload.since !== since
+        if (!payload || payload.machine !== peer.machine || payload.since !== since
             || payload.sessions !== counts.session || payload.messages !== counts.message
             || payload.max_updated_at !== maxTime || payload.sha256 !== hash.digest("hex")) {
           throw new Error("invalid source footer, counts, or checksum");
@@ -193,12 +192,17 @@ async function importSource(index: Client, heavy: Client, peer: Peer, since: num
       }
       batchBytes += Buffer.byteLength(line);
       if (kind === "session") {
-        if (text(row.machine) !== SOURCE_MACHINE) throw new Error("source stream contains another machine");
+        if (text(row.machine) !== peer.machine) throw new Error("source stream contains another machine");
         const sessionId = id(row.session_id);
         if (seenSessions.has(sessionId) || counts.message) throw new Error("duplicate or late session in source stream");
         seenSessions.add(sessionId);
         sessions.push(row);
       } else {
+        id(row.id);
+        if ((since >= 0 && (typeof row.updated_at !== "number" || row.updated_at <= since))
+            || (typeof row.updated_at === "number" && row.updated_at < 0)) {
+          throw new Error("message timestamp outside source cursor range");
+        }
         if (!seenSessions.has(id(row.session_id))) throw new Error("message without an owning source session");
         maxTime = Math.max(maxTime, Number(row.updated_at ?? since));
         messages.push(row);
@@ -224,16 +228,21 @@ async function main() {
     ?? join(configRoot, "sync.json"), "utf8")).peers as Peer[];
   const matching = peers.filter(p => p.name === peerName);
   const [peer] = matching;
-  if (matching.length !== 1 || peer.machine !== SOURCE_MACHINE || peer.direction !== "pull"
+  if (matching.length !== 1 || typeof peer.machine !== "string" || !peer.machine || peer.direction !== "pull"
       || !Array.isArray(peer.ssh) || !peer.ssh.length || !peer.ssh.every(arg => typeof arg === "string" && arg)) {
-    throw new Error("expected a single mission13 peer with direction=pull and an SSH command array");
+    throw new Error(`expected a single ${peerName} peer with a machine, direction=pull and an SSH command array`);
   }
   const own = JSON.parse(readFileSync(process.env.AGENT_SESSIONS_CONFIG
     ?? join(configRoot, "config.json"), "utf8")).machine;
-  if (typeof own !== "string" || !own || own === SOURCE_MACHINE) throw new Error("pull must run on the receiving machine");
+  const writerMachine = process.env.AGENT_SESSIONS_WRITER_MACHINE;
+  if (typeof own !== "string" || !own || (writerMachine && own !== writerMachine)) {
+    throw new Error("central pull requires the configured writer machine");
+  }
+  const machine = peer.machine;
+  if (own === machine) throw new Error("central pull requires a different source machine");
   const target = dbTarget();
   if (target.path !== undefined) throw new Error("central pull requires a server SESSIONS_DB_URL");
-  const key = `sync:pulled:${SOURCE_MACHINE}`;
+  const key = `sync:pulled:${machine}`;
   const release = acquireWriterLock(join(home, ".local", "state", "agent-sessions", "sync", "central-pull"));
   try {
     const index = openIndex(target);
@@ -242,7 +251,7 @@ async function main() {
       try {
         const current = await index.execute({ sql: "SELECT value FROM export_state WHERE key = ?", args: [key] });
         const since = Number(current.rows[0]?.value ?? -1);
-        if (!Number.isSafeInteger(since)) throw new Error("invalid source cursor");
+        if (!Number.isSafeInteger(since) || since < -1) throw new Error("invalid source cursor");
         const stats = await importSource(index, heavy, peer, since);
         const next = Math.max(since, stats.maxTime - MARGIN_MS);
         await index.execute({
@@ -251,7 +260,7 @@ async function main() {
                 WHERE CAST(excluded.value AS INTEGER) > CAST(export_state.value AS INTEGER)`,
           args: [key, String(next)],
         });
-        console.log(JSON.stringify({ machine: SOURCE_MACHINE, ...stats, since, next }));
+        console.log(JSON.stringify({ machine, ...stats, since, next }));
       } finally { heavy.close(); }
     } finally { index.close(); }
   } finally { release(); }

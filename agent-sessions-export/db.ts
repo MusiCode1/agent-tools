@@ -18,11 +18,11 @@
  */
 import type { Client, InStatement, InValue } from "@libsql/client";
 import { dbTarget, openHeavy, openIndex, type DbTarget } from "./connection";
-import { REMOTE_TIMESTAMP, WRITE_BATCH_BYTES, WRITE_BATCH_ROWS, writeBatch, type HeavyRecord } from "./write-batch";
+import { CLOCK_KEY, REMOTE_TIMESTAMP, WRITE_BATCH_BYTES, WRITE_BATCH_ROWS, writeBatch, type HeavyRecord } from "./write-batch";
 import { createHash } from "node:crypto";
 import { deflateSync } from "node:zlib";
 import { spawnSync } from "node:child_process";
-import { closeSync, lstatSync, mkdirSync, openSync, readlinkSync, realpathSync } from "node:fs";
+import { closeSync, lstatSync, mkdirSync, openSync, readlinkSync, realpathSync, statfsSync } from "node:fs";
 import { basename, dirname, isAbsolute, join } from "node:path";
 
 /** ─── בדיקת-סכמה: גילוי בלבד, ולכן **אופציונלית לחלוטין**. ───
@@ -264,19 +264,36 @@ const FILL_SESSION = `INSERT INTO sessions
          meta              = CASE WHEN meta IS NULL THEN excluded.meta ELSE meta END`;
 
 export class SessionsDb {
-  private constructor(private db: Client, private heavy?: Client) {}
+  private constructor(private db: Client, private heavy?: Client, private staging = false) {}
   enrichedTotal = 0;
   fillOnly = false;
 
-  static async open(target: DbTarget | string): Promise<SessionsDb> {
+  static async open(target: DbTarget | string, stageMiB?: number): Promise<SessionsDb> {
     if (typeof target === "string") target = dbTarget(target);
     if (target.path !== undefined) mkdirSync(dirname(target.path), { recursive: true });
     const db = openIndex(target);
     try {
       if (target.path === undefined) return new SessionsDb(db, openHeavy(target));
 
-      await db.execute("PRAGMA journal_mode=WAL");
-      await db.execute("PRAGMA synchronous=NORMAL");
+      if (stageMiB !== undefined) {
+        const mode = await db.execute("PRAGMA journal_mode=DELETE");
+        if (mode.rows[0].journal_mode !== "delete") throw new Error("cannot bound staging journal");
+        const budget = stageMiB * 1024 * 1024;
+        const free = statfsSync(dirname(target.path));
+        const size = Number((await db.execute("PRAGMA page_size")).rows[0].page_size);
+        const pages = Math.floor(budget / size);
+        const count = Number((await db.execute("PRAGMA page_count")).rows[0].page_count);
+        // Reserve room for the rollback journal, possible DB growth and other work.
+        if (count > pages || free.bavail * free.bsize < 2 * budget + 64 * 1024 * 1024) {
+          throw new Error("insufficient disk headroom for source staging");
+        }
+        const limit = await db.execute(`PRAGMA max_page_count=${pages}`);
+        if (Number(limit.rows[0].max_page_count) !== pages) throw new Error("cannot cap staging pages");
+        await db.execute("PRAGMA temp_store=MEMORY");
+      } else {
+        await db.execute("PRAGMA journal_mode=WAL");
+        await db.execute("PRAGMA synchronous=NORMAL");
+      }
       await db.executeMultiple(SCHEMA);
       for (const [table, cols] of Object.entries(MIGRATIONS)) {
         const { rows } = await db.execute(`PRAGMA table_info(${table})`);
@@ -286,9 +303,63 @@ export class SessionsDb {
         }
       }
       await db.executeMultiple(INDEXES);
-      return new SessionsDb(db);
+      return new SessionsDb(db, undefined, stageMiB !== undefined);
     } catch (error) {
       db.close();
+      throw error;
+    }
+  }
+
+  async drainStage(since: number, machine: string): Promise<void> {
+    if (!this.staging) throw new Error("reclaim requires the dedicated source stage");
+    const floorKey = "staging:replay_floor";
+    const overlap = 30 * 60 * 1000;
+    // file: client.transaction() detaches its connection. Capture must
+    // continue on this one to keep its max_page_count and temp_store.
+    await this.db.execute("BEGIN IMMEDIATE");
+    try {
+      const { rows: [state] } = await this.db.execute({
+        sql: `SELECT (SELECT value FROM export_state WHERE key = ?) AS floor,
+                     ${REMOTE_TIMESTAMP} AS clock,
+                     MAX(updated_at) AS newest FROM messages`,
+        args: [floorKey],
+      });
+      const floor = Number(state.floor ?? -1);
+      const clock = Number(state.clock ?? 0);
+      const newest = Number(state.newest ?? -1);
+      if (!Number.isSafeInteger(floor) || floor < -1) throw new Error("invalid staging replay floor");
+      if (since < floor) throw new Error(`staging cursor ${since} is below replay floor ${floor}; recover from backup`);
+      if (since > Math.max(Date.now(), clock, newest)) throw new Error("staging cursor is in the future");
+
+      // Only a prior capture could have been acknowledged. Keep the whole
+      // overlap even if the request runs ahead of this stage's newest row.
+      const cutoff = Math.min(since, newest) - overlap;
+      if (cutoff > floor) {
+        const { rowsAffected } = await this.db.execute({
+          sql: `DELETE FROM messages WHERE updated_at <= ?
+                AND session_id IN (SELECT session_id FROM sessions WHERE machine = ?)`,
+          args: [cutoff, machine],
+        });
+        if (rowsAffected > 0) {
+          await this.db.execute({
+            sql: "INSERT OR REPLACE INTO export_state(key, value) VALUES (?, ?)",
+            args: [floorKey, String(cutoff)],
+          });
+        }
+      }
+
+      // Each newly captured row must be visible to this request, including a
+      // bootstrap from a legitimate cursor ahead of the stage's own clock.
+      if (since > clock) {
+        await this.db.execute({
+          sql: "INSERT OR REPLACE INTO export_state(key, value) VALUES (?, ?)",
+          args: [CLOCK_KEY, String(since)],
+        });
+      }
+      await this.db.execute("COMMIT");
+    } catch (error) {
+      // SQLite may have rolled back already, for example on SQLITE_FULL.
+      await this.db.execute("ROLLBACK").catch(() => undefined);
       throw error;
     }
   }
@@ -318,7 +389,7 @@ export class SessionsDb {
     let added = 0;
     let enriched = 0;
     const flush = async () => {
-      const results = await writeBatch(this.db, this.heavy, statements, blobs);
+      const results = await writeBatch(this.db, this.heavy, statements, blobs, this.staging);
       const updated = new Set(updates.flatMap(i => results[i].rows.map(row => row.id)));
       const inserted = new Set(inserts.flatMap(i => results[i].rows.map(row => row.id)));
       if (this.heavy && blobs.length) {
@@ -334,7 +405,7 @@ export class SessionsDb {
       inserts = [];
       bytes = 0;
     };
-    const stamp = this.heavy ? REMOTE_TIMESTAMP : "$now";
+    const stamp = this.heavy || this.staging ? REMOTE_TIMESTAMP : "$now";
     const heavyColumn = this.heavy ? "" : ", heavy";
     const heavyValue = this.heavy ? "" : ", $heavy";
     // Existing messages keep their text and FTS rowid. Reindex only when the
@@ -368,7 +439,7 @@ export class SessionsDb {
       const args: Record<string, InValue> = { $id: id, $model: m.model ?? null, $parent: parent, $extra: extraJson };
       if (!this.heavy) {
         args.$heavy = blob;
-        args.$now = Date.now();
+        if (!this.staging) args.$now = Date.now();
       } else if (blob) {
         blobs.push({ id, blob });
       }
@@ -378,7 +449,7 @@ export class SessionsDb {
       statements.push({ sql: insertSql, args: {
         ...args, $ch: ch, $session: sid, $seq: seq, $role: m.role, $ts: tsMs(m.created_at), $text: text,
       } });
-      if (INDEXED_ROLES.has(m.role)) {
+      if (!this.staging && INDEXED_ROLES.has(m.role)) {
         statements.push({
           sql: "INSERT INTO messages_fts(rowid, text) SELECT rowid, text FROM messages WHERE id = ? AND changes() > 0",
           args: [id],
@@ -392,7 +463,7 @@ export class SessionsDb {
 
   async close() {
     try {
-      if (!this.heavy) await this.db.execute("PRAGMA wal_checkpoint(TRUNCATE)");
+      if (!this.heavy && !this.staging) await this.db.execute("PRAGMA wal_checkpoint(TRUNCATE)");
     } catch { /* ignore */ }
     finally {
       this.heavy?.close();

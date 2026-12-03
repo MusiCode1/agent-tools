@@ -13,7 +13,10 @@ the same rule export.ts applies to its own sessions (insSess in db.ts).
 
     sessions_sync.py export --since MS          stream own rows to stdout (MS < 0: everything)
     sessions_sync.py import                     apply a stream from stdin, print a JSON summary
-    sessions_sync.py serve                      forced-command entry: export|import only
+    sessions_sync.py serve                      legacy forced-command entry: export|import only
+    sessions_sync.py serve-source               export-only forced source command
+      --stage-max-mib N [--stage-seed PATH]     capture and serve from the bounded source stage
+      --legacy-db                              temporarily serve the old database read-only
     sessions_sync.py run [--peer NAME]          driver: pull/push per ~/.config/agent-sessions/sync.json
 
 Machine name and DB path come from ~/.config/agent-sessions/config.json (`machine`, `db_path`),
@@ -73,7 +76,8 @@ def writer_lock(db):
 
 
 def connect(path, write=False):
-    c = sqlite3.connect(str(path) if write else f"file:{path}?mode=ro", uri=not write, timeout=30)
+    target = str(path) if write else Path(path).absolute().as_uri() + "?mode=ro"
+    c = sqlite3.connect(target, uri=not write, timeout=30)
     c.text_factory = bytes
     c.execute("pragma busy_timeout=30000")
     return c
@@ -97,22 +101,27 @@ def say(message):
 
 # ---------------------------------------------------------------- export
 
-def export(db, machine, since, out=sys.stdout.buffer):
+def export(db, machine, since, out=sys.stdout.buffer, *, session_snapshot=False, staged=False):
     """Own-machine rows with coalesce(updated_at, 0) > since, in one read snapshot."""
     with contextlib.closing(connect(db)) as c:
-        return _export(c, machine, since, out)
+        return _export(c, machine, since, out, session_snapshot=session_snapshot, staged=staged)
 
 
-def _export(c, machine, since, out):
+def _export(c, machine, since, out, *, session_snapshot=False, staged=False):
     c.execute("begin")  # one snapshot for sessions and messages
+    if staged:
+        row = c.execute("SELECT value FROM export_state WHERE key = 'staging:replay_floor'").fetchone()
+        if row and since < int(row[0]):
+            raise SyncError(f"staging cursor {since} is below replay floor {int(row[0])}; recover from backup")
     h = hashlib.sha256()
     stats = {"machine": machine, "since": since, "sessions": 0, "messages": 0, "max_updated_at": since}
     # `m.updated_at > ?` (not coalesce) so the incremental path uses idx_msg_upd; rows with a NULL
     # updated_at predate the column and travel only in a full export (since < 0).
+    all_sessions = since < 0 or session_snapshot
     sessions = ("select " + ",".join("s." + x for x in SESS) + " from sessions s where s.machine = ?"
-                + ("" if since < 0 else " and s.session_id in (select distinct m.session_id from messages m"
+                + ("" if all_sessions else " and s.session_id in (select distinct m.session_id from messages m"
                                        " indexed by idx_msg_upd where m.updated_at > ?)"))
-    for row in c.execute(sessions, (machine,) if since < 0 else (machine, since)):
+    for row in c.execute(sessions, (machine,) if all_sessions else (machine, since)):
         b = wire("session", row); out.write(b); h.update(b); stats["sessions"] += 1
     messages = ("select " + ",".join("m." + x for x in MSGS) + " from messages m join sessions s"
                 " on s.session_id = m.session_id where s.machine = ?"
@@ -350,12 +359,55 @@ def serve():
         raise SyncError("only 'export --since <ms>' and 'import' are allowed")
 
 
+def serve_source(stage_max_mib, stage_seed):
+    words = shlex.split(os.environ.get("SSH_ORIGINAL_COMMAND", ""))
+    if len(words) != 3 or words[:2] != ["export", "--since"]:
+        raise SyncError("only 'export --since <ms>' is allowed")
+    since = int(words[2])
+    if since < -1 or since > 2**53 - 1 or words[2] != str(since):
+        raise SyncError("invalid source cursor")
+    machine, db = load_config()
+    if stage_max_mib is None:
+        if stage_seed is not None:
+            raise SyncError("--stage-seed requires --stage-max-mib")
+        export(db, machine, since, session_snapshot=True)
+        return
+
+    stage = Path.home() / ".local/state/agent-sessions/source-stage.sqlite3"
+    stage.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    # Serialize SSH calls across both capture and read. The exporter separately
+    # takes its SQLite writer lock, also used by manual staging runs.
+    with writer_lock(stage.with_suffix(".capture")):
+        capture_env = {key: value for key, value in os.environ.items()
+                       if not key.startswith("SESSIONS_DB_")}
+        args = [os.environ.get("BUN", "bun"), str(Path(__file__).with_name("export.ts")),
+                "--apply", "--out=db", f"--stage-max-mib={stage_max_mib}",
+                f"--stage-since={since}"]
+        if stage_seed is not None:
+            args.append(f"--stage-seed={stage_seed}")
+        try:
+            result = subprocess.run(args, stdin=subprocess.DEVNULL, stdout=sys.stderr,
+                                    check=False, timeout=180, env=capture_env)
+        except subprocess.TimeoutExpired as exc:
+            raise SyncError("source staging capture exceeded 180 seconds") from exc
+        if result.returncode:
+            raise SyncError(f"source staging export failed (exit {result.returncode})")
+        # A session may change without any new/enriched messages. The stage is
+        # bounded, so replay its metadata on the existing wire every time.
+        export(stage, machine, since, session_snapshot=True, staged=True)
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
     e = sub.add_parser("export"); e.add_argument("--since", type=int, required=True)
     sub.add_parser("import")
     sub.add_parser("serve")
+    source = sub.add_parser("serve-source")
+    mode = source.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--stage-max-mib", type=int)
+    mode.add_argument("--legacy-db", action="store_true")
+    source.add_argument("--stage-seed")
     r = sub.add_parser("run"); r.add_argument("--peer", action="append")
     a = p.parse_args(argv)
     try:
@@ -367,11 +419,13 @@ def main(argv=None):
                                            Path("~/.local/state/agent-sessions/sync/evidence").expanduser())))
         elif a.cmd == "serve":
             serve()
+        elif a.cmd == "serve-source":
+            serve_source(a.stage_max_mib, a.stage_seed)
         else:
             url = os.environ.get("SESSIONS_DB_URL", "")
             if url and not url.startswith("file:"):
                 if not a.peer or len(a.peer) != 1:
-                    raise SyncError("central mode requires exactly one --peer (the mission13 pull)")
+                    raise SyncError("central mode requires exactly one --peer")
                 return subprocess.run([os.environ.get("BUN", "bun"),
                                        str(Path(__file__).resolve().with_name("pull.ts")),
                                        "--peer", a.peer[0]], check=False).returncode
@@ -379,7 +433,7 @@ def main(argv=None):
         return 0
     except (SyncError, sqlite3.Error, OSError, ValueError, KeyError) as exc:
         print(json.dumps({"status": "needs_attention", "reason": type(exc).__name__, "detail": str(exc)[:500]}),
-              file=sys.stderr if a.cmd in ("export",) else sys.stdout)
+              file=sys.stderr if a.cmd in ("export", "serve", "serve-source") else sys.stdout)
         return 2
 
 

@@ -5,19 +5,23 @@ import type { Client, InStatement, ResultSet } from "@libsql/client";
 export const WRITE_BATCH_ROWS = 100;
 export const WRITE_BATCH_BYTES = 2 * 1024 * 1024;
 
-const CLOCK_KEY = "sessions:write_clock";
+export const CLOCK_KEY = "sessions:write_clock";
 const HEAVY_PREFIX = "sessions:pending_heavy:";
 export const REMOTE_TIMESTAMP = `CAST((SELECT value FROM export_state WHERE key = '${CLOCK_KEY}') AS INTEGER)`;
 const advanceClock = `INSERT INTO export_state(key, value)
   SELECT '${CLOCK_KEY}', MAX(CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER),
-                             COALESCE(MAX(updated_at), 0) + 1) FROM messages WHERE true
+                             COALESCE(MAX(updated_at), 0) + 1,
+                             COALESCE(${REMOTE_TIMESTAMP}, 0) + 1) FROM messages WHERE true
   ON CONFLICT(key) DO UPDATE SET value = excluded.value`;
 
 export type HeavyRecord = { id: string; blob: Uint8Array };
 
 export async function writeBatch(index: Client, heavy: Client | undefined, statements: InStatement[],
-                                 blobs: HeavyRecord[] = []): Promise<ResultSet[]> {
-  if (!heavy) return index.batch(statements, "write");
+                                 blobs: HeavyRecord[] = [], localClock = false): Promise<ResultSet[]> {
+  if (!heavy) {
+    if (!localClock) return index.batch(statements, "write");
+    return (await index.batch([advanceClock, ...statements], "write")).slice(1);
+  }
 
   const keys = blobs.map(({ id }) => HEAVY_PREFIX + id);
   if (blobs.length) {
