@@ -22,6 +22,11 @@ from sessions_search_http import SessionsError, post
 from sessions_search_service import PROJECT_ROWID_BUDGET, SearchHandler, SearchServer, WINNER_SQL
 
 
+def rebuild_search_indexes(con):
+    con.execute("insert into messages_fts(messages_fts) values('rebuild')")
+    con.execute("insert into messages_words_fts(messages_words_fts) values('rebuild')")
+
+
 def start_server(test, server):
     thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
     thread.start()
@@ -40,7 +45,7 @@ def hrana_cell(value):
 
 
 class TestHranaHandler(BaseHTTPRequestHandler):
-    """Run the actual service's SQL against a small SQLite trigram fixture."""
+    """Run the actual service's SQL against small SQLite FTS fixtures."""
     def log_message(self, format, *args):
         pass
 
@@ -125,7 +130,10 @@ class SessionLookupTest(unittest.TestCase):
                             (sid,'test-machine','codex',project,'/tmp','Example',1,2,'test-model','test-provider',None,'{"tokens":3}','{"key":"value"}'))
                 con.execute('insert into messages values (?,?,?,?,?,?,?)', (sid,'user','test-model',1,'hello',1,project + '-1'))
             con.execute("create virtual table messages_fts using fts5(text, content='messages', content_rowid='rowid', tokenize='trigram')")
-            con.execute("insert into messages_fts(messages_fts) values('rebuild')")
+            con.execute("create virtual table messages_words_fts using fts5("
+                        "text, content='messages', content_rowid='rowid', "
+                        "tokenize='unicode61 remove_diacritics 0 tokenchars _ categories ''L* N*''')")
+            rebuild_search_indexes(con)
 
         upstream = ThreadingHTTPServer(("127.0.0.1", 0), TestHranaHandler)
         upstream.db, upstream.queries = db, []
@@ -210,7 +218,7 @@ class SessionLookupTest(unittest.TestCase):
         with closing(sqlite3.connect(self.home / 'sessions.db')) as con, con:
             con.execute('insert into messages values (?,?,?,?,?,?,?)',
                         (self.target,'user','test-model',3,'run agents-kb-tools from portal/scripts',2,'path-case'))
-            con.execute("insert into messages_fts(messages_fts) values('rebuild')")
+            rebuild_search_indexes(con)
         for term in ('agents-kb-tools', 'portal/scripts'):
             result = self.ask(term,'--sessions','--json')
             self.assertEqual(result.returncode,0,result.stderr)
@@ -220,7 +228,7 @@ class SessionLookupTest(unittest.TestCase):
         with closing(sqlite3.connect(self.home / 'sessions.db')) as con, con:
             for seq, text in ((3, 'run git worktree prune now'), (4, 'אני מאחר לפגישה של הצוות')):
                 con.execute('insert into messages values (?,?,?,?,?,?,?)', (self.target,'user','test-model',seq,text,seq,f"msg-{seq}"))
-            con.execute("insert into messages_fts(messages_fts) values('rebuild')")
+            rebuild_search_indexes(con)
         for term in ('"worktree prune"', 'פגישה'):
             result = self.ask(term,'--sessions','--json')
             self.assertEqual(result.returncode,0,result.stderr)
@@ -232,22 +240,26 @@ class SessionLookupTest(unittest.TestCase):
             records += [(self.target, "user", None, 3, "trust " * 2, seq, f"loser-{seq}")
                         for seq in range(3, 10_005)]
             con.executemany("insert into messages values (?,?,?,?,?,?,?)", records)
-            con.execute("insert into messages_fts(messages_fts) values('rebuild')")
+            rebuild_search_indexes(con)
         result = self.ask("rust", "--sessions", "--project", "xture", "--json", "-n", str(2**80))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.server.calls, 1)
         out = json.loads(result.stdout)["results"][0]
         self.assertEqual((out["total"], out["capped"], out["scanned"], out["hits"]),
                          (10_000, True, 800, []))
-        scans = [(sql, params) for sql, params in self.upstream.queries if sql.startswith("select f.rowid")]
+        scans = [(sql, params) for sql, params in self.upstream.queries if "with page(rowid)" in sql]
         probe, probe_params = self.upstream.queries[0]
         self.assertIn("idx_msg_session", probe)
         self.assertEqual(probe_params[-1], PROJECT_ROWID_BUDGET + 1)
         self.assertTrue(all("m.session_id in (select s.session_id" in sql for sql, _ in scans))
-        self.assertEqual([params[-1] for _, params in scans], [40, 160, 600])
-        self.assertEqual([params[-2] for _, params in scans[1:]], [9966, 9806])
+        self.assertEqual([scans[0][1][3:4], *[params[3:5] for _, params in scans[1:]]],
+                         [[40], [9966, 160], [9806, 600]])
         self.assertTrue(all("f.rowid < ?" in sql for sql, _ in scans[1:]))
         self.assertFalse(any(sql == WINNER_SQL for sql, _ in self.upstream.queries))
+        with closing(sqlite3.connect(self.upstream.db)) as con:
+            sent_text = [value for sql, params in scans
+                         for _, value in con.execute(sql, params) if value is not None]
+        self.assertEqual(sent_text, [])
 
         self.upstream.queries.clear()
         result = self.ask("rust", "--sessions", "--no-word", "--json", "-n", "3")
@@ -257,6 +269,7 @@ class SessionLookupTest(unittest.TestCase):
         self.assertEqual(out["scanned"], 40)
         self.assertEqual(len(out["hits"]), 3)
         self.assertEqual(sum(sql == WINNER_SQL for sql, _ in self.upstream.queries), 3)
+        self.assertFalse(any("messages_words_fts" in sql for sql, _ in self.upstream.queries))
 
     def test_full_messages_and_suffix_star(self):
         with closing(sqlite3.connect(self.upstream.db)) as con, con:
@@ -264,7 +277,7 @@ class SessionLookupTest(unittest.TestCase):
                                         "rustic", "בפגישות", "prefix phrasebook"), 2):
                 con.execute("insert into messages values (?,?,?,?,?,?,?)",
                             (self.target, "user", None, None, text, seq, f"word-{seq}"))
-            con.execute("insert into messages_fts(messages_fts) values('rebuild')")
+            rebuild_search_indexes(con)
         for query, options, total, expected in (
                 ("rust", (), 3, ["word-3"]),
                 ("rust*", (), 0, []),
@@ -285,6 +298,66 @@ class SessionLookupTest(unittest.TestCase):
             if query == "rust":
                 self.assertIn("rust", hits[0]["text"].split())
 
+    def test_word_index_preserves_trigram_search_fields_and_unicode_boundaries(self):
+        examples = {
+            "ascii": "trust " * 120 + " rust ",
+            "accent": "rust\u0301",
+            "historical-letter": "\u1885rust",
+            "unassigned": "\u0378rust",
+            "nul": "trust\0rust\u0301",
+            "long-s": "ruſt",
+            "ascii-suffix": "rustic",
+            "underscore": "An AGENT_SIDECAR",
+            "underscore-suffix": "AGENT_SIDECAR_STATE",
+            "dotless-i": "aspire_suffix aspıre",
+            "dotted-i": "aspire_suffix aspİre",
+            "hebrew": "היום פגישה",
+            "prefix": "כשהפגישה",
+            "quoted-prefix": "בפגישה",
+            "hebrew-boundary": "\u1885לפגישה",
+            "hebrew-suffix": "בפגישות",
+            "four-prefixes": "וכשהפגישה",
+            "hebrew-mark": "פגישה\u05b0",
+            "hebrew-punctuation": "\u05f3פגישה",
+        }
+        examples.update({f"recent-{n}": "trust " * 120 for n in range(55)})
+        with closing(sqlite3.connect(self.upstream.db)) as con, con:
+            con.executemany("insert into messages values (?,?,?,?,?,?,?)", [
+                (self.target, "user", None, seq, message, seq, message_id)
+                for seq, (message_id, message) in enumerate(examples.items(), 2)
+            ])
+            rebuild_search_indexes(con)
+        base = ("--sessions", "--json", "--message-ids", "--context", "2")
+        for term, options, uses_words, expected in (
+                ("rust", (), True, ["long-s", "nul", "unassigned", "historical-letter", "accent", "ascii"]),
+                ('"rust"', ("--project", "xture"), True,
+                 ["long-s", "nul", "unassigned", "historical-letter", "accent", "ascii"]),
+                ("rust", ("--no-word", "-n", "2"), False, ["recent-54", "recent-53"]),
+                ("rust*", (), False, []),
+                ('"rust"*', (), False, ["long-s", "nul", "unassigned", "historical-letter", "accent", "ascii"]),
+                ("aspire", (), True, ["dotted-i", "dotless-i"]),
+                ("AGENT_SIDECAR", (), True, ["underscore"]),
+                ("פגישה", (), True, ["hebrew-boundary", "quoted-prefix", "prefix", "hebrew"]),
+                ('"פגישה"', ("--project", "xture"), True,
+                 ["hebrew-boundary", "quoted-prefix", "prefix", "hebrew"]),
+                ('"פגיש"*', ("--no-word", "-n", "2"), False, ["hebrew-punctuation", "hebrew-mark"]),
+                ('"היום פגישה"', (), False, ["hebrew"])):
+            with self.subTest(term=term, options=options):
+                self.upstream.queries.clear()
+                actual = self.ask(term, *base, *options)
+                self.assertEqual(actual.returncode, 0, actual.stderr)
+                self.assertEqual(
+                    any("messages_words_fts" in sql for sql, _ in self.upstream.queries), uses_words)
+                with patch("sessions_search_service.word_index_query", return_value=None):
+                    legacy = self.ask(term, *base, *options)
+                self.assertEqual(legacy.returncode, 0, legacy.stderr)
+                self.assertEqual(json.loads(actual.stdout), json.loads(legacy.stdout))
+                result = json.loads(actual.stdout)["results"][0]
+                self.assertEqual([hit["id"] for hit in result["hits"]], expected)
+                if term in ("rust", '"rust"') and uses_words:
+                    self.assertEqual((result["total"], result["scanned"]), (62, 62))
+                    self.assertTrue(result["hits"][-1]["text"].endswith("rust"))
+
     def test_since_uses_reader_midnight_and_other_filters(self):
         with closing(sqlite3.connect(self.upstream.db)) as con, con:
             cutoff = 1767218400000  # 2026-01-01 00:00 in Asia/Jerusalem.
@@ -292,7 +365,7 @@ class SessionLookupTest(unittest.TestCase):
                        (self.target, "assistant", None, cutoff - 1, "hello", 3, "too-early"),
                        (self.target, "user", None, cutoff, "hello", 4, "wrong-role")]
             con.executemany("insert into messages values (?,?,?,?,?,?,?)", records)
-            con.execute("insert into messages_fts(messages_fts) values('rebuild')")
+            rebuild_search_indexes(con)
         result = self.ask("hello", "--sessions", "--json", "--message-ids", "--since", "2026-01-01",
                           "--role", "assistant", "--cli", "codex", "--project", "xture",
                           TZ="Asia/Jerusalem")

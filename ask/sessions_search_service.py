@@ -3,6 +3,7 @@
 import json
 import html
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import product
 import os
 import re
 import socket
@@ -125,6 +126,69 @@ PROJECT_MESSAGES = (" from sessions s cross join messages m indexed by idx_msg_s
                     " on m.session_id=s.session_id where (s.project like ? or s.cwd like ?)")
 WINNER_SQL = ("select m.id, m.session_id, m.role, s.project, s.cli, m.ts, s.title, s.cwd,"
               " snippet(messages_fts,0,?,?,'…',?)" + FTS_JOIN + " and f.rowid=?")
+# Trigram requires at least three characters. Bound the size of the Hebrew
+# OR expansion and leave longer literals on the existing path.
+SINGLE_WORD = re.compile(r'[ \t\r\n]*("?)([a-zA-Z0-9_]{3,128}|[א-ת]{3,128})\1[ \t\r\n]*')
+HEBREW_PREFIX_LETTERS = "ובהלמשכ"
+# ASCII separators agree with the regex. The regex already treats the whole
+# Hebrew block as word characters, even where unicode61 splits it. Only a
+# character outside those ranges can hide the match by joining its token.
+POSSIBLE_BOUNDARY = "[^\x01-\x7f\u0590-\u05ff]"
+WORD_PAGE_SQL = """
+with page(rowid) as materialized ({page_sql}),
+word_rows(rowid) as materialized (
+    select w.rowid from messages_words_fts w
+    where messages_words_fts match ?
+      and w.rowid between (select min(rowid) from page) and (select max(rowid) from page)
+      and +w.rowid in (select rowid from page)
+)
+select p.rowid, case when w.rowid is not null
+                     or (m.text glob ? and ({compatibility}))
+                     or instr(m.text, char(0)) > 0
+                     then m.text end
+from page p
+join messages m on m.rowid = p.rowid
+left join word_rows w on w.rowid = p.rowid
+order by p.rowid desc
+"""
+
+
+def word_index_query(term):
+    """Return an exact-token query and conservative checks for tokenizer gaps."""
+    match = SINGLE_WORD.fullmatch(term)
+    if not match:
+        return None
+    word = match[2]
+    if word.isascii():
+        query = f'"{word}"'
+        # Python re.I additionally matches dotted and dotless I. Long s and
+        # Kelvin sign also match, and unicode61 already folds those two.
+        fold = {"i": "[Iiİı]", "s": "[Ssſ]", "k": "[KkK]"}
+        token = "".join(fold.get(ch, f"[{ch}{ch.upper()}]") if ch.isalpha() else ch
+                        for ch in word.lower())
+        leading = [token]
+    else:
+        query = " OR ".join(f'"{"".join(prefix)}{word}"' for size in range(4)
+                            for prefix in product(HEBREW_PREFIX_LETTERS, repeat=size))
+        prefix_glob = f"[{HEBREW_PREFIX_LETTERS}]"
+        token = word
+        leading = [prefix_glob * size + token for size in range(4)]
+    globs = [f"*{POSSIBLE_BOUNDARY}{start}*" for start in leading]
+    globs.append(f"*{token}{POSSIBLE_BOUNDARY}*")
+    if "i" in word.lower():
+        globs.append("*[İı]*")
+    return query, globs
+
+
+def search_page(sql, params, word_query):
+    if word_query is None:
+        return sql, params
+    query, globs = word_query
+    # GLOB stops at NUL. The separate instr check allows the regex to find
+    # a match after NUL in a row that entered the page via another occurrence.
+    compatibility = " or ".join("m.text glob ?" for _ in globs)
+    return (WORD_PAGE_SQL.format(page_sql=sql, compatibility=compatibility),
+            [*params, query, f"*{POSSIBLE_BOUNDARY}*", *globs])
 
 
 def search(db, body):
@@ -145,6 +209,7 @@ def search(db, body):
     query = fts_query(term)
     regs = [regex for part in term_parts(term) if (regex := part_re(part))]
     read_text = whole_word and bool(regs)
+    word_query = word_index_query(term) if read_text else None
     role, cli, project = (filters.get(key) for key in ("role", "cli", "project"))
     message_filter, message_args = "", []
     if role:
@@ -166,7 +231,7 @@ def search(db, body):
             project_match = (FTS_MATCH + " and +f.rowid in (select m.rowid" + PROJECT_MESSAGES
                              + cli_filter + message_filter + ")")
             cond = FTS_FROM + project_match
-            page_cond = FTS_FROM + (MESSAGE_JOIN if read_text else "") + project_match
+            page_cond = FTS_FROM + (MESSAGE_JOIN if read_text and not word_query else "") + project_match
             params = [query, *project_args, *message_args]
         else:
             cond = page_cond = (FTS_FROM + MESSAGE_JOIN + FTS_MATCH + message_filter
@@ -176,24 +241,33 @@ def search(db, body):
     else:
         cond = page_cond = FTS_JOIN + message_filter + cli_filter
         params = [query, *message_args, *cli_args]
-    columns = "select f.rowid, m.text" if read_text else "select f.rowid, null"
+    if word_query:
+        # Keep trigram candidate pages for the public scanned count and the
+        # cap. Intersect each page with the word index before sending text.
+        columns = "select f.rowid"
+    else:
+        columns = "select f.rowid, m.text" if read_text else "select f.rowid, null"
     count_sql = "select count(*) from (select 1" + cond + " limit ?)"
     page_sql = columns + page_cond
     order = " order by f.rowid desc limit ?"
     count, first = db.queries([
         (count_sql, [*params, COUNT_CAP]),
-        (page_sql + order, [*params, SCAN_STEPS[0]]),
+        search_page(page_sql + order, [*params, SCAN_STEPS[0]], word_query),
     ], search=True)
     total = count.rows[0][0]
     hits, scanned = [], 0
     page = first.rows
     for step, cap in enumerate(SCAN_STEPS):
         if step:
-            page = db.query(page_sql + " and f.rowid < ?" + order,
-                            [*params, page[-1][0], cap - scanned], search=True).rows
+            page = db.query(*search_page(page_sql + " and f.rowid < ?" + order,
+                                         [*params, page[-1][0], cap - scanned], word_query),
+                            search=True).rows
         scanned += len(page)
         winners = []
         for rowid, full_text in page:
+            # The word page returns NULL for rows that need no regex check.
+            if word_query and full_text is None:
+                continue
             if full_text is not None and not any(reg.search(full_text) for reg in regs):
                 continue
             winners.append((rowid, full_text))
