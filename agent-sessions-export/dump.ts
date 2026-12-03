@@ -24,7 +24,7 @@ import type { Client, InValue } from "@libsql/client";
 import { dbTarget, openHeavy, openIndex, serverTargetKey } from "./connection";
 import { MESSAGE_COLUMNS, SESSION_COLUMNS, isTextColumn, sqlBytes } from "./columns";
 import { WRITE_BATCH_BYTES } from "./write-batch";
-import { acquireWriterLock, SCHEMA, INDEXES } from "./db.ts";
+import { acquireWriterLock, SCHEMA, INDEXES, WORDS_FTS_SCHEMA } from "./db.ts";
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { dirname, join, resolve } from "node:path";
@@ -90,14 +90,22 @@ for f in $(ls dumps/*.sql.gz | sort); do zcat "$f" | sqlite3 restored.db; done
 # 2. לאכלס את ה-FTS. 🛑 **לא** 'rebuild' המובנה — הוא מאנדקס גם שורות-כלים.
 #    🛑 וגם לא \`DELETE FROM messages_fts\` — על external-content הוא מחזיר
 #       SQLITE_CORRUPT_VTAB (\"database disk image is malformed\"). נמדד 12/10/2026.
-sqlite3 restored.db "
+sqlite3 -bail restored.db <<'FTS_SQL'
+  BEGIN;
+  ${WORDS_FTS_SCHEMA}
   INSERT INTO messages_fts(messages_fts) VALUES('delete-all');
   INSERT INTO messages_fts(rowid, text)
-    SELECT rowid, text FROM messages WHERE role IN ('user','assistant');"
+    SELECT rowid, text FROM messages WHERE role IN ('user','assistant');
+  INSERT INTO messages_words_fts(messages_words_fts) VALUES('delete-all');
+  INSERT INTO messages_words_fts(rowid, text)
+    SELECT rowid, text FROM messages WHERE role IN ('user','assistant');
+  COMMIT;
+FTS_SQL
 
 # 3. אימות
 sqlite3 restored.db "select count(*) from messages; select count(*) from sessions;"
 sqlite3 restored.db "select count(*) from messages_fts where messages_fts match 'שיבוץ';"
+sqlite3 restored.db "select count(*) from messages_words_fts where messages_words_fts match 'שיבוץ';"
 \`\`\`
 
 הקטעים הם append-only: קובץ שנכתב לעולם אינו נדרס, ולכן אפשר להחיל
@@ -181,7 +189,7 @@ try {
       const insert = (table: string, columns: string[], row: Record<string, unknown>) =>
         `INSERT OR REPLACE INTO ${table}(${columns.join(",")}) VALUES(${columns.map(c => quote(row[c], isTextColumn(c))).join(",")});`;
       const newChunk = () => ({
-        lines: [SCHEMA.trim(), INDEXES.trim(), "PRAGMA foreign_keys=OFF;", "BEGIN;"],
+        lines: [SCHEMA.trim(), WORDS_FTS_SCHEMA, INDEXES.trim(), "PRAGMA foreign_keys=OFF;", "BEGIN;"],
         bytes: 0, sessions: new Set<string>(), messages: 0,
       });
       let chunk = newChunk();

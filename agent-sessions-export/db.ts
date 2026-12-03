@@ -74,6 +74,40 @@ export type DbSession = {
 
 export const INDEXED_ROLES = new Set(["user", "assistant"]);
 
+export const WORDS_FTS_SCHEMA = `CREATE VIRTUAL TABLE IF NOT EXISTS messages_words_fts USING fts5(
+  text, content='messages', content_rowid='rowid',
+  tokenize='unicode61 remove_diacritics 0 tokenchars _ categories ''L* N*'''
+);`;
+
+export async function hasWordsFts(db: Client): Promise<boolean> {
+  const { rows } = await db.execute(
+    "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'messages_words_fts'",
+  );
+  return rows.length > 0;
+}
+
+/** Append after the message INSERT in the same write batch. */
+export function indexMessage(id: string, wordsFts: boolean, insertMayBeIgnored: boolean): InStatement[] {
+  const inserted = insertMayBeIgnored ? " AND changes() > 0" : "";
+  const trigram = "INSERT INTO messages_fts(rowid, text) SELECT rowid, text FROM messages WHERE id = ?";
+  if (!wordsFts) return [{ sql: trigram + inserted, args: [id] }];
+
+  // Only the first index statement may consult the message INSERT's changes().
+  // For INSERT OR IGNORE, use FTS5's default columnsize tables as point lookups
+  // for actual index membership. An external-content table scan reads messages.
+  const needsTrigram = insertMayBeIgnored
+    ? ` AND EXISTS (SELECT 1 FROM messages_words_fts_docsize WHERE id = messages.rowid)
+        AND NOT EXISTS (SELECT 1 FROM messages_fts_docsize WHERE id = messages.rowid)`
+    : "";
+  return [{
+    sql: "INSERT INTO messages_words_fts(rowid, text) SELECT rowid, text FROM messages WHERE id = ?" + inserted,
+    args: [id],
+  }, {
+    sql: trigram + needsTrigram,
+    args: [id],
+  }];
+}
+
 export const SCHEMA = `
 CREATE TABLE IF NOT EXISTS export_state (key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS sessions (
@@ -264,7 +298,9 @@ const FILL_SESSION = `INSERT INTO sessions
          meta              = CASE WHEN meta IS NULL THEN excluded.meta ELSE meta END`;
 
 export class SessionsDb {
-  private constructor(private db: Client, private heavy?: Client, private staging = false) {}
+  private constructor(
+    private db: Client, private wordsFts: boolean, private heavy?: Client, private staging = false,
+  ) {}
   enrichedTotal = 0;
   fillOnly = false;
 
@@ -273,9 +309,10 @@ export class SessionsDb {
     if (target.path !== undefined) mkdirSync(dirname(target.path), { recursive: true });
     const db = openIndex(target);
     try {
-      if (target.path === undefined) return new SessionsDb(db, openHeavy(target));
+      if (target.path === undefined) return new SessionsDb(db, await hasWordsFts(db), openHeavy(target));
 
-      if (stageMiB !== undefined) {
+      const staging = stageMiB !== undefined;
+      if (staging) {
         const mode = await db.execute("PRAGMA journal_mode=DELETE");
         if (mode.rows[0].journal_mode !== "delete") throw new Error("cannot bound staging journal");
         const budget = stageMiB * 1024 * 1024;
@@ -294,7 +331,20 @@ export class SessionsDb {
         await db.execute("PRAGMA journal_mode=WAL");
         await db.execute("PRAGMA synchronous=NORMAL");
       }
-      await db.executeMultiple(SCHEMA);
+      let wordsFts = false;
+      let schema = SCHEMA;
+      if (!staging) {
+        const { rows } = await db.execute(
+          "SELECT name FROM sqlite_schema WHERE type = 'table' AND name IN ('messages', 'messages_words_fts')",
+        );
+        if (!rows.some(row => row.name === "messages")) {
+          schema += WORDS_FTS_SCHEMA;
+          wordsFts = true;
+        } else {
+          wordsFts = rows.some(row => row.name === "messages_words_fts");
+        }
+      }
+      await db.executeMultiple(schema);
       for (const [table, cols] of Object.entries(MIGRATIONS)) {
         const { rows } = await db.execute(`PRAGMA table_info(${table})`);
         const have = new Set(rows.map(row => row.name));
@@ -303,7 +353,7 @@ export class SessionsDb {
         }
       }
       await db.executeMultiple(INDEXES);
-      return new SessionsDb(db, undefined, stageMiB !== undefined);
+      return new SessionsDb(db, wordsFts, undefined, staging);
     } catch (error) {
       db.close();
       throw error;
@@ -450,10 +500,7 @@ export class SessionsDb {
         ...args, $ch: ch, $session: sid, $seq: seq, $role: m.role, $ts: tsMs(m.created_at), $text: text,
       } });
       if (!this.staging && INDEXED_ROLES.has(m.role)) {
-        statements.push({
-          sql: "INSERT INTO messages_fts(rowid, text) SELECT rowid, text FROM messages WHERE id = ? AND changes() > 0",
-          args: [id],
-        });
+        statements.push(...indexMessage(id, this.wordsFts, true));
       }
     }
     if (statements.length) await flush();

@@ -32,6 +32,12 @@ CREATE TABLE export_state (key TEXT PRIMARY KEY, value TEXT);
 CREATE INDEX idx_msg_upd ON messages(updated_at);
 CREATE VIRTUAL TABLE messages_fts USING fts5(text, content='messages', content_rowid='rowid', tokenize='trigram');
 """
+WORDS_FTS_SQL = """
+CREATE VIRTUAL TABLE messages_words_fts USING fts5(
+    text, content='messages', content_rowid='rowid',
+    tokenize='unicode61 remove_diacritics 0 tokenchars _ categories ''L* N*'''
+);
+"""
 HEAVY_SQL = "CREATE TABLE message_heavy (message_id TEXT PRIMARY KEY, heavy BLOB NOT NULL);"
 SESSION = {"external_id": "fixture", "machine": "local", "agent": "codex", "project": "fixture",
            "title": "Original", "started_at": "2026-03-01T10:00:00Z"}
@@ -79,7 +85,32 @@ class FileMode(unittest.TestCase):
         self.addCleanup(con.close)
         for path in sorted(dump_dir.glob("*.sql.gz")):
             con.executescript(gzip.decompress(path.read_bytes()).decode())
+        fts_sql = (dump_dir / "RESTORE.md").read_text().split("<<'FTS_SQL'\n", 1)[1].split("\nFTS_SQL", 1)[0]
+        # Run the documented index rebuild twice, including after a prior restore.
+        con.executescript(fts_sql)
+        con.executescript(fts_sql)
         return con
+
+    def assert_file_fts(self, con, expected):
+        for table in ("messages_fts", "messages_words_fts"):
+            self.assertEqual(con.execute(f"""
+                SELECT m.text FROM {table}_docsize AS d JOIN messages AS m ON m.rowid=d.id
+                ORDER BY m.text
+            """).fetchall(), [(text,) for text in sorted(expected)])
+            self.assertEqual(con.execute(f"SELECT count(*) FROM {table} WHERE {table} MATCH 'hello'").fetchone(),
+                             (sum("hello" in text for text in expected),))
+            con.execute(f"INSERT INTO {table}({table}) VALUES('integrity-check')")
+
+    def test_file_fresh_dual_fts_and_replay(self):
+        env = self.env | {"SESSIONS_DB_URL": self.file_db.as_uri()}
+        self.rebuild(SESSION, MESSAGES, env)
+        self.rebuild(SESSION, [{**m, "model": "enriched"} for m in MESSAGES], env)
+        with closing(sqlite3.connect(self.file_db)) as con:
+            self.assert_file_fts(con, [m["content"] for m in MESSAGES[:2]])
+            for term, expected in (("סשנים", 1), ("hello", 2), ("hell", 0), ("hiddenneedle", 0)):
+                self.assertEqual(con.execute(
+                    "SELECT count(*) FROM messages_words_fts WHERE messages_words_fts MATCH ?", (term,)
+                ).fetchone(), (expected,))
 
     def test_file_legacy_heavy_and_restore(self):
         # Preexisting schema with inline heavy, including a historical NULL timestamp.
@@ -91,8 +122,19 @@ class FileMode(unittest.TestCase):
         env = self.env | {"SESSIONS_DB_URL": self.file_db.as_uri()}
         self.rebuild(SESSION, MESSAGES, env)
         self.rebuild({**SESSION, "title": "Outdated"}, [{**m, "heavy": None} for m in MESSAGES], env)
+        with closing(sqlite3.connect(self.file_db)) as legacy:
+            self.assertIsNone(legacy.execute(
+                "SELECT 1 FROM sqlite_schema WHERE name='messages_words_fts'"
+            ).fetchone())
+            legacy.executescript(WORDS_FTS_SQL)
+        self.rebuild(SESSION, [*MESSAGES, {"role": "user", "content": "new word_needle"}], env)
+        with closing(sqlite3.connect(self.file_db)) as legacy:
+            self.assertEqual(legacy.execute("""
+                SELECT m.text FROM messages_words_fts_docsize d JOIN messages m ON m.rowid=d.id
+            """).fetchall(), [("new word_needle",)])
         self.cli(BUN, "dump.ts", "--dir", str(self.temp / "dump"), env=env)
         con = self.restored(self.temp / "dump")
+        self.assert_file_fts(con, ["hello סשנים cli-tool", "hello again", "new word_needle"])
         self.assertEqual(con.execute("SELECT title FROM sessions").fetchone()[0], "Original")
         self.assertEqual(con.execute("SELECT heavy FROM messages WHERE id='old'").fetchone()[0], b"\x00\xff")
         self.assertEqual(json.loads(zlib.decompress(con.execute(
@@ -154,6 +196,11 @@ class FileMode(unittest.TestCase):
         self.assertEqual(rows[-1][1]["max_updated_at"], stamp)
 
         stage = self.home / ".local/state/agent-sessions/source-stage.sqlite3"
+        with closing(sqlite3.connect(stage)) as staged:
+            self.assertIsNone(staged.execute(
+                "SELECT 1 FROM sqlite_schema WHERE name='messages_words_fts'"
+            ).fetchone())
+            self.assertEqual(staged.execute("SELECT count(*) FROM messages_fts_docsize").fetchone(), (0,))
         signatures = Path(str(stage) + ".signatures.json")
         previous = signatures.read_bytes()
         with closing(sqlite3.connect(cass)) as con, con:
@@ -262,6 +309,7 @@ def b64(data):
 class HttpMode(FileMode):
     # The base test runs once under FileMode.
     test_file_legacy_heavy_and_restore = None
+    test_file_fresh_dual_fts_and_replay = None
     test_secondary_stage_seed_and_continue_without_legacy_db = None
     test_secondary_stage_drains_only_acknowledged_pre_capture_rows = None
 
@@ -435,6 +483,7 @@ class HttpMode(FileMode):
     def test_normal_export_retry_viewer_and_paged_session(self):
         writer = self.route_by_host(self.writer)
         reader = self.route_by_host(self.reader)
+        self.sql("sessions", WORDS_FTS_SQL)
         cass = self.temp / "cass.sqlite"
         broken_source = self.home / ".local/share/opencode/opencode.db"
         broken_source.parent.mkdir(parents=True)
@@ -471,6 +520,11 @@ class HttpMode(FileMode):
         self.assertEqual(len(states), 1)
         self.assertNotIn(str(broken_source), json.loads(states[0].read_text()))
         self.assertIn("0 חדשות", self.cli(*export, env=writer).stdout)
+        self.assertEqual(self.sql("sessions", """
+            SELECT (SELECT count(*) FROM messages_fts_docsize),
+                   (SELECT count(*) FROM messages_words_fts_docsize),
+                   (SELECT count(*) FROM messages_fts_docsize t JOIN messages_words_fts_docsize w USING(id))
+        """, query=True), [["205", "205", "205"]])
         actual = self.check_ask(reader, "session", "cass-session")
         self.assertEqual(len(actual["messages"]), 205)
         self.assertEqual(actual["messages"][-1]["text"], "sample row 204")
@@ -520,6 +574,7 @@ class HttpMode(FileMode):
     def test_primary_pull_legacy_stream_and_retry(self):
         writer = self.route_by_host(self.writer)
         backup = self.route_by_host(self.backup)
+        self.sql("sessions", WORDS_FTS_SQL)
         source_cfg = self.temp / "source.json"
         source_db = self.temp / "source.sqlite"
         source_cfg.write_text(json.dumps({"machine": "source-primary", "db_path": str(source_db)}))
@@ -540,9 +595,9 @@ class HttpMode(FileMode):
                         "VALUES('remote-message','hash','remote',0,'user','legacyneedle',?,?)",
                         (stamp, b"\x00\xff"))
             con.execute("INSERT INTO messages(id,content_hash,session_id,seq,role,text,updated_at,heavy) "
-                        "VALUES('empty-heavy','hash-empty','remote',1,'tool','empty',?,X'')", (stamp,))
+                        "VALUES('empty-heavy','hash-empty','remote',1,'tool',CAST(X'61FF00' AS TEXT),?,X'')", (stamp,))
             con.execute("INSERT INTO messages(id,content_hash,session_id,seq,role,text,updated_at,heavy) "
-                        "VALUES('old-text','hash2','remote',2,'tool',CAST(X'61FF00' AS TEXT),?,?)",
+                        "VALUES('old-text','hash2','remote',2,'assistant','partitionneedle',?,?)",
                         (stamp, large_blob))
         ssh = self.temp / "source.py"
         ssh.write_text(
@@ -575,31 +630,49 @@ class HttpMode(FileMode):
 
         # After the heavyweight transaction commits, a failed index transaction
         # must leave the receipt, the prior cursor and a retryable complete BLOB.
-        self.sql("sessions", """CREATE TRIGGER fail_insert BEFORE INSERT ON messages
-            WHEN NEW.id = 'old-text' BEGIN SELECT RAISE(ABORT, 'synthetic index failure'); END;""")
+        self.sql("sessions", """CREATE TRIGGER fail_receipt BEFORE DELETE ON export_state
+            WHEN OLD.key = 'sessions:pending_heavy:old-text'
+            BEGIN SELECT RAISE(ABORT, 'synthetic index failure'); END;""")
         self.assertIn("synthetic index failure", self.cli(*cli, env=writer, ok=False).stderr)
         self.assertEqual(self.sql("sessions", """
             SELECT key FROM export_state WHERE key IN
                    ('sync:pulled:source-primary', 'sessions:pending_heavy:old-text')
         """, query=True), [["sessions:pending_heavy:old-text"]])
+        self.assertEqual(self.sql("sessions", """
+            SELECT (SELECT count(*) FROM messages), (SELECT count(*) FROM messages_fts_docsize),
+                   (SELECT count(*) FROM messages_words_fts_docsize)
+        """, query=True), [["2", "1", "1"]])
         self.assertEqual(self.sql("sessions", "SELECT id FROM messages WHERE id='old-text'", query=True), [])
+        for table in ("messages_fts", "messages_words_fts"):
+            self.assertEqual(self.sql("sessions", f"""
+                SELECT rowid FROM {table} WHERE {table} MATCH 'partitionneedle'
+            """, query=True), [])
         self.assertEqual(self.sql("sessions_heavy", """
             SELECT length(heavy), count(part), sum(length(data)), min(total_bytes), max(total_bytes)
             FROM message_heavy JOIN message_heavy_parts USING (message_id) WHERE message_id='old-text'
         """, query=True), [["0", "4", str(len(large_blob)), str(len(large_blob)), str(len(large_blob))]])
-        self.sql("sessions", "DROP TRIGGER fail_insert")
+        self.sql("sessions", "DROP TRIGGER fail_receipt")
         result = json.loads(self.cli(*cli, env=writer).stdout)
         self.assertEqual((result["since"], result["next"], result["message"]), (-1, stamp - 120_000, 3))
         self.assertEqual(self.sql("sessions", """
             SELECT key FROM export_state WHERE key='sessions:pending_heavy:old-text'
         """, query=True), [])
         self.assertEqual(json.loads(self.cli(*cli, env=writer).stdout)["since"], stamp - 120_000)
+        for table in ("messages_fts", "messages_words_fts"):
+            self.assertEqual(self.sql("sessions", f"""
+                SELECT m.id FROM {table}_docsize d JOIN messages m ON m.rowid=d.id ORDER BY m.id
+            """, query=True), [["old-text"], ["remote-message"]])
+            self.assertEqual(self.sql("sessions", f"""
+                SELECT id FROM {table} JOIN messages m ON m.rowid={table}.rowid
+                WHERE {table} MATCH 'legacyneedle'
+            """, query=True), [["remote-message"]])
         out = self.temp / "backup"
         self.cli(BUN, "dump.ts", "--dir", str(out), env=backup)
         con = self.restored(out)
+        self.assert_file_fts(con, ["legacyneedle", "partitionneedle"])
         self.assertEqual(con.execute("SELECT heavy FROM messages WHERE id='remote-message'").fetchone()[0], b"\x00\xff")
         self.assertEqual(con.execute("SELECT heavy FROM messages WHERE id='empty-heavy'").fetchone()[0], b"")
-        self.assertEqual(con.execute("SELECT hex(text) FROM messages WHERE id='old-text'").fetchone()[0], "61FF00")
+        self.assertEqual(con.execute("SELECT hex(text) FROM messages WHERE id='empty-heavy'").fetchone()[0], "61FF00")
         restored_blob = con.execute("SELECT heavy FROM messages WHERE id='old-text'").fetchone()[0]
         self.assertTrue(restored_blob == large_blob, "partitioned BLOB must round-trip byte for byte")
 

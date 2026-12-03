@@ -9,7 +9,7 @@ import { createInterface } from "node:readline";
 import { Readable } from "node:stream";
 import { MESSAGE_COLUMNS, SESSION_COLUMNS, isTextColumn, sqlBytes, sqlParameter } from "./columns";
 import { dbTarget, openHeavy, openIndex } from "./connection";
-import { INDEXED_ROLES, acquireWriterLock } from "./db";
+import { INDEXED_ROLES, acquireWriterLock, hasWordsFts, indexMessage } from "./db";
 import { REMOTE_TIMESTAMP, WRITE_BATCH_BYTES, WRITE_BATCH_ROWS, writeBatch, type HeavyRecord } from "./write-batch";
 
 const MARGIN_MS = 120_000;
@@ -100,7 +100,7 @@ function mergeExtra(old: InValue, incoming: InValue): InValue {
   return old;
 }
 
-function sourceMessage(row: WireRow, old?: Row): InStatement[] {
+function sourceMessage(row: WireRow, wordsFts: boolean, old?: Row): InStatement[] {
   const messageId = id(row.id);
   if (!old) {
     const statements: InStatement[] = [{
@@ -109,10 +109,7 @@ function sourceMessage(row: WireRow, old?: Row): InStatement[] {
       args: INDEX_MESSAGE_COLUMNS.slice(0, -1).map(col => row[col]),
     }];
     if (INDEXED_ROLES.has(String(text(row.role)))) {
-      statements.push({
-        sql: "INSERT INTO messages_fts(rowid, text) SELECT rowid, text FROM messages WHERE id = ?",
-        args: [messageId],
-      });
+      statements.push(...indexMessage(messageId, wordsFts, false));
     }
     return statements;
   }
@@ -136,6 +133,7 @@ function sourceMessage(row: WireRow, old?: Row): InStatement[] {
 }
 
 async function importSource(index: Client, heavy: Client, peer: Peer, since: number) {
+  const wordsFts = await hasWordsFts(index);
   // The source command and wire format are the same as the legacy pull.
   const proc = Bun.spawn([...peer.ssh, `export --since ${since}`], {
     stdin: "ignore", stdout: "pipe", stderr: "inherit",
@@ -158,7 +156,7 @@ async function importSource(index: Client, heavy: Client, peer: Peer, since: num
       if (messages.length) {
         const old = await existingRows(index, "messages", INDEX_MESSAGE_COLUMNS, "id",
           messages.map(row => id(row.id)));
-        const statements = messages.flatMap(row => sourceMessage(row, old.get(id(row.id))));
+        const statements = messages.flatMap(row => sourceMessage(row, wordsFts, old.get(id(row.id))));
         const blobs: HeavyRecord[] = [];
         for (const row of messages) {
           const blob = bytes(row.heavy);

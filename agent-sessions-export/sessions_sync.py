@@ -186,6 +186,9 @@ def _import(c, db, stream, own_machine, evidence_dir, reserve):
     h = hashlib.sha256(); seen = {"session": 0, "message": 0}; footer = None
     conflicts = []
     c.execute("begin immediate")
+    fts_tables = ("messages_fts",)
+    if c.execute("select 1 from sqlite_schema where type='table' and name='messages_words_fts'").fetchone():
+        fts_tables += ("messages_words_fts",)
     for line in stream:
         kind, payload = json.loads(line)
         if kind == "end":
@@ -206,7 +209,8 @@ def _import(c, db, stream, own_machine, evidence_dir, reserve):
             else:
                 st["messages_new"] += 1
                 if row[4] in INDEXED:
-                    c.execute("insert into messages_fts(rowid,text) values (?,cast(? as text))", (cur.lastrowid, row[8]))
+                    for fts in fts_tables:
+                        c.execute(f"insert into {fts}(rowid,text) values (?,cast(? as text))", (cur.lastrowid, row[8]))
                     st["fts_added"] += 1
         else:
             if kind == "session":
