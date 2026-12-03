@@ -19,7 +19,7 @@ from unittest.mock import patch
 
 ASK = Path(__file__).with_name('ask')
 from sessions_search_http import SessionsError, post
-from sessions_search_service import SearchHandler, SearchServer, WINNER_SQL
+from sessions_search_service import PROJECT_ROWID_BUDGET, SearchHandler, SearchServer, WINNER_SQL
 
 
 def start_server(test, server):
@@ -171,7 +171,7 @@ class SessionLookupTest(unittest.TestCase):
         self.assertEqual(sessions['hits'][0]['title'],'Example')
         self.assertEqual(sessions['hits'][0]['cwd'],'/tmp')
         with closing(sqlite3.connect(self.upstream.db)) as con:
-            for sql, params in self.upstream.queries[:2]:
+            for sql, params in self.upstream.queries[:3]:
                 plan = [row[3] for row in con.execute("explain query plan " + sql, params)]
                 self.assertTrue(any("idx_msg_session (session_id=?)" in line for line in plan), plan)
         with closing(sqlite3.connect(self.upstream.db)) as con, con:
@@ -240,6 +240,10 @@ class SessionLookupTest(unittest.TestCase):
         self.assertEqual((out["total"], out["capped"], out["scanned"], out["hits"]),
                          (10_000, True, 800, []))
         scans = [(sql, params) for sql, params in self.upstream.queries if sql.startswith("select f.rowid")]
+        probe, probe_params = self.upstream.queries[0]
+        self.assertIn("idx_msg_session", probe)
+        self.assertEqual(probe_params[-1], PROJECT_ROWID_BUDGET + 1)
+        self.assertTrue(all("m.session_id in (select s.session_id" in sql for sql, _ in scans))
         self.assertEqual([params[-1] for _, params in scans], [40, 160, 600])
         self.assertEqual([params[-2] for _, params in scans[1:]], [9966, 9806])
         self.assertTrue(all("f.rowid < ?" in sql for sql, _ in scans[1:]))

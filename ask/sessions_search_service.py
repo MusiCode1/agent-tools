@@ -17,6 +17,7 @@ from sessions_search_http import (
 )
 
 COUNT_CAP = 10_000
+PROJECT_ROWID_BUDGET = 4096
 SCAN_STEPS = (40, 200, 800)
 SESSION_PAGE = 200
 MAX_BODY = 65_536
@@ -119,9 +120,9 @@ FTS_MATCH = " where messages_fts match ?"
 FTS_JOIN = FTS_FROM + MESSAGE_JOIN + " join sessions s on s.session_id=m.session_id" + FTS_MATCH
 # Keep MATCH as an ordered FTS scan. A bare f.rowid IN can turn it into
 # one FTS seek per eligible rowid instead.
-PROJECT_ROWIDS = (" and +f.rowid in (select m.rowid from sessions s"
-                  " cross join messages m indexed by idx_msg_session"
-                  " on m.session_id=s.session_id where (s.project like ? or s.cwd like ?)")
+PROJECT_SESSIONS = " from sessions s where (s.project like ? or s.cwd like ?)"
+PROJECT_MESSAGES = (" from sessions s cross join messages m indexed by idx_msg_session"
+                    " on m.session_id=s.session_id where (s.project like ? or s.cwd like ?)")
 WINNER_SQL = ("select m.id, m.session_id, m.role, s.project, s.cli, m.ts, s.title, s.cwd,"
               " snippet(messages_fts,0,?,?,'…',?)" + FTS_JOIN + " and f.rowid=?")
 
@@ -144,26 +145,37 @@ def search(db, body):
     query = fts_query(term)
     regs = [regex for part in term_parts(term) if (regex := part_re(part))]
     read_text = whole_word and bool(regs)
-    project = filters.get("project")
-    params = [query]
-    cond = FTS_JOIN
-    if project:
-        cond = PROJECT_ROWIDS
-        params.extend([f"%{project}%"] * 2)
-    for key, clause in (("role", " and m.role = ?"), ("cli", " and s.cli = ?")):
-        value = filters.get(key)
-        if value:
-            cond += clause
-            params.append(value)
+    role, cli, project = (filters.get(key) for key in ("role", "cli", "project"))
+    message_filter, message_args = "", []
+    if role:
+        message_filter += " and m.role = ?"
+        message_args.append(role)
     if "since_ms" in filters:
-        cond += " and m.ts >= ?"
-        params.append(integer(filters, "since_ms", -(2**63), 2**63 - 1))
+        message_filter += " and m.ts >= ?"
+        message_args.append(integer(filters, "since_ms", -(2**63), 2**63 - 1))
 
-    page_cond = cond
+    cli_filter = " and s.cli = ?" if cli else ""
+    cli_args = [cli] if cli else []
     if project:
-        project_match = FTS_MATCH + cond + ")"
-        cond = FTS_FROM + project_match
-        page_cond = FTS_FROM + (MESSAGE_JOIN if read_text else "") + project_match
+        project_args = [f"%{project}%", f"%{project}%", *cli_args]
+        # Bound message visits before role/time filtering. The probe only
+        # chooses a plan; both search plans apply the complete predicates.
+        probe = db.query("select count(*) from (select 1" + PROJECT_MESSAGES + cli_filter
+                         + " limit ?)", [*project_args, PROJECT_ROWID_BUDGET + 1], search=True)
+        if probe.rows[0][0] <= PROJECT_ROWID_BUDGET:
+            project_match = (FTS_MATCH + " and +f.rowid in (select m.rowid" + PROJECT_MESSAGES
+                             + cli_filter + message_filter + ")")
+            cond = FTS_FROM + project_match
+            page_cond = FTS_FROM + (MESSAGE_JOIN if read_text else "") + project_match
+            params = [query, *project_args, *message_args]
+        else:
+            cond = page_cond = (FTS_FROM + MESSAGE_JOIN + FTS_MATCH + message_filter
+                                + " and m.session_id in (select s.session_id" + PROJECT_SESSIONS
+                                + cli_filter + ")")
+            params = [query, *message_args, *project_args]
+    else:
+        cond = page_cond = FTS_JOIN + message_filter + cli_filter
+        params = [query, *message_args, *cli_args]
     columns = "select f.rowid, m.text" if read_text else "select f.rowid, null"
     count_sql = "select count(*) from (select 1" + cond + " limit ?)"
     page_sql = columns + page_cond
