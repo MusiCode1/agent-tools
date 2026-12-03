@@ -451,6 +451,10 @@ class HttpMode(FileMode):
         self.assertEqual(con.execute("SELECT count(*) FROM messages").fetchone()[0], 3)
         self.assertEqual(json.loads(zlib.decompress(con.execute(
             "SELECT heavy FROM messages WHERE role='assistant'").fetchone()[0])), [{"answer": "fixture"}])
+        self.sql("sessions", WORDS_FTS_SQL + """
+            INSERT INTO messages_words_fts(rowid,text)
+            SELECT m.rowid,m.text FROM messages_fts_docsize f JOIN messages m ON m.rowid=f.id;
+        """)
         for term, args, expected in (
             ("hello", ("--project", "fix", "--cli", "codex", "--role", "user", "--since", "2026-02-28"),
              ["hello סשנים cli-tool"]),
