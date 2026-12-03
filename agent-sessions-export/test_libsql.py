@@ -30,6 +30,7 @@ CREATE TABLE messages (id TEXT PRIMARY KEY, content_hash TEXT NOT NULL, session_
  role TEXT, model TEXT, ts INTEGER, parent_id TEXT, text TEXT NOT NULL, extra TEXT, updated_at INTEGER);
 CREATE TABLE export_state (key TEXT PRIMARY KEY, value TEXT);
 CREATE INDEX idx_msg_upd ON messages(updated_at);
+CREATE INDEX idx_msg_session ON messages(session_id);
 CREATE VIRTUAL TABLE messages_fts USING fts5(text, content='messages', content_rowid='rowid', tokenize='trigram');
 """
 WORDS_FTS_SQL = """
