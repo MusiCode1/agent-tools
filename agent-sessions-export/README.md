@@ -49,6 +49,16 @@ append-only: סשן שכבר יוצא לא נכתב מחדש.
 
 הפלט שומר את **סוג** הסוד ולא את הערך: `[REDACTED:github]`.
 
+## סכמות הפורמט הגולמי
+
+הסכמות של הפורמטים של הספקים (Claude Code, ‏Codex, ‏Cursor, ‏OpenCode) יושבות בריפו
+הציבורי [agent-session-schemas](https://github.com/MusiCode1/agent-session-schemas),
+ונצרכות מכאן בגרסה נעוצה (`package.json`). המקור שם הוא JSON Schema, וממנו נגזרים
+validators של ArkType וטיפוסי TS. ‏`schema-check.ts` מריץ אותם על הקורפוס ומדפיס
+בעברית. שינוי סכמה נעשה שם, ואחריו מעלים כאן את ה־tag ומריצים `bun install`.
+
+`db-schemas.ts` נשאר כאן: הוא מתאר את השורות שאנחנו כותבים ל־DB, לא פורמט של ספק.
+
 ## סולם גזירת התווית
 
 1. `paths` בקונפיג הריפו — תחילית ארוכה ביותר

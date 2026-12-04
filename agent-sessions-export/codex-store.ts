@@ -4,7 +4,7 @@
  * עד 06/09/2026 סשני codex נכנסו לארכיון **דרך cass בלבד**; כשהיא פרשה
  * הקליטה מתה בשקט (נמדד 01/11: אפס סשני codex מאז 01/09 ב-violate9,
  * ואפס אי-פעם ב-mission13 — שם cass ריקה). הסכמה של codex כבר הייתה
- * כתובה ב-`schemas.ts`, אבל איש לא כתב קורא. זה הקורא.
+ * כתובה בסכמות (היום בריפו agent-session-schemas), אבל איש לא כתב קורא. זה הקורא.
  *
  * מקור: `~/.codex/sessions/<שנה>/<חודש>/<יום>/rollout-<ISO>-<sessionId>.jsonl`
  * כל שורה: `{timestamp, ordinal, type, payload}` — ‏`ordinal` דטרמיניסטי.

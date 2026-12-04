@@ -7,6 +7,7 @@
       "dependencies": {
         "@libsql/client": "0.15.15",
         "arktype": "^2.2.9",
+        "agent-session-schemas": "github:MusiCode1/agent-session-schemas#v0.1.0",
       },
     },
   },
@@ -48,6 +49,8 @@
     "@types/node": ["@types/node@26.6.5", "", { "dependencies": { "undici-types": "~8.9.0" } }, "sha512-uMzsv9stDdofIZBx4UGh4Z9ZgXnGC9seRDscilBcTHAeOFk67MZg/k9bWVfO+bk4qZmG+l52hRnLwUiH2LnJTg=="],
 
     "@types/ws": ["@types/ws@8.18.2", "", { "dependencies": { "@types/node": "*" } }, "sha512-67MQl+fpWKVTT1NYdnmo3U4sc/xPo/zQBncVnI74qmQa0z/b+1g6iYqNmGCPbxO+zz2aklb08a0oHfegiVd0/w=="],
+
+    "agent-session-schemas": ["agent-session-schemas@github:MusiCode1/agent-session-schemas#6d3fa12", { "dependencies": { "arktype": "^2.2.9" }, "bin": { "agent-session-schemas": "src/cli.ts" } }, "MusiCode1-agent-session-schemas-6d3fa12", "sha512-co/3wYH3Vt4RnpvN9Lj7h0WQWCanuWSzSihJ5Ve5Bpk/wUm2m0XZK58MjX3IKHhvoaekGzBhGvh4/eEoJX/EqQ=="],
 
     "arkregex": ["arkregex@0.0.14", "", { "dependencies": { "@ark/util": "0.56.8" } }, "sha512-G3I/uCtWE0IKQiPh0qqmmAFDdtjZKZQ5mNPR6gJBeAMZ7VqYCpoaDeXnLju2Zo6ywExtmxZJELeVFb0MPDjPyA=="],
 

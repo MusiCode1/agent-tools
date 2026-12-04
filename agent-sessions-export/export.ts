@@ -632,7 +632,7 @@ for (const [sid, jsonlPath] of jsonlIdx) {
 // ---------- מקור חמישי: Codex ישירות מה-rollouts ----------
 // עד 06/09/2026 codex נכנס רק דרך cass; כשהיא פרשה הקליטה מתה בשקט
 // (אפס סשני codex מאז 01/09 כאן, ואפס אי-פעם ב-mission13). הסכמה הייתה
-// כתובה ב-schemas.ts אבל קורא לא נכתב. המפתח הוא ה-session_id הילידי.
+// כתובה בסכמות (היום בריפו agent-session-schemas) אבל קורא לא נכתב. המפתח הוא ה-session_id הילידי.
 let codexRead = 0;
 for (const [sid, rolloutPath] of codexIdx) {
   const sigKey = `codex:${rolloutPath}`;
