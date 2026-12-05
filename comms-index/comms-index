@@ -43,7 +43,8 @@ create table if not exists messages(
   from_me integer not null default 0,
   ts integer not null,
   text text not null,
-  sig text not null
+  sig text not null,
+  media_downloadable integer not null default 0
 );
 create unique index if not exists messages_ext on messages(source, account, ext_id);
 create index if not exists messages_conv on messages(source, account, conv_id, ts);
@@ -138,6 +139,8 @@ def open_db(path):
         con.commit()
     elif int(row[0]) != SCHEMA_VERSION:
         die(f"גרסת סכמה {row[0]} במקום {SCHEMA_VERSION}: להריץ comms-index rebuild")
+    if "media_downloadable" not in {col[1] for col in con.execute("pragma table_info(messages)")}:
+        con.execute("alter table messages add column media_downloadable integer not null default 0")
     return con
 
 
@@ -174,34 +177,35 @@ def sig_of(*fields):
 def sync_rows(con, source, account, rows, allow_shrink=False):
     """מיישר את האינדקס של מקור אחד מול התמונה המלאה שלו.
 
-    rows: (ext_id, conv_id, conv_name, sender, from_me, ts, text). ‏הודעה שלא חזרה
+    rows: (ext_id, conv_id, conv_name, sender, from_me, ts, text[, downloadable]). ‏הודעה שלא חזרה
     נמחקת מהאינדקס; ההשוואה לפי חתימה, ולכן עריכה, מחיקה ושינוי שם נקלטים בלי
     לסמוך על חותמות-זמן של המקור. מחזיר (נוספו, עודכנו, נמחקו, סה"כ).
     """
-    existing = {ext: (rid, sig) for rid, ext, sig in con.execute(
-        "select id, ext_id, sig from messages where source=? and account=?", (source, account))}
+    existing = {ext: (rid, sig, downloadable) for rid, ext, sig, downloadable in con.execute(
+        "select id, ext_id, sig, media_downloadable from messages where source=? and account=?", (source, account))}
+    insert = ("insert into messages(ref, source, account, ext_id, conv_id, conv_name, sender, "
+              "from_me, ts, text, sig, media_downloadable) values (?,?,?,?,?,?,?,?,?,?,?,?)")
     seen, ins, upd = set(), 0, 0
-    for ext_id, conv_id, conv_name, sender, from_me, ts, text in rows:
+    for ext_id, conv_id, conv_name, sender, from_me, ts, text, *media in rows:
         if ext_id in seen:
             continue
         seen.add(ext_id)
+        downloadable = int(bool(media and media[0]))
         sig = sig_of(conv_id, conv_name, sender, int(bool(from_me)), int(ts), text)
         old = existing.get(ext_id)
         if old is None:
-            vals = (source, account, ext_id, conv_id, conv_name, sender, int(bool(from_me)), int(ts), text, sig)
+            vals = (source, account, ext_id, conv_id, conv_name, sender, int(bool(from_me)), int(ts), text, sig,
+                    downloadable)
             try:
-                con.execute("insert into messages(ref, source, account, ext_id, conv_id, conv_name, sender, "
-                            "from_me, ts, text, sig) values (?,?,?,?,?,?,?,?,?,?,?)",
-                            (ref_of(source, account, ext_id),) + vals)
+                con.execute(insert, (ref_of(source, account, ext_id),) + vals)
             except sqlite3.IntegrityError:
                 # התנגשות ב-12 תווים — נדירה מאוד; מאריכים במקום להיכשל
-                con.execute("insert into messages(ref, source, account, ext_id, conv_id, conv_name, sender, "
-                            "from_me, ts, text, sig) values (?,?,?,?,?,?,?,?,?,?,?)",
-                            (ref_of(source, account, ext_id, 20),) + vals)
+                con.execute(insert, (ref_of(source, account, ext_id, 20),) + vals)
             ins += 1
-        elif old[1] != sig:
-            con.execute("update messages set conv_id=?, conv_name=?, sender=?, from_me=?, ts=?, text=?, sig=? "
-                        "where id=?", (conv_id, conv_name, sender, int(bool(from_me)), int(ts), text, sig, old[0]))
+        elif old[1:] != (sig, downloadable):
+            con.execute("update messages set conv_id=?, conv_name=?, sender=?, from_me=?, ts=?, text=?, sig=?, "
+                        "media_downloadable=? where id=?",
+                        (conv_id, conv_name, sender, int(bool(from_me)), int(ts), text, sig, downloadable, old[0]))
             upd += 1
     gone = [existing[e][0] for e in existing.keys() - seen]
     limit = max(100, len(existing) // 10)
@@ -255,12 +259,13 @@ def wa_rows(db_path):
             rows = src.execute(
                 "select chat_jid, msg_id, coalesce(chat_name,''), coalesce(sender_jid,''), coalesce(sender_name,''), "
                 "ts, from_me, coalesce(text,''), coalesce(media_type,''), coalesce(media_caption,''), "
-                "coalesce(filename,''), revoked, deleted_for_me from messages").fetchall()
+                "coalesce(filename,''), revoked, deleted_for_me, "
+                "coalesce(direct_path,'') != '' and coalesce(length(media_key),0) > 0 from messages").fetchall()
     except sqlite3.Error as e:
         raise SourceError(f"קריאת {db_path} נכשלה ({e}) — ייתכן ש-wacli שינה סכמה") from e
     out = []
     for chat_jid, msg_id, chat_name, sender_jid, sender_name, ts, from_me, text, media_type, caption, filename, \
-            revoked, deleted in rows:
+            revoked, deleted, has_download_metadata in rows:
         if revoked or deleted:
             continue
         text, caption, filename = text.strip(), caption.strip(), filename.strip()
@@ -281,7 +286,8 @@ def wa_rows(db_path):
         else:
             sender = (chats.get(sender_jid) or names.get(sender_jid) or sender_name.strip()
                       or jid_user(sender_jid))
-        out.append((f"{chat_jid}/{msg_id}", chat_jid, conv, sender, from_me, ts, "\n".join(parts)))
+        out.append((f"{chat_jid}/{msg_id}", chat_jid, conv, sender, from_me, ts, "\n".join(parts),
+                    bool(media_type and has_download_metadata)))
     return out
 
 

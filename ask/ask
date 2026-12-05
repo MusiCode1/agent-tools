@@ -4,7 +4,7 @@
 מקורות: knowledge (~/.recoll) · sessions (agent-sessions DB) · comms (comms-index DB) · diary (~/.recoll-diary).
 🛑 diary ו-comms לעולם אינם בברירת-מחדל — ראו agents-config .../rules/80-text-search.md.
 """
-import argparse, base64, html, json, os, re, sqlite3, sys, time
+import argparse, base64, html, json, os, re, shlex, sqlite3, sys, time
 from contextlib import closing, nullcontext
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -397,6 +397,26 @@ def comms_fts(term, parts):
     return " ".join('"' + " ".join(w.strip("*") for w in p).replace('"', '""') + '"' for p in parts)
 
 
+def downloadable_column(con):
+    # ask עשוי להתעדכן לפני ש-comms-index עדכן את הסכמה המקומית.
+    return "media_downloadable" if any(
+        col[1] == "media_downloadable" for col in con.execute("pragma table_info(messages)")) else "0"
+
+
+def media_download_info(channel, account, conv_id, ext_id, downloadable):
+    prefix = f"{conv_id}/"
+    if channel == "wa" and downloadable and conv_id and ext_id.startswith(prefix) and len(ext_id) > len(prefix):
+        return {"download": {"account": account, "chat_jid": conv_id, "message_id": ext_id[len(prefix):]}}
+    return {}
+
+
+def print_media_download(download, indent):
+    if download:
+        command = shlex.join(["wacli", "--read-only", "--account", download["account"], "media", "download",
+                              "--chat", download["chat_jid"], "--id", download["message_id"]])
+        print(f"{indent}{command} --output '<path>' --json")
+
+
 def search_comms(term, limit, ctx, filters, whole_word):
     db = comms_db()
     if not os.path.exists(db):
@@ -436,17 +456,19 @@ def search_comms(term, limit, ctx, filters, whole_word):
         return {"source": "comms", "total": 0, "hits": [], "error": f"שאילתה לא תקינה: {e}"}
     ok = word_filter(term, need_all=True) if whole_word else None
     regs = [r for r in (part_re(p, whole_word) for p in parts) if r]
-    sql = ("select m.ref, m.source, m.account, m.conv_name, m.sender, m.from_me, m.ts, m.text "
+    sql = ("select m.ref, m.source, m.account, m.conv_name, m.sender, m.from_me, m.ts, m.text, "
+           f"m.conv_id, m.ext_id, {downloadable_column(con)} "
            f"from messages m where {cond} order by m.ts desc, m.id desc limit ?")
     hits, scanned = [], 0
     for cap in COMMS_SCAN_STEPS:
         rows = con.execute(sql, params + [cap]).fetchall()
         hits, scanned = [], len(rows)
-        for ref, src, acct, conv, sender, from_me, ts, text in rows:
+        for ref, src, acct, conv, sender, from_me, ts, text, conv_id, ext_id, downloadable in rows:
             if ok and not ok(text):
                 continue
             hits.append({"ref": ref, "channel": src, "account": acct, "conv": conv, "sender": sender,
-                         "from_me": bool(from_me), "ts": ts, "text": window(text, regs, ctx)})
+                         "from_me": bool(from_me), "ts": ts, "text": window(text, regs, ctx),
+                         **media_download_info(src, acct, conv_id, ext_id, downloadable)})
             if len(hits) >= limit:
                 break
         if len(hits) >= limit or scanned < cap:
@@ -504,27 +526,31 @@ def show_msg(ref, around, jsonout):
         print(f"{len(rows)} הודעות תואמות — להאריך את המזהה", file=sys.stderr)
         sys.exit(2)
     mid, src, acct, conv_id, conv, ts = rows[0]
-    cols = "id, ref, sender, from_me, ts, text"
+    cols = f"id, ref, sender, from_me, ts, text, ext_id, {downloadable_column(con)}"
     same = "source=? and account=? and conv_id=?"
     before = con.execute(f"select {cols} from messages where {same} and (ts < ? or (ts = ? and id < ?)) "
                          "order by ts desc, id desc limit ?", (src, acct, conv_id, ts, ts, mid, around)).fetchall()
     target = con.execute(f"select {cols} from messages where id=?", (mid,)).fetchone()
     after = con.execute(f"select {cols} from messages where {same} and (ts > ? or (ts = ? and id > ?)) "
                         "order by ts, id limit ?", (src, acct, conv_id, ts, ts, mid, around)).fetchall()
-    msgs = before[::-1] + [target] + after
+    msgs = [
+        {"ref": ref, "sender": sender, "from_me": bool(from_me), "ts": ts, "text": text, "match": row_id == mid,
+         **media_download_info(src, acct, conv_id, ext_id, downloadable)}
+        for row_id, ref, sender, from_me, ts, text, ext_id, downloadable in before[::-1] + [target] + after
+    ]
     if jsonout:
         print(json.dumps({"conversation": {"channel": src, "account": acct, "id": conv_id, "name": conv},
-                          "messages": [{"ref": r[1], "sender": r[2], "from_me": bool(r[3]), "ts": r[4],
-                                        "text": r[5], "match": r[0] == mid} for r in msgs]}, ensure_ascii=False))
+                          "messages": msgs}, ensure_ascii=False))
         return
     print(f"# {conv} · {src}/{acct}")
     print("─" * 60)
-    for r in msgs:
-        who = "אני" if r[3] else (r[2] or conv)
-        lines = (r[5] or "").splitlines() or [""]
-        print(f"{'▶' if r[0] == mid else ' '} {fmt_dt(r[4])}  {who}: {lines[0]}")
+    for msg in msgs:
+        who = "אני" if msg["from_me"] else (msg["sender"] or conv)
+        lines = (msg["text"] or "").splitlines() or [""]
+        print(f"{'▶' if msg['match'] else ' '} {fmt_dt(msg['ts'])}  {who}: {lines[0]}")
         for ln in lines[1:]:
             print(f"{' ' * 18}{ln}")
+        print_media_download(msg.get("download"), " " * 18)
 
 
 def index_lag(confdir):
@@ -642,6 +668,7 @@ def render(term, results, used, ctx, jsonout, warnings=()):
                                               who if who != h["conv"] else "") if x)
                 print(f"  {head}{' ' * 4}ask msg {h['ref']}")
                 print(f"     {h['text'][:240]}")
+                print_media_download(h.get("download"), "     ")
             elif r["source"] == "sessions":
                 print(f"  {fmt_ts(h['ts'])} · {h['project']} · {h['cli']}"
                       f"{' ' * 4}ask session {h['short']}")

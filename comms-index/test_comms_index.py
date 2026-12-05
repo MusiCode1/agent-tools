@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -37,7 +38,7 @@ create table contact_aliases (jid text primary key, alias text not null, notes t
 create table messages (rowid integer primary key autoincrement, chat_jid text not null, chat_name text,
                        msg_id text not null, sender_jid text, sender_name text, ts integer not null,
                        from_me integer not null, text text, display_text text, media_type text,
-                       media_caption text, filename text,
+                       media_caption text, filename text, direct_path text, media_key blob,
                        revoked integer not null default 0, deleted_for_me integer not null default 0,
                        unique(chat_jid, msg_id));
 """
@@ -432,11 +433,15 @@ class CliTest(unittest.TestCase):
             wa = home / "wacli.db"
             make_wacli(wa)
             with closing(sqlite3.connect(wa)) as src, src:
-                src.execute("update messages set media_type='image', display_text='Sent image' where msg_id='m4'")
+                src.execute("update messages set media_type='image', display_text='Sent image', "
+                            "direct_path='/synthetic', media_key=zeroblob(32) where msg_id='m4'")
+                src.execute("update messages set media_type='document', direct_path='/synthetic' where msg_id='m3'")
             cfg = home / ".config" / "comms-index" / "config.json"
             cfg.parent.mkdir(parents=True)
-            cfg.write_text(json.dumps({"db_path": str(home / "comms.db"),
-                                       "whatsapp": [{"account": "personal", "db": str(wa)}]}))
+            db = home / "comms.db"
+            account = "test'account"
+            cfg.write_text(json.dumps({"db_path": str(db),
+                                       "whatsapp": [{"account": account, "db": str(wa)}]}))
             env = {**os.environ, "HOME": str(home), "COMMS_INDEX_CONFIG": str(cfg)}
             ask = HERE.parent / "ask" / "ask"
 
@@ -445,15 +450,41 @@ class CliTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 return result.stdout
 
+            with closing(sqlite3.connect(db)) as legacy, legacy:
+                legacy.executescript(ci.SCHEMA.replace(",\n  media_downloadable integer not null default 0", ""))
+                legacy.execute("insert into meta(key,value) values ('schema_version','1')")
+                legacy.execute("insert into messages(ref,source,account,ext_id,conv_id,ts,text,sig) "
+                               "values ('deadbeefdead','wa',?,'999@g.us/m1','999@g.us',1,'legacy text','')",
+                               (account,))
+            legacy_search = json.loads(run(ask, "legacy", "--comms", "--json"))
+            self.assertEqual(legacy_search["results"][0]["hits"][0]["ref"], "deadbeefdead")
+            legacy_context = json.loads(run(ask, "msg", "deadbeefdead", "--around", "0", "--json"))
+            self.assertNotIn("download", legacy_context["messages"][0])
+
             run(TOOL, "update", "--source", "wa")
             search = json.loads(run(ask, "תמונה", "--comms", "--channel", "wa", "--json"))
             [photo] = search["results"][0]["hits"]
             self.assertIn("📷", photo["text"])
+            download = {"account": account, "chat_jid": "999@g.us", "message_id": "m4"}
+            self.assertEqual(photo["download"], download)
             context = json.loads(run(ask, "msg", photo["ref"], "--around", "1", "--json"))
             self.assertEqual([msg["text"] for msg in context["messages"]],
-                             ["חשבונית מצורפת\ninvoice.pdf", "📷 תמונה"])
+                             ["📎 קובץ invoice.pdf\nחשבונית מצורפת", "📷 תמונה"])
             self.assertEqual([msg["match"] for msg in context["messages"]], [False, True])
-            self.assertIn("📷 תמונה", run(ask, "msg", photo["ref"]))
+            self.assertNotIn("download", context["messages"][0])
+            self.assertEqual(context["messages"][1]["download"], download)
+            for output in (run(ask, "תמונה", "--comms"), run(ask, "msg", context["messages"][0]["ref"])):
+                [command] = [line.strip() for line in output.splitlines() if line.strip().startswith("wacli ")]
+                self.assertEqual(shlex.split(command), ["wacli", "--read-only", "--account", account,
+                                 "media", "download", "--chat", "999@g.us", "--id", "m4",
+                                 "--output", "<path>", "--json"])
+
+            with closing(sqlite3.connect(wa)) as src, src:
+                src.execute("update messages set media_key=null where msg_id='m4'")
+            run(TOOL, "update", "--source", "wa")
+            context = json.loads(run(ask, "msg", photo["ref"], "--around", "0", "--json"))
+            self.assertNotIn("download", context["messages"][0])
+            self.assertEqual(context["messages"][0]["text"], "📷 תמונה")
 
     def test_update_and_status(self):
         with tempfile.TemporaryDirectory(prefix="comms-index-cli-") as d:
