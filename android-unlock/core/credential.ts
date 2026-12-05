@@ -8,18 +8,21 @@ export const CRED_FIELDS: Record<CredType, string> = {
   password: "screen-lock-password",
 };
 
+export const CRED_TYPES: readonly CredType[] = ["pattern", "pin", "password"];
+
 export function resolveCredentialType(
   fields: Record<string, string | undefined>,
   requested?: CredType,
 ): { type: CredType; value: string } {
-  if (requested) {
-    const v = fields[CRED_FIELDS[requested]];
-    if (!v) throw new Error(`לפריט אין שדה '${CRED_FIELDS[requested]}'`);
-    return { type: requested, value: v };
+  const types = requested ? [requested] : CRED_TYPES;
+  for (const type of types) {
+    const value = fields[CRED_FIELDS[type]];
+    if (value) return { type, value };
   }
-  for (const t of ["pattern", "pin", "password"] as CredType[]) {
-    const v = fields[CRED_FIELDS[t]];
-    if (v) return { type: t, value: v };
+  for (const type of types) {
+    const value = fields[type];
+    if (value) return { type, value };
   }
-  throw new Error("לא נמצא אף שדה-נעילה (screen-lock-pattern/-pin/-password) בפריט");
+  if (requested) throw new Error(`לפריט אין שדה '${CRED_FIELDS[requested]}' או '${requested}'`);
+  throw new Error("לא נמצא שדה נעילה (screen-lock-pattern/-pin/-password או pattern/pin/password) בפריט");
 }

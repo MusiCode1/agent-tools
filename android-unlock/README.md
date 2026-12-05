@@ -39,7 +39,7 @@ bun android-unlock.ts liam-tablet           # קוד מביטוורדן, שום 
 bun android-unlock.ts liam-tablet --pattern # קוד ישיר, הקלדה מוסתרת
 bun android-unlock.ts dev --ssh alias --pin 4721   # ישיר (⚠️ נראה ב-ps/היסטוריה)
 bun android-unlock.ts liam-tablet --dry-run        # recon בלבד
-bun android-unlock.ts liam-tablet --transport adb  # תעבורת ADB במקום SSH
+bun android-unlock.ts device --transport adb --serial 192.0.2.10:5555 --dry-run
 bun android-unlock.ts liam-tablet --remove-lock    # 🛑 הסרת נעילה (דורש root)
 ```
 
@@ -47,8 +47,12 @@ bun android-unlock.ts liam-tablet --remove-lock    # 🛑 הסרת נעילה (�
 מוסתרת) → ביטוורדן. ביטוורדן הוא נוחות למכשיר רשום; תמיד אפשר פשוט להעביר קוד.
 
 דגלים: `--type {pattern,pin,password}` · `--pattern/--pin/--password [VAL]` ·
-`--ssh` · `--via {auto,root,rish,none}` · `--transport {ssh,adb}` · `--bw-item` ·
+`--ssh` · `--via {auto,root,rish,none}` · `--transport {ssh,adb}` · `--serial IP:PORT` · `--bw-item` ·
 `--no-verify` · `--force` · `--dry-run` · `--remove-lock`.
+
+`--dry-run` בודק כברירת מחדל את מסלול התבנית. `--type pin` או `--type password`
+בוחרים בדיקת מסלול טקסט. במצב זה הכלי יכול להעיר את המסך ולפתוח את ה-bouncer,
+והוא מדלג על שליפת הקרדנציאל, `locksettings verify` והזנת קוד.
 
 ## תעבורה — SSH ו-ADB
 
@@ -70,18 +74,47 @@ bun android-unlock.ts liam-tablet --remove-lock    # 🛑 הסרת נעילה (�
 לא-סודי: `transport`, `ssh`/`adb`, `via`, `bw_item`. ברירות-מחדל: `ssh`/`bw_item`
 = שם המכשיר, `transport=ssh`, `via=auto`.
 
+`--serial IP:PORT` בוחר ADB ומחליף את `adb.serial` להרצה הנוכחית. כשמוגדר
+מארח ADB ברישום, הדגל משתמש בו גם עם היעד החדש.
+
+שמור כתובות פנימיות ושמות פריטים ב-`devices.local.json` לצד `devices.json`.
+הקובץ המקומי מוחרג מ-Git והשדות שבו גוברים על שדות המכשיר שברישום הרגיל.
+`adb.via` מאפשר לבחור עטיפה ל-ADB בלי לשנות את הגדרת SSH. זו דוגמת רישום מקומי.
+
+```json
+{
+  "device": {
+    "bw_item": "Example phone",
+    "adb": { "serial": "192.0.2.10:5555", "via": "none" }
+  }
+}
+```
+
+בחירה ב-`--transport adb` משתמשת בנתיב החלופי. ברירת המחדל נשארת SSH.
+
 ## קרדנציאל — בביטוורדן או ישיר
 
 פריט לכל מכשיר, שדות מוסתרים: `screen-lock-pattern` (רצף ספרות 1–9 לפי
-מספור לוח-מקשים) · `screen-lock-pin` · `screen-lock-password`. מסלול ביטוורדן
-דורש כספת פתוחה; אם נעולה — `bw-mcp-unlock` בטרמינל (כלל 120), או קוד ישיר.
+מספור לוח-מקשים) · `screen-lock-pin` · `screen-lock-password`. השדות `pattern`,
+`pin` ו-`password` משמשים חלופה כשאין שדה מתאים עם הקידומת `screen-lock-`.
+מסלול ביטוורדן דורש כספת פתוחה. אם היא נעולה — `bw-mcp-unlock` בטרמינל (כלל 120), או קוד ישיר.
+
+## ColorOS ו-UiAutomation
+
+ב-ColorOS עץ הנגישות יכול לכלול מכולות של מסך הנעילה לצד `colorLockPatternView`.
+הכלי מעדיף את `colorLockPatternView` או `lockPatternView` ופוסל גבולות המכסים
+כמעט את כל המסך. אם אין רשת ודאית, השגיאה מציגה את המועמדים וגבולותיהם.
+החלקה לפתיחת ה-bouncer מתחילה סמוך לתחתית המסך ומחושבת לפי גודלו בפועל.
+
+אם `uiautomator dump` נכשל או לא מפיק קובץ, בדוק אם כלי אחר מחזיק ב-UiAutomation.
+סגור את סשן `agent-device` שמחובר למכשיר, אם יש כזה, והרץ שוב.
 
 ## בטיחות
 
 - 🛑 ניסיונות שגויים נספרים לעבר נעילת-ה-5. עם root הכלי מריץ `locksettings
   verify` מקדים ועוצר אם הקוד שגוי. `--no-verify` מדלג.
 - לא מזריק בשיחה פעילה (אלא `--force`).
-- מאמת הצלחה ב-`isKeyguardShowing=false`, לא בהנחה.
+- דורש `isKeyguardShowing=false` אחרי ניסיון ההזנה היחיד. כשהאימות נכשל הכלי עוצר.
 - הקוד לא מודפס/נכתב, ו-`logcat` מנוקה אחרי כל שלב שהעמיד אותו בשורת-פקודה.
 
 ## פרויקטים אחרים עם אותו רעיון

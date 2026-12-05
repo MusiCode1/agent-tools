@@ -2,23 +2,65 @@
 
 export type Bounds = [number, number, number, number];
 
-// resource-id של רשת-התבנית משתנה בין יצרנים — מתאימים לפי סיומת, לא שם קשיח.
-const PATTERN_IDS = ["lockPatternView", "colorLockPatternView", "oplusos_kgd_security_pattern_view"];
+export interface ScreenSize { width: number; height: number }
 
-/** מחלץ את גבולות רשת-התבנית מתוך פלט uiautomator dump. */
-export function patternGridFromDump(xml: string): Bounds | null {
-  for (const m of xml.matchAll(/<node\b[^>]*>/g)) {
-    const s = m[0];
-    const rid = /resource-id="([^"]*)"/.exec(s)?.[1] ?? "";
-    const desc = /content-desc="([^"]*)"/.exec(s)?.[1] ?? "";
-    const hit = PATTERN_IDS.some((p) => rid.endsWith(p))
-      || desc.toLowerCase().includes("pattern") || desc.includes("תבנית");
-    if (hit) {
-      const b = /bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"/.exec(s);
-      if (b) return [Number(b[1]), Number(b[2]), Number(b[3]), Number(b[4])];
-    }
+const GRID_IDS = new Set(["lockPatternView", "colorLockPatternView"]);
+const BOUNCER_IDS = new Set(["keyguard_bouncer_container", "oplusos_kgd_security_pattern_view"]);
+
+type PatternCandidate = { id: string; bounds: Bounds | null; priority: number };
+
+/** A valid dump and a verified pattern grid are separate conditions. */
+export function patternGridFromDump(
+  xml: string, screen: ScreenSize,
+): { bounds: Bounds | null; candidates: PatternCandidate[]; bouncerVisible: boolean } {
+  const candidates: PatternCandidate[] = [];
+  let bouncerVisible = false;
+  for (const [node] of xml.matchAll(/<node\b[^>]*>/g)) {
+    const resourceId = /\bresource-id="([^"]*)"/.exec(node)?.[1] ?? "";
+    const id = resourceId.split("/").at(-1) ?? "";
+    const nodeClass = /\bclass="([^"]*)"/.exec(node)?.[1] ?? "";
+    const desc = /\bcontent-desc="([^"]*)"/.exec(node)?.[1] ?? "";
+    const priority = GRID_IDS.has(id) ? 2 : /(?:^|\.)\w*LockPatternView$/i.test(nodeClass) ? 1 : 0;
+    if (!priority && !BOUNCER_IDS.has(id) && !/pattern|תבנית/i.test(desc)) continue;
+
+    const match = /\bbounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"/.exec(node);
+    const bounds: Bounds | null = match
+      ? [Number(match[1]), Number(match[2]), Number(match[3]), Number(match[4])]
+      : null;
+    candidates.push({ id: resourceId || nodeClass || "(ללא מזהה)", bounds, priority });
+    // The generic container can exist before the credential view opens.
+    if (priority || id === "oplusos_kgd_security_pattern_view") bouncerVisible = true;
   }
-  return null;
+
+  const usable = candidates.filter(({ priority, bounds }) => {
+    if (!priority || !bounds) return false;
+    const [left, top, right, bottom] = bounds;
+    return left < right && top < bottom && right <= screen.width && bottom <= screen.height
+      && !(right - left >= 0.9 * screen.width && bottom - top >= 0.9 * screen.height);
+  });
+  const bestPriority = Math.max(0, ...usable.map(({ priority }) => priority));
+  const best = usable.filter(({ priority }) => priority === bestPriority);
+  const bounds = best[0]?.bounds ?? null;
+  const unambiguous = bounds && best.every((candidate) => candidate.bounds?.join(",") === bounds.join(","));
+  return { bounds: unambiguous ? bounds : null, candidates, bouncerVisible };
+}
+
+export function patternDumpScript(): string {
+  return [
+    'dump_dir=$(mktemp -d /data/local/tmp/android-unlock.XXXXXX) || exit 1',
+    `trap 'rm -rf "$dump_dir"' EXIT`,
+    'uiautomator dump "$dump_dir/window.xml" >/dev/null || exit $?',
+    'test -s "$dump_dir/window.xml" || exit 1',
+    'cat "$dump_dir/window.xml"',
+  ].join("\n") + "\n";
+}
+
+export function readPatternDump(stdout: string, exitCode: number): string {
+  if (exitCode !== 0 || !/<hierarchy(?:\s[^>]*)?>[\s\S]*<\/hierarchy>\s*$/.test(stdout)) {
+    throw new Error(`uiautomator dump נכשל או לא הפיק XML תקין (קוד יציאה ${exitCode}). `
+      + "ייתכן ש-UiAutomation תפוס על ידי כלי אחר, למשל agent-device. סגור אותו ונסה שוב.");
+  }
+  return stdout;
 }
 
 /** 9 מרכזי-התאים לפי מספור לוח-מקשים (1=שמאל-עליון). truncation כמו int() בפייתון. */
@@ -56,6 +98,12 @@ export function buildTextEntry(text: string): string[] {
   return [`input text '${esc}'`, "sleep 0.3", "input keyevent KEYCODE_ENTER"];
 }
 
-export function raiseBouncerScript(): string {
-  return "input keyevent KEYCODE_WAKEUP\nsleep 0.5\ninput swipe 600 1600 600 500 150\nsleep 0.9\n";
+export const WAKE_SCREEN_SCRIPT = "input keyevent KEYCODE_WAKEUP\nsleep 0.5\n";
+export const BOUNCER_SWIPE_STARTS = [0.97, 0.99, 0.94] as const;
+
+export function raiseBouncerScript({ width, height }: ScreenSize, start: number = BOUNCER_SWIPE_STARTS[0]): string {
+  const x = Math.floor(width / 2);
+  const from = Math.floor(height * start);
+  const to = Math.floor(height * 0.3);
+  return `input swipe ${x} ${from} ${x} ${to} 300\nsleep 0.9\n`;
 }

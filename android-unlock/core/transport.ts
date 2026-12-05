@@ -5,6 +5,7 @@ export type Via = "auto" | "root" | "rish" | "none";
 
 export interface AdbRoute {
   serial?: string;   // <ip>:<port> או serial
+  via?: Via;         // עטיפה ל-ADB, אם שונה ממסלול ה-SSH
   sshHost?: string;  // אם ADB מגיע דרך מארח-ביניים (proxmox)
   ct?: number;       // קונטיינר pct על אותו מארח
 }
@@ -20,6 +21,12 @@ export interface DeviceProfile {
 export interface Detect {
   root: boolean;
   rish: boolean;
+}
+
+export function applySerialOverride(profile: DeviceProfile, serial: string): DeviceProfile {
+  // The serial also goes into a remote SSH command when an ADB host is configured.
+  if (!/^(?:[a-z0-9]|\[)[a-z0-9._:%\[\]-]*$/i.test(serial)) throw new Error("--serial אינו כתובת או מזהה ADB תקין");
+  return { ...profile, adb: { ...profile.adb, serial } };
 }
 
 /** עטיפת-ההרצה על המכשיר, מתוך זיהוי + העדפת-משתמש. */
