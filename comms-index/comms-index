@@ -7,6 +7,7 @@
 קונפיג: ~/.config/comms-index/config.json (ראו config.example.json). ‏README באותה תיקייה.
 """
 import argparse, fcntl, hashlib, json, os, re, shlex, sqlite3, subprocess, sys, tempfile, time
+from contextlib import closing
 
 HOME = os.path.expanduser("~")
 CFG_PATH = os.environ.get("COMMS_INDEX_CONFIG") or os.path.join(HOME, ".config/comms-index/config.json")
@@ -214,45 +215,62 @@ def sync_rows(con, source, account, rows, allow_shrink=False):
 
 # ── ווטסאפ (wacli) ───────────────────────────────────────────────────────
 
+WA_MEDIA_LABELS = {
+    "image": "📷 תמונה",
+    "video": "🎬 סרטון",
+    "gif": "🎞️ GIF",
+    "audio": "🎤 הקלטה",
+    "document": "📎 קובץ",
+    "sticker": "🏷️ מדבקה",
+    "location": "📍 מיקום",
+    "live_location": "📍 מיקום חי",
+}
+
+
 def jid_user(jid):
     return (jid or "").split("@", 1)[0].split(":", 1)[0]
 
 
 def wa_rows(db_path):
-    """כל ההודעות שיש בהן טקסט, כפי שהמשתמש רואה אותן.
+    """הודעות טקסט ומדיה, לרבות מדיה בלי כיתוב.
 
-    לא נכנסות: הודעות שנמחקו (revoked / deleted_for_me), תגובות, ושורות שה-
-    display_text שלהן הוא תבנית ("(message)", ‏"Reacted…", ‏"Sent…"). ציטוט
-    בתשובה אינו נכנס — הוא כבר באינדקס כהודעה המקורית.
+    שורות בלי תוכן ובלי סוג מדיה נשמטות. display_text הוא שדה תצוגה
+    שעשוי להכיל תבנית גם בשורה כזו, ולכן אינו משמש לקביעת סוג ההודעה.
     """
     if not os.path.exists(db_path):
         raise SourceError(f"אין DB של wacli ב-{db_path}")
     try:
-        src = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=30)
-        src.execute("pragma busy_timeout=30000")
-        names = {}
-        for jid, *cands in src.execute("select jid, full_name, business_name, first_name, push_name from contacts"):
-            name = next((c.strip() for c in cands if c and c.strip()), "")
-            if name:
-                names[jid] = name
-        for jid, alias in src.execute("select jid, alias from contact_aliases"):
-            if alias and alias.strip():
-                names[jid] = alias.strip()
-        chats = {jid: name.strip() for jid, name in src.execute("select jid, coalesce(name,'') from chats")
-                 if name.strip()}
-        rows = src.execute(
-            "select chat_jid, msg_id, coalesce(chat_name,''), coalesce(sender_jid,''), coalesce(sender_name,''), "
-            "ts, from_me, coalesce(text,''), coalesce(media_caption,''), coalesce(filename,''), "
-            "revoked, deleted_for_me from messages").fetchall()
+        with closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=30)) as src:
+            src.execute("pragma busy_timeout=30000")
+            names = {}
+            for jid, *cands in src.execute("select jid, full_name, business_name, first_name, push_name from contacts"):
+                name = next((c.strip() for c in cands if c and c.strip()), "")
+                if name:
+                    names[jid] = name
+            for jid, alias in src.execute("select jid, alias from contact_aliases"):
+                if alias and alias.strip():
+                    names[jid] = alias.strip()
+            chats = {jid: name.strip() for jid, name in src.execute("select jid, coalesce(name,'') from chats")
+                     if name.strip()}
+            rows = src.execute(
+                "select chat_jid, msg_id, coalesce(chat_name,''), coalesce(sender_jid,''), coalesce(sender_name,''), "
+                "ts, from_me, coalesce(text,''), coalesce(media_type,''), coalesce(media_caption,''), "
+                "coalesce(filename,''), revoked, deleted_for_me from messages").fetchall()
     except sqlite3.Error as e:
         raise SourceError(f"קריאת {db_path} נכשלה ({e}) — ייתכן ש-wacli שינה סכמה") from e
     out = []
-    for chat_jid, msg_id, chat_name, sender_jid, sender_name, ts, from_me, text, caption, filename, \
+    for chat_jid, msg_id, chat_name, sender_jid, sender_name, ts, from_me, text, media_type, caption, filename, \
             revoked, deleted in rows:
         if revoked or deleted:
             continue
         text, caption, filename = text.strip(), caption.strip(), filename.strip()
-        parts = [p for p in (text, caption if caption != text else "", filename) if p]
+        media_type = media_type.strip().lower()
+        parts = [p for p in (text, caption if caption != text else "") if p]
+        if media_type:
+            label = WA_MEDIA_LABELS.get(media_type, "📎 מדיה")
+            parts.insert(0, f"{label} {filename}" if filename else label)
+        elif filename:
+            parts.append(filename)
         if not parts:
             continue
         conv = chats.get(chat_jid) or names.get(chat_jid) or chat_name.strip() or jid_user(chat_jid)
