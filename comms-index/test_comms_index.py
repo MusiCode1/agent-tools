@@ -14,6 +14,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
+from types import SimpleNamespace
 
 HERE = Path(__file__).resolve().parent
 TOOL = HERE / "comms-index"
@@ -194,8 +195,11 @@ class SmsImportTest(unittest.TestCase):
     def test_rows_resolve_contacts_and_direction(self):
         rows = {r[0]: r for r in ci.sms_rows(str(self.dir / "archive.db"))}
         self.assertEqual(set(rows), {"1:2026-01-01 10:00:00", "2:2026-01-01 10:05:00", "3:2026-01-02 09:00:00"})
-        _, conv_id, conv, sender, from_me, ts, text = rows["1:2026-01-01 10:00:00"]
+        _, conv_id, conv, sender, from_me, ts, text, _, identity = rows["1:2026-01-01 10:00:00"]
         self.assertEqual((conv_id, conv, sender, from_me), ("7", "דנה", "דנה", False))
+        self.assertEqual(identity[0], "direct")
+        self.assertEqual(ci.norm_number(identity[1]), "0500000001")
+        self.assertEqual(ci.norm_number(identity[3]), "0500000001")
         self.assertEqual(rows["2:2026-01-01 10:05:00"][2:5], ("דנה", "", True))
         self.assertEqual(rows["3:2026-01-02 09:00:00"][2], "EXAMPLEBANK")
 
@@ -203,6 +207,27 @@ class SmsImportTest(unittest.TestCase):
         self.assertEqual(ci.norm_number("+972-50-000-0001"), "0500000001")
         self.assertEqual(ci.norm_number("050 000 0001"), "0500000001")
         self.assertEqual(ci.norm_number("ExampleBank"), "examplebank")
+
+    def test_existing_sms_snapshot_gains_identity_without_new_mtime(self):
+        archive = self.dir / "archive.db"
+        db = self.dir / "comms.db"
+        cfg = {"sms": {"account": "phone", "local_copy": str(archive)}}
+        legacy_schema = ci.SCHEMA
+        for field in ("conv_kind", "conv_phone", "sender_id", "sender_phone"):
+            legacy_schema = legacy_schema.replace(f",\n  {field} text not null default ''", "")
+        with closing(sqlite3.connect(db)) as legacy, legacy:
+            legacy.executescript(legacy_schema)
+            legacy.execute("insert into meta(key,value) values ('schema_version','1')")
+            legacy.execute("insert into messages(ref,source,account,ext_id,conv_id,ts,text,sig) "
+                           "values ('old-ref','sms','phone','1:2026-01-01 10:00:00','7',1767254400,'example','')")
+            ci.state_set(legacy, "sms", "phone", imported_mtime=archive.stat().st_mtime_ns)
+        with closing(ci.open_db(str(db))) as con:
+            args = SimpleNamespace(no_pull=True, force_import=False, allow_shrink=False, quiet=True)
+            self.assertTrue(ci.update_sms(cfg, con, args))
+            self.assertEqual(con.execute("select ref, conv_kind, conv_phone, sender_phone from messages where "
+                                         "ext_id='1:2026-01-01 10:00:00'").fetchone(),
+                             ("old-ref", "direct", "0500000001", "0500000001"))
+            self.assertEqual(ci.state_get(con, "sms", "phone")["identity_version"], "1")
 
     def test_pull_validates_and_refuses_shrink(self):
         local = self.dir / "state" / "sms-archive.db"
@@ -265,6 +290,8 @@ class RcsSourceTest(unittest.TestCase):
             self.assertEqual(set(rows), {"m2", "m3"})
             self.assertEqual(rows["m2"][1:5], ("c1", "דנה", "דנה", False))
             self.assertEqual(rows["m3"][3:5], ("", True))
+            self.assertEqual(rows["m2"][8], ("direct", "+972500000001", "p1", "+972500000001"))
+            self.assertEqual(rows["m3"][8], ("direct", "+972500000001", "", ""))
             self.assertEqual(len(ci.gm_rows(str(d / "gmcli.db"))), 3, "בלי ארכיון — אין סינון")
 
 

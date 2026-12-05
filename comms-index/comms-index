@@ -44,7 +44,11 @@ create table if not exists messages(
   ts integer not null,
   text text not null,
   sig text not null,
-  media_downloadable integer not null default 0
+  media_downloadable integer not null default 0,
+  conv_kind text not null default '',
+  conv_phone text not null default '',
+  sender_id text not null default '',
+  sender_phone text not null default ''
 );
 create unique index if not exists messages_ext on messages(source, account, ext_id);
 create index if not exists messages_conv on messages(source, account, conv_id, ts);
@@ -139,8 +143,13 @@ def open_db(path):
         con.commit()
     elif int(row[0]) != SCHEMA_VERSION:
         die(f"גרסת סכמה {row[0]} במקום {SCHEMA_VERSION}: להריץ comms-index rebuild")
-    if "media_downloadable" not in {col[1] for col in con.execute("pragma table_info(messages)")}:
-        con.execute("alter table messages add column media_downloadable integer not null default 0")
+    columns = {col[1] for col in con.execute("pragma table_info(messages)")}
+    optional = {"media_downloadable": "integer not null default 0",
+                **dict.fromkeys(("conv_kind", "conv_phone", "sender_id", "sender_phone"),
+                                "text not null default ''")}
+    for name, spec in optional.items():
+        if name not in columns:
+            con.execute(f"alter table messages add column {name} {spec}")
     return con
 
 
@@ -177,35 +186,39 @@ def sig_of(*fields):
 def sync_rows(con, source, account, rows, allow_shrink=False):
     """מיישר את האינדקס של מקור אחד מול התמונה המלאה שלו.
 
-    rows: (ext_id, conv_id, conv_name, sender, from_me, ts, text[, downloadable]). ‏הודעה שלא חזרה
+    rows: (ext_id, conv_id, conv_name, sender, from_me, ts, text[, downloadable[, identity]]).
+    identity: (conv_kind, conv_phone, sender_id, sender_phone). הודעה שלא חזרה
     נמחקת מהאינדקס; ההשוואה לפי חתימה, ולכן עריכה, מחיקה ושינוי שם נקלטים בלי
     לסמוך על חותמות-זמן של המקור. מחזיר (נוספו, עודכנו, נמחקו, סה"כ).
     """
-    existing = {ext: (rid, sig, downloadable) for rid, ext, sig, downloadable in con.execute(
-        "select id, ext_id, sig, media_downloadable from messages where source=? and account=?", (source, account))}
+    existing = {ext: tuple(fields) for ext, *fields in con.execute(
+        "select ext_id, id, sig, media_downloadable, conv_kind, conv_phone, sender_id, sender_phone "
+        "from messages where source=? and account=?", (source, account))}
     insert = ("insert into messages(ref, source, account, ext_id, conv_id, conv_name, sender, "
-              "from_me, ts, text, sig, media_downloadable) values (?,?,?,?,?,?,?,?,?,?,?,?)")
+              "from_me, ts, text, sig, media_downloadable, conv_kind, conv_phone, sender_id, sender_phone) "
+              "values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
     seen, ins, upd = set(), 0, 0
-    for ext_id, conv_id, conv_name, sender, from_me, ts, text, *media in rows:
+    for ext_id, conv_id, conv_name, sender, from_me, ts, text, *extras in rows:
         if ext_id in seen:
             continue
         seen.add(ext_id)
-        downloadable = int(bool(media and media[0]))
+        downloadable = int(bool(extras and extras[0]))
+        identity = extras[1] if len(extras) > 1 else ("", "", "", "")
         sig = sig_of(conv_id, conv_name, sender, int(bool(from_me)), int(ts), text)
+        fields = (sig, downloadable, *identity)
         old = existing.get(ext_id)
         if old is None:
-            vals = (source, account, ext_id, conv_id, conv_name, sender, int(bool(from_me)), int(ts), text, sig,
-                    downloadable)
+            vals = (source, account, ext_id, conv_id, conv_name, sender, int(bool(from_me)), int(ts), text, *fields)
             try:
                 con.execute(insert, (ref_of(source, account, ext_id),) + vals)
             except sqlite3.IntegrityError:
                 # התנגשות ב-12 תווים — נדירה מאוד; מאריכים במקום להיכשל
                 con.execute(insert, (ref_of(source, account, ext_id, 20),) + vals)
             ins += 1
-        elif old[1:] != (sig, downloadable):
+        elif old[1:] != fields:
             con.execute("update messages set conv_id=?, conv_name=?, sender=?, from_me=?, ts=?, text=?, sig=?, "
-                        "media_downloadable=? where id=?",
-                        (conv_id, conv_name, sender, int(bool(from_me)), int(ts), text, sig, downloadable, old[0]))
+                        "media_downloadable=?, conv_kind=?, conv_phone=?, sender_id=?, sender_phone=? where id=?",
+                        (conv_id, conv_name, sender, int(bool(from_me)), int(ts), text, *fields, old[0]))
             upd += 1
     gone = [existing[e][0] for e in existing.keys() - seen]
     limit = max(100, len(existing) // 10)
@@ -235,6 +248,10 @@ def jid_user(jid):
     return (jid or "").split("@", 1)[0].split(":", 1)[0]
 
 
+def wa_phone(jid, phones):
+    return phones.get(jid) or (jid_user(jid) if jid.endswith("@s.whatsapp.net") else "")
+
+
 def wa_rows(db_path):
     """הודעות טקסט ומדיה, לרבות מדיה בלי כיתוב.
 
@@ -246,8 +263,11 @@ def wa_rows(db_path):
     try:
         with closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=30)) as src:
             src.execute("pragma busy_timeout=30000")
-            names = {}
-            for jid, *cands in src.execute("select jid, full_name, business_name, first_name, push_name from contacts"):
+            names, phones = {}, {}
+            for jid, phone, *cands in src.execute(
+                    "select jid, phone, full_name, business_name, first_name, push_name from contacts"):
+                if phone:
+                    phones[jid] = phone
                 name = next((c.strip() for c in cands if c and c.strip()), "")
                 if name:
                     names[jid] = name
@@ -286,8 +306,11 @@ def wa_rows(db_path):
         else:
             sender = (chats.get(sender_jid) or names.get(sender_jid) or sender_name.strip()
                       or jid_user(sender_jid))
+        kind = "group" if chat_jid.endswith("@g.us") else "direct"
+        sender_jid = sender_jid or (chat_jid if not from_me and kind == "direct" else "")
+        identity = (kind, wa_phone(chat_jid, phones), sender_jid, wa_phone(sender_jid, phones))
         out.append((f"{chat_jid}/{msg_id}", chat_jid, conv, sender, from_me, ts, "\n".join(parts),
-                    bool(media_type and has_download_metadata)))
+                    bool(media_type and has_download_metadata), identity))
     return out
 
 
@@ -320,21 +343,31 @@ def gm_rows(db_path, sms_archive=None, window=120):
     try:
         src = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=30)
         src.execute("pragma busy_timeout=30000")
-        people = {}
+        people, phones = {}, {}
         for pid, name, e164, fmt in src.execute(
                 "select participant_id, coalesce(name,''), coalesce(e164,''), coalesce(formatted_number,'') from contacts"):
             people[pid] = name.strip() or fmt or e164
+            phones[pid] = e164 or fmt
         convs = {}
-        for cid, name, parts in src.execute(
-                "select conversation_id, coalesce(name,''), coalesce(participants_json,'[]') from conversations"):
+        for cid, name, is_group, parts in src.execute(
+                "select conversation_id, coalesce(name,''), is_group, coalesce(participants_json,'[]') "
+                "from conversations"):
+            try:
+                others = [p for p in (json.loads(parts) or []) if not p.get("is_me")]
+            except ValueError:
+                others = []
             label = name.strip()
             if not label:
-                try:
-                    label = ", ".join(p.get("name") or p.get("formatted_number") or p.get("e164") or ""
-                                      for p in json.loads(parts) if not p.get("is_me"))
-                except ValueError:
-                    label = ""
-            convs[cid] = label or cid
+                label = ", ".join(p.get("name") or p.get("formatted_number") or p.get("e164") or "" for p in others)
+            kind = "group" if is_group or len(others) > 1 else "direct"
+            for p in others:
+                pid = p.get("id")
+                if pid and not phones.get(pid):
+                    phones[pid] = p.get("e164") or p.get("formatted_number") or ""
+            phone = ""
+            if kind == "direct" and others:
+                phone = phones.get(others[0].get("id")) or others[0].get("e164") or others[0].get("formatted_number") or ""
+            convs[cid] = (label or cid, kind, phone)
         rows = src.execute("select message_id, conversation_id, coalesce(sender_id,''), coalesce(body,''), "
                            "timestamp_ms, is_from_me from messages").fetchall()
     except sqlite3.Error as e:
@@ -347,9 +380,11 @@ def gm_rows(db_path, sms_archive=None, window=120):
         ts = int(ms) // 1000
         if any(abs(ts - t) <= window for t in idx.get(body_key(body), ())):
             continue
-        conv = convs.get(cid, cid)
+        conv, kind, phone = convs.get(cid, (cid, "", ""))
         sender = "" if from_me else (people.get(sender_id) or conv)
-        out.append((str(mid), str(cid), conv, sender, bool(from_me), ts, body))
+        sender_phone = phones.get(sender_id) or (phone if not from_me and kind == "direct" else "")
+        out.append((str(mid), str(cid), conv, sender, bool(from_me), ts, body, False,
+                    (kind, phone, sender_id, sender_phone)))
     return out
 
 
@@ -387,7 +422,9 @@ def sms_rows(archive_path):
         name = contacts.get(norm_number(address)) or address
         from_me = typ in FROM_ME_TYPES
         conv_id = str(thread_id) if thread_id is not None else norm_number(address)
-        out.append((f"{rid}:{received}", conv_id, name, "" if from_me else name, from_me, ts, body))
+        phone = address if re.fullmatch(r"[+\d\s().-]+", address) and re.search(r"\d", address) else ""
+        out.append((f"{rid}:{received}", conv_id, name, "" if from_me else name, from_me, ts, body, False,
+                    ("direct", phone, "" if from_me else address, "" if from_me else phone)))
     return out
 
 
@@ -591,14 +628,14 @@ def update_sms(cfg, con, args):
         return ok
     st = state_get(con, "sms", acct)
     mtime = str(os.stat(sms["local_copy"]).st_mtime_ns)
-    if st.get("imported_mtime") == mtime and not args.force_import:
+    if st.get("imported_mtime") == mtime and st.get("identity_version") == "1" and not args.force_import:
         return ok
     try:
         ins, upd, dele, total = sync_rows(con, "sms", acct, sms_rows(sms["local_copy"]), args.allow_shrink)
     except (SourceError, ShrinkError) as e:
         print(f"comms-index: {e}", file=sys.stderr)
         return False
-    state_set(con, "sms", acct, last_update=int(time.time()), rows=total, imported_mtime=mtime)
+    state_set(con, "sms", acct, last_update=int(time.time()), rows=total, imported_mtime=mtime, identity_version=1)
     con.commit()
     note(f"sms/{acct}: {total:,} הודעות · +{ins} ~{upd} -{dele}", args.quiet)
     return ok

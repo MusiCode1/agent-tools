@@ -4,8 +4,9 @@
 מקורות: knowledge (~/.recoll) · sessions (agent-sessions DB) · comms (comms-index DB) · diary (~/.recoll-diary).
 🛑 diary ו-comms לעולם אינם בברירת-מחדל — ראו agents-config .../rules/80-text-search.md.
 """
-import argparse, base64, html, json, os, re, shlex, sqlite3, sys, time
+import argparse, base64, hashlib, html, json, os, re, shlex, sqlite3, subprocess, sys, time
 from contextlib import closing, nullcontext
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit, urlunsplit
@@ -376,18 +377,22 @@ def short_sid(sid):
 
 # ── comms: הודעות אישיות (comms-index) ──────────────────────────────────────
 
-def comms_db():
-    """נתיב ה-DB מהקונפיג של comms-index — הסכמה שייכת לו, ask קורא בלבד."""
+def comms_config():
     try:
         with open(CFG_COMMS, encoding="utf-8") as f:
-            p = json.load(f).get("db_path")
-        if p:
-            return os.path.expanduser(p)
+            return json.load(f)
     except FileNotFoundError:
-        pass
+        return {}
     except Exception as e:
         die(f"קונפיג comms-index פגום ({CFG_COMMS}): {e}")
-    return DB_COMMS_DEFAULT
+
+
+def comms_db():
+    return os.path.expanduser(comms_config().get("db_path") or DB_COMMS_DEFAULT)
+
+
+def comms_connection(path):
+    return sqlite3.connect(Path(path).absolute().as_uri() + "?mode=ro", uri=True)
 
 
 def comms_fts(term, parts):
@@ -412,7 +417,8 @@ def media_download_info(channel, account, conv_id, ext_id, downloadable):
 
 def print_media_download(download, indent):
     if download:
-        command = shlex.join(["wacli", "--read-only", "--account", download["account"], "media", "download",
+        source = ["--store", download["store"]] if "store" in download else ["--account", download["account"]]
+        command = shlex.join(["wacli", "--read-only", *source, "media", "download",
                               "--chat", download["chat_jid"], "--id", download["message_id"]])
         print(f"{indent}{command} --output '<path>' --json")
 
@@ -447,6 +453,11 @@ def search_comms(term, limit, ctx, filters, whole_word):
     if filters.get("since"):
         where.append("m.ts >= ?")
         params.append(int(time.mktime(time.strptime(filters["since"], "%Y-%m-%d"))))
+    if filters.get("until") is not None:
+        where.append("m.ts < ?")
+        params.append(filters["until"])
+    if filters.get("sender"):
+        where.append(sender_filter(con, filters["sender"]))
     cond = " and ".join(where)
     CAP_COUNT = 10000
     try:
@@ -508,6 +519,415 @@ def comms_lags(db):
                 out.append(f"sms/{a}: הארכיון בטלפון " +
                            ("לא רץ אף פעם" if ran is None else f"לא רץ {ran:.0f} שעות"))
     return out
+
+
+def comms_channels(value):
+    channels = tuple(dict.fromkeys(CHANNELS.get(c.strip().lower()) for c in value.split(","))) if value else ()
+    if None in channels:
+        die("--channel: הערוצים האפשריים הם wa,sms,rcs")
+    return channels
+
+
+def phone_digits(value):
+    if not re.fullmatch(r"[+\d\s().-]+", value or ""):
+        return ""
+    digits = re.sub(r"\D", "", value)
+    if len(digits) == 12 and digits.startswith("972"):
+        return "0" + digits[3:]
+    return digits
+
+
+def jid_phone(jid):
+    return jid.split("@", 1)[0].split(":", 1)[0] if jid.endswith("@s.whatsapp.net") else ""
+
+
+def identity_matches(query, name, ident, phone):
+    query = query.casefold()
+    if any(query in (value or "").casefold() for value in (name, ident, phone)):
+        return True
+    digits = phone_digits(query)
+    return bool(digits and any(digits in phone_digits(value) for value in (phone, name, jid_phone(ident or ""))))
+
+
+def identity_columns(con):
+    columns = {row[1] for row in con.execute("pragma table_info(messages)")}
+    fields = {field: field if field in columns else "''"
+              for field in ("conv_kind", "conv_phone", "sender_id", "sender_phone")}
+    # עותקים ישנים שומרים JID של השיחה, וכתובת SMS כשאין שם איש קשר.
+    fields["conv_kind"] = (f"coalesce(nullif({fields['conv_kind']}, ''), case "
+                           "when source='wa' and conv_id like '%@g.us' then 'group' "
+                           "when source in ('wa','sms') then 'direct' else 'unknown' end)")
+    return fields
+
+
+def sender_filter(con, query):
+    cols = identity_columns(con)
+    con.create_function("matches_sender", 3, lambda name, ident, phone: identity_matches(query, name, ident, phone))
+    direct_sender = f"source='wa' and from_me=0 and {cols['conv_kind']}='direct'"
+    return (f"matches_sender(sender, coalesce(nullif({cols['sender_id']}, ''), "
+            f"case when {direct_sender} then conv_id else '' end), {cols['sender_phone']})")
+
+
+def indexed_chats(con, channels, query=""):
+    cols = identity_columns(con)
+    where = f"where source in ({','.join('?' * len(channels))})" if channels else ""
+    rows = con.execute(
+        "select channel, account, id, name, kind, phone, message_count, last_ts from ("
+        f"select source as channel, account, conv_id as id, conv_name as name, {cols['conv_kind']} as kind, "
+        f"{cols['conv_phone']} as phone, ts as last_ts, "
+        "count(*) over (partition by source, account, conv_id) as message_count, "
+        "row_number() over (partition by source, account, conv_id order by ts desc, id desc) as latest "
+        f"from messages {where}) where latest=1 order by last_ts desc, channel, account, id", channels)
+    fields = ("channel", "account", "id", "name", "kind", "phone", "message_count", "last_ts")
+    return [dict(zip(fields, row)) for row in rows
+            if not query or identity_matches(query, row[3], row[2], row[5])]
+
+
+def print_chat(chat, stream=sys.stdout):
+    count = chat["message_count"] if chat["message_count"] is not None else "?"
+    print(f"{chat['channel']}/{chat['account']} · {chat['name'] or chat['id']} · {chat['id']} · {chat['kind']}"
+          f" · {count} · {fmt_dt(chat['last_ts'])}", file=stream)
+
+
+def choose_chat(chats, query):
+    exact = [chat for chat in chats if chat["id"].casefold() == query.casefold()]
+    choices = exact or chats
+    if len(choices) > 1:
+        for chat in choices:
+            print_chat(chat, sys.stderr)
+        die("נמצאו כמה שיחות. יש לבחור מזהה שיחה או לצמצם עם --channel.")
+    if not choices:
+        die("לא נמצאה שיחה תואמת")
+    return choices[0]
+
+
+def indexed_contacts(con, query):
+    cols = identity_columns(con)
+    rows = con.execute(
+        "select source, account, name, ident, phone, max(ts) as last_ts from ("
+        f"select source, account, conv_name as name, case when source='wa' then conv_id else '' end as ident, "
+        f"{cols['conv_phone']} as phone, ts from messages where {cols['conv_kind']}='direct' "
+        "union all "
+        f"select source, account, sender, {cols['sender_id']}, {cols['sender_phone']}, ts from messages "
+        f"where from_me=0 and (sender != '' or {cols['sender_id']} != '') "
+        f"and (source != 'wa' or {cols['conv_kind']}='group')) "
+        "group by source, account, name, ident, phone order by last_ts desc, source, account, name, ident, phone")
+    for channel, account, name, ident, phone, ts in rows:
+        if identity_matches(query, name, ident, phone):
+            yield contact_record(channel, account, name, ident, phone, ts)
+
+
+def contact_record(channel, account, name, ident, phone, ts=None):
+    return {"channel": channel, "account": account, "name": name, "id": ident or None,
+            "phone": phone or jid_phone(ident) or (name if phone_digits(name) else None),
+            "jid": ident if channel == "wa" and "@" in ident else None, "last_ts": ts}
+
+
+def unique_contacts(contacts):
+    seen = set()
+    for contact in contacts:
+        ident = (contact["jid"] if contact["channel"] == "wa" else phone_digits(contact["phone"]))
+        key = (contact["channel"], contact["account"], ident or contact["id"] or contact["name"].casefold())
+        if key not in seen:
+            seen.add(key)
+            yield contact
+
+
+def timestamp_limits(since, until):
+    def midnight(day):
+        return int(datetime.combine(day, datetime.min.time()).timestamp())
+
+    try:
+        start = midnight(date.fromisoformat(since)) if since is not None else None
+        end = midnight(date.fromisoformat(until) + timedelta(days=1)) if until is not None else None
+    except (ValueError, OverflowError):
+        die("יש להעביר תאריך בפורמט YYYY-MM-DD ל־--since ו־--until")
+    if start is not None and end is not None and start >= end:
+        die("--since חייב להיות לפני --until או באותו יום")
+    return start, end
+
+
+def index_updates(con, pairs):
+    updates = {}
+    if con is not None:
+        updates = {(s, a): int(ts) for s, a, ts in con.execute(
+            "select source, account, value from state where key='last_update'") if ts}
+    return [{"channel": s, "account": a, "last_update": updates.get((s, a))} for s, a in sorted(pairs)]
+
+
+def recent_messages(con, args, channels, chat, bounds):
+    where, params = [], []
+    if chat:
+        where.append("source=? and account=? and conv_id=?")
+        params += [chat["channel"], chat["account"], chat["id"]]
+    elif channels:
+        where.append(f"source in ({','.join('?' * len(channels))})")
+        params += channels
+    if args.sender:
+        where.append(sender_filter(con, args.sender))
+    for op, value in zip((">=", "<"), bounds):
+        if value is not None:
+            where.append(f"ts {op} ?")
+            params.append(value)
+    cond = " and ".join(where)
+    sql = ("select ref, source, account, conv_id, conv_name, sender, from_me, ts, text, ext_id, "
+           f"{downloadable_column(con)} from messages where {cond} order by ts desc, id desc limit ?")
+    messages = [
+        {"ref": ref, "channel": src, "account": acct, "conv_id": cid, "conv": conv, "sender": sender,
+         "from_me": bool(from_me), "ts": ts, "text": text, **media_download_info(src, acct, cid, ext_id, media)}
+        for ref, src, acct, cid, conv, sender, from_me, ts, text, ext_id, media
+        in con.execute(sql, [*params, args.limit])
+    ]
+    return messages[::-1]
+
+
+def whatsapp_stores(cfg):
+    return {entry["account"]: Path(entry["db"]).expanduser().absolute()
+            for entry in cfg.get("whatsapp") or []}
+
+
+def wacli(store, *args):
+    try:
+        if store.name != "wacli.db" or not store.is_file():
+            return None
+        # A comms-index account label can differ from the account name in wacli.
+        cmd = ["wacli", "--read-only", "--store", str(store.parent), "--json", *args]
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        if result.returncode == 0:
+            data = json.loads(result.stdout)
+            if data.get("success"):
+                return data.get("data") or []
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
+    return None
+
+
+def wacli_contacts(account, store, query, *, required=False):
+    raw = wacli(store, "contacts", "search", "--", query)
+    if raw is None and required:
+        die(f"חיפוש שולח ב־wacli נכשל ({account})")
+    if not raw and phone_digits(query):
+        digits = phone_digits(query)
+        variants = [digits]
+        if re.fullmatch(r"0\d{9}", digits):
+            variants.append("972" + digits[1:])
+        for variant in variants:
+            if variant != query:
+                raw = wacli(store, "contacts", "search", "--", variant)
+                if raw:
+                    break
+    for row in raw or []:
+        if row.get("jid", "").endswith(("@s.whatsapp.net", "@lid")):
+            name = row.get("alias") or row.get("name") or row.get("system_name") or ""
+            yield contact_record("wa", account, name, row["jid"], row.get("phone"))
+
+
+def live_chat(account, row):
+    jid = row["jid"]
+    return {"channel": "wa", "account": account, "id": jid, "name": row["name"],
+            "kind": "group" if jid.endswith("@g.us") else "direct", "message_count": None,
+            "last_ts": wacli_timestamp(row["last_message_ts"])}
+
+
+def live_chat_candidates(indexed, stores, query):
+    chats = {(chat["channel"], chat["account"], chat["id"]): chat for chat in indexed}
+    for account, store in stores.items():
+        # Query by name/JID, and include JIDs found by searching normalized contact numbers.
+        rows = wacli(store, "chats", "list", "--query", query, "--limit", str(2**31 - 1))
+        if rows is None:
+            die(f"קריאת רשימת שיחות ב־wacli נכשלה ({account})")
+        if phone_digits(query):
+            for contact in wacli_contacts(account, store, query):
+                rows.extend(wacli(store, "chats", "list", "--query", contact["jid"], "--limit", "2") or [])
+        for row in rows:
+            chats.setdefault(("wa", account, row["jid"]), live_chat(account, row))
+    return list(chats.values())
+
+
+def wacli_timestamp(value):
+    if not value:
+        return None
+    dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    return int(dt.timestamp()) if dt.year > 1 else None
+
+
+def live_message_text(row):
+    # Same markers as the indexer, whose script is distributed independently.
+    labels = {"image": "📷 תמונה", "video": "🎬 סרטון", "gif": "🎞️ GIF", "audio": "🎤 הקלטה",
+              "document": "📎 קובץ", "sticker": "🏷️ מדבקה", "location": "📍 מיקום", "live_location": "📍 מיקום חי"}
+    text, caption, filename = [(row.get(key) or "").strip() for key in ("Text", "MediaCaption", "Filename")]
+    parts = [part for part in (text, caption if caption != text else "") if part]
+    media_type = (row.get("MediaType") or "").strip().lower()
+    if media_type:
+        label = labels.get(media_type, "📎 מדיה")
+        parts.insert(0, f"{label} {filename}" if filename else label)
+    elif filename:
+        parts.append(filename)
+    return "\n".join(parts)
+
+
+def live_download(source, store, account, row):
+    if row.get("MediaType") and row.get("DirectPath"):
+        # The CLI omits media keys from its JSON. Query only whether the key exists.
+        jid, mid = row["ChatJID"], row["MsgID"]
+        found = source.execute(
+            "select length(media_key)>0 from messages where chat_jid=? and msg_id=?", (jid, mid)).fetchone()
+        info = media_download_info("wa", account, jid, f"{jid}/{mid}", found and found[0])
+        if info:
+            info["download"]["store"] = str(store.parent)
+        return info
+    return {}
+
+
+def live_messages(con, args, chat, stores, bounds):
+    indexed = list(indexed_contacts(con, args.sender)) if args.sender and con is not None else []
+    messages = {}
+    for account, store in stores.items():
+        if chat and chat["account"] != account:
+            continue
+        flags = ["--chat", chat["id"]] if chat else []
+        for flag, value in zip(("--after", "--before"), bounds):
+            if value is not None:
+                # wacli uses strict inequalities. The lower bound in ask is inclusive.
+                ts = value - 1 if flag == "--after" else value
+                flags += [flag, datetime.fromtimestamp(ts, timezone.utc).isoformat()]
+        senders = [None]
+        if args.sender:
+            senders = {c["jid"] for c in indexed if c["channel"] == "wa" and c["account"] == account and c["jid"]}
+            senders.update(c["jid"] for c in wacli_contacts(account, store, args.sender, required=True))
+            if re.fullmatch(r"[\d:]+@(?:s\.whatsapp\.net|lid)", args.sender):
+                senders.add(args.sender)
+            digits = phone_digits(args.sender)
+            if re.fullmatch(r"0\d{9}", digits):
+                senders.add(f"972{digits[1:]}@s.whatsapp.net")
+            elif args.sender.startswith("+") and 7 <= len(digits) <= 15:
+                senders.add(f"{digits}@s.whatsapp.net")
+            senders = sorted(senders)
+        for sender in senders:
+            sender_flags = ["--sender", sender] if sender else []
+            limit = args.limit
+            while True:
+                data = wacli(store, "messages", "list", *flags, *sender_flags, "--limit", str(limit))
+                if data is None:
+                    die(f"קריאת הודעות ב־wacli נכשלה ({account})")
+                rows = data.get("messages") or []
+                selected = [(r, live_message_text(r)) for r in rows if not r["Revoked"] and not r["DeletedForMe"]]
+                selected = [(r, body) for r, body in selected if body]
+                if len(selected) >= args.limit or len(rows) < limit:
+                    break
+                limit *= 2
+            with closing(comms_connection(store)) as source:
+                for row, body in selected[:args.limit]:
+                    jid, mid = row["ChatJID"], row["MsgID"]
+                    ref = hashlib.sha1(f"wa|{account}|{jid}/{mid}".encode()).hexdigest()[:12]
+                    messages[account, jid, mid] = {
+                        "ref": ref, "channel": "wa", "account": account, "conv_id": jid,
+                        "conv": row["ChatName"] or jid, "sender": row["SenderName"] or row["SenderJID"],
+                        "from_me": row["FromMe"], "ts": wacli_timestamp(row["Timestamp"]), "text": body,
+                        **live_download(source, store, account, row),
+                    }
+    # Each wacli batch is newest first, including its order within a second.
+    ordered = sorted(messages.values(), key=lambda msg: msg["ts"], reverse=True)
+    return ordered[:args.limit][::-1]
+
+
+def show_recent(con, args, channels, stores, bounds):
+    chat = None
+    if args.chat:
+        candidates = indexed_chats(con, channels, args.chat) if con is not None else []
+        if args.live:
+            candidates = live_chat_candidates(candidates, stores, args.chat)
+        chat = choose_chat(candidates, args.chat)
+    if args.live:
+        if chat and chat["channel"] != "wa":
+            die("--live זמין רק בווטסאפ (wa)")
+        if not stores or (chat and chat["account"] not in stores):
+            die("אין מאגר wacli מוגדר לקריאה עם --live")
+        messages = live_messages(con, args, chat, stores, bounds)
+    else:
+        messages = recent_messages(con, args, channels, chat, bounds)
+        for msg in messages:
+            store = stores.get(msg["account"])
+            if msg.get("download") and store and store.name == "wacli.db":
+                msg["download"]["store"] = str(store.parent)
+    if chat:
+        pairs = {(chat["channel"], chat["account"])}
+    elif args.live:
+        pairs = {("wa", account) for account in stores}
+    else:
+        pairs = {(s, a) for s, a in con.execute(
+            "select distinct source, account from messages union select distinct source, account from state")
+                 if not channels or s in channels}
+        pairs.update((s, "") for s in set(channels) - {s for s, _ in pairs})
+    updates = index_updates(con, pairs)
+    if args.json:
+        print(json.dumps({"mode": "live" if args.live else "index", "index_updates": updates,
+                          "conversation": chat, "messages": messages}, ensure_ascii=False))
+        return
+    for upd in updates:
+        last = upd["last_update"]
+        updated = datetime.fromtimestamp(last).astimezone().isoformat(timespec="seconds") if last else "לא ידוע"
+        scope = "/".join(filter(None, (upd["channel"], upd["account"])))
+        print(f"🔒 עדכון אינדקס אחרון · {scope} · {updated}")
+    if args.live:
+        print("מקור ההודעות · wacli --read-only")
+    if not messages:
+        print("אין הודעות תואמות")
+    for msg in messages:
+        who = "אני" if msg["from_me"] else msg["sender"]
+        print(f"{fmt_dt(msg['ts'])} · {msg['channel']}/{msg['account']} · {msg['conv']} · {who}")
+        print(msg["text"])
+        print_media_download(msg.get("download"), "    ")
+
+
+def comms_command(command, argv):
+    description = {"chats": "שיחות מכל ערוצי ההודעות, לפי הפעילות האחרונה",
+                   "contacts": "חיפוש אנשי קשר לפי שם, טלפון או מזהה"}[command]
+    p = argparse.ArgumentParser(prog=f"ask {command}", description=f"🔒 {description}")
+    p.add_argument("--comms", action="store_true", required=True, help="בקשה מפורשת לגישה להודעות אישיות")
+    p.add_argument("--json", action="store_true")
+    if command == "chats":
+        p.add_argument("query", nargs="?", default="")
+        p.add_argument("--kind", choices=("group", "direct"))
+        p.add_argument("--channel", metavar="C", help="wa,sms,rcs")
+        p.add_argument("-n", "--limit", type=int, default=20)
+    else:
+        p.add_argument("query")
+    args = p.parse_args(argv)
+    query = args.query.strip()
+    if command == "contacts" and not query:
+        p.error("חיפוש אנשי קשר דורש שם, מספר או מזהה")
+    db = comms_db()
+    if command == "chats":
+        if args.limit < 1:
+            p.error("-n חייב להיות חיובי")
+        if not os.path.exists(db):
+            die(f"אין אינדקס הודעות ב-{db}")
+        with closing(comms_connection(db)) as con:
+            chats = indexed_chats(con, comms_channels(args.channel), query)
+        chats = [chat for chat in chats if not args.kind or chat["kind"] == args.kind][:args.limit]
+        if args.json:
+            print(json.dumps({"chats": chats}, ensure_ascii=False))
+        else:
+            print(f"🔒 שיחות · {len(chats)}")
+            for chat in chats:
+                print_chat(chat)
+        return
+    contacts = []
+    if os.path.exists(db):
+        with closing(comms_connection(db)) as con:
+            contacts.extend(indexed_contacts(con, query))
+    for account, store in whatsapp_stores(comms_config()).items():
+        if not any(c["channel"] == "wa" and c["account"] == account and c["jid"] and c["phone"] for c in contacts):
+            contacts.extend(wacli_contacts(account, store, query))
+    contacts = list(unique_contacts(contacts))
+    if args.json:
+        print(json.dumps({"contacts": contacts}, ensure_ascii=False))
+    else:
+        print(f"🔒 אנשי קשר · {len(contacts)}")
+        for c in contacts:
+            print(" · ".join(part for part in (f"{c['channel']}/{c['account']}", c["name"], c["phone"],
+                                              c["jid"] or c["id"]) if part))
 
 
 def show_msg(ref, around, jsonout):
@@ -705,6 +1125,11 @@ def main():
         sp.add_argument("--json", action="store_true")
         a = sp.parse_args(sys.argv[2:])
         return show_msg(a.ref, max(0, a.around), a.json)
+    if len(sys.argv) > 2 and sys.argv[1] in ("chats", "contacts"):
+        before_separator = sys.argv[2:sys.argv.index("--")] if "--" in sys.argv else sys.argv[2:]
+        if ("--comms" in before_separator or sys.argv[2] in ("--", "-h", "--help")
+                or not sys.argv[2].startswith("-")):
+            return comms_command(sys.argv[1], sys.argv[2:])
     if len(sys.argv) > 1 and sys.argv[1] == "--":
         sys.argv.pop(1)
 
@@ -713,9 +1138,10 @@ def main():
         description="חיפוש אחד בכל מאגרי הידע, עם בלוק הקשר סביב המילה.",
         epilog="ברירת מחדל: knowledge + sessions. ‏diary ו-comms רק במפורש (--diary, --comms).  "
                "תת-פקודות: ask session <id> — קריאת סשן מלא (מקבל גם קיצור) · "
-               "ask msg <ref> — הודעה וההודעות שסביבה.  "
-               "לחיפוש המילה session או msg עצמה: ask -- session")
-    p.add_argument("term", help="מונח חיפוש. מרכאות כפולות = ביטוי מדויק.")
+               "ask msg <ref> — הודעה וההודעות שסביבה · "
+               "🔒 ask chats --comms [שם] · 🔒 ask contacts --comms <שם|מספר>.  "
+               "לחיפוש שם של תת־פקודה: ask -- chats או ask -- session")
+    p.add_argument("term", nargs="?", help="מונח חיפוש. ב־--comms עם --chat או --from אפשר להשמיט.")
     p.add_argument("--knowledge", action="store_true", help="ויקי, נהלים וקוד (~/.recoll)")
     p.add_argument("--sessions", action="store_true", help="ארכיון שיחות הסוכנים")
     p.add_argument("--comms", action="store_true",
@@ -723,8 +1149,11 @@ def main():
     p.add_argument("--diary", action="store_true", help="🔒 יומן וכספת אישית — מפורש בלבד")
     p.add_argument("--src", metavar="A,B", help="בורר כללי: knowledge,sessions,comms,diary")
     p.add_argument("--channel", metavar="C", help="בהודעות: wa,sms,rcs")
-    p.add_argument("--chat", metavar="X", help="בהודעות: חלק משם השיחה או השולח")
-    p.add_argument("-n", "--limit", type=int, default=8, metavar="N", help="תוצאות לכל מקור (8)")
+    p.add_argument("--chat", metavar="X", help="בהודעות: שם, מספר או מזהה שיחה. בחיפוש מונח: שם שיחה או שולח")
+    p.add_argument("--from", dest="sender", metavar="X", help="בהודעות: שם, מספר או מזהה שולח")
+    p.add_argument("--until", metavar="YYYY-MM-DD", help="בהודעות: עד סוף היום המצוין")
+    p.add_argument("--live", action="store_true", help="קריאה בלי מונח ממאגר ווטסאפ המקומי דרך wacli --read-only")
+    p.add_argument("-n", "--limit", type=int, metavar="N", help="תוצאות לכל מקור (8 בחיפוש, 20 בקריאת הודעות)")
     p.add_argument("--context", type=int, default=12, metavar="W",
                    help="מילות הקשר סביב המילה (12). 4≈50 תווים · 30≈500. "
                         "בשיחות מתורגם לטוקני-trigram ונחסם ב-64 (מגבלת SQLite)")
@@ -736,6 +1165,38 @@ def main():
                    help="הרחבת גזירה (inotify→notify/notifier). כבוי — recoll הוא צורה מדויקת")
     p.add_argument("--json", action="store_true")
     args = p.parse_args()          # 🛑 argparse נכשל על דגל לא-מוכר — ולא בולע אותו בשקט
+    bounds = (None, None)
+    if args.term is None or args.sender is not None or args.until is not None or args.live:
+        if not args.comms:
+            p.error("קריאת הודעות והדגלים --from, --until ו־--live דורשים --comms מפורש")
+        for field in ("chat", "sender"):
+            value = getattr(args, field)
+            if value is not None:
+                if not value.strip():
+                    p.error("--chat ו־--from דורשים ערך")
+                setattr(args, field, value.strip())
+        bounds = timestamp_limits(args.since, args.until)
+    if args.term is None:
+        if not (args.chat or args.sender):
+            p.error("קריאת הודעות בלי מונח דורשת --chat או --from")
+        if args.limit is None:
+            args.limit = 20
+        if args.limit < 1:
+            p.error("-n חייב להיות חיובי")
+        channels = comms_channels(args.channel)
+        if args.live and any(c != "wa" for c in channels):
+            p.error("--live זמין רק בווטסאפ (wa)")
+        db = comms_db()
+        if not args.live and not os.path.exists(db):
+            die(f"אין אינדקס הודעות ב-{db} — להריץ comms-index update")
+        with closing(comms_connection(db)) if os.path.exists(db) else nullcontext() as con:
+            if con is not None:
+                con.execute("begin")
+            return show_recent(con, args, channels, whatsapp_stores(comms_config()), bounds)
+    if args.live:
+        p.error("--live מיועד לקריאת הודעות בלי מונח חיפוש")
+    if args.limit is None:
+        args.limit = 8
 
     used = [s for s, on in (("knowledge", args.knowledge), ("sessions", args.sessions),
                             ("comms", args.comms), ("diary", args.diary)) if on]
@@ -757,7 +1218,8 @@ def main():
             results.append(search_recoll(CONF_DIARY, args.term, args.limit, ctx, "diary", args.stem))
         elif s == "comms":
             results.append(search_comms(args.term, args.limit, ctx,
-                                        {"channel": args.channel, "chat": args.chat, "since": args.since},
+                                        {"channel": args.channel, "chat": args.chat, "since": args.since,
+                                         "until": bounds[1], "sender": args.sender},
                                         not args.no_word))
         else:
             results.append(search_sessions(args.term, args.limit, ctx,
