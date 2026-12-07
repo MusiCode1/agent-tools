@@ -481,14 +481,28 @@ for (const st of stores) {
 // Cursor, אין לו קבצים שה-recoll יכול לאנדקס חי. חתימה אחת לכל ה-DB:
 // אם ה-WAL או ה-DB לא זזו, אין מה לבדוק.
 const ocDb = opencodeDbPath(HOME);
-let ocRead = 0, ocUnchanged = 0;
+let ocRead = 0, ocUnchanged = 0, ocFailed = false;
 const ocSig = opencodeSignature(ocDb);
 nextState[ocDb] = ocSig;
 if (!DB_BACKFILL && state[ocDb] === ocSig) ocUnchanged = 1;
-const ocSessions = ocUnchanged ? [] : readOpencode(ocDb);
-// The reader also returns [] on a temporary open or query failure.
-if (useDbSignatures && !ocUnchanged && !ocSessions.length && existsSync(ocDb)) delete nextState[ocDb];
+let ocSessions: ReturnType<typeof readOpencode> = [];
+if (!ocUnchanged) {
+  try { ocSessions = readOpencode(ocDb); }
+  catch (error) {
+    // One unreadable source must not stop the others. Without a signature the next run retries.
+    ocFailed = true;
+    delete nextState[ocDb];
+    console.error(`✗ opencode.db לא נקרא: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+// The file signature covers the whole store. Each session also has its own, so that a new
+// conversation does not rewrite old ones, some of which cass stored with different text.
+if (ocUnchanged || ocFailed) for (const [key, sig] of Object.entries(state)) if (key.startsWith("opencode:")) nextState[key] = sig;
 for (const s of ocSessions) {
+  const sigKey = `opencode:${s.id}`;
+  const sig = `${s.messages.length}:${s.messages.reduce((n, m) => n + m.content.length, 0)}`;
+  nextState[sigKey] = sig;
+  if (!DB_BACKFILL && state[sigKey] === sig) continue;
   const wsRaw = s.directory ?? null;
   const ws = wsRaw ? resolvePath(wsRaw) : null;
   const routed = routeOf(ws, ocDb);
@@ -838,7 +852,7 @@ console.log(`דולגו ע"י routing (repo:null): ${skippedRoute}`);
 console.log(`Claude .jsonl ישיר: ${claudeRead} סשנים`);
 console.log(`Codex: ${codexRead} סשנים`);
 console.log(`Antigravity: ${antigravityRead} סשנים`);
-console.log(`opencode.db: ${ocRead} סשנים${ocUnchanged ? " · ללא שינוי" : ""}`);
+console.log(`opencode.db: ${ocRead} סשנים${ocUnchanged ? " · ללא שינוי" : ocFailed ? " · הקריאה נכשלה" : ""}`);
 console.log(`מאגרי Cursor store.db: ${cursorRead} נקראו · ${cursorUnchanged} ללא שינוי · ${cursorSkipped} ריקים/כשלו`);
 const rTot = Object.values(redactStats).reduce((a, b) => a + b, 0);
 if (rTot) console.log(`\n🔒 סודות שהוסתרו: ${rTot} — ${JSON.stringify(redactStats)}`);

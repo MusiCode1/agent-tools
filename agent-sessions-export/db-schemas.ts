@@ -68,6 +68,7 @@ export const DbMsgSchema = type({
   "created_at?": s,
   "model?": s,
   "lean?": "string | undefined",
+  "aside?": "true | undefined",
   "extra?": "object | null | undefined",
   "heavy?": "unknown[] | null | undefined",
   // נמצא ע"י ה-probe עצמו בהרצתו הראשונה (125,165 הודעות):

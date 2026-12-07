@@ -1,10 +1,15 @@
 /**
  * קורא את ~/.local/share/opencode/opencode.db — מאגר SQLite יחיד לכל
- * הסשנים של opencode. cass קוראת אותו, אבל רק בג'וב הלילי; כאן זה
- * ישיר, כדי שהשיחות יהיו ניתנות לחיפוש תוך 20 דקות.
+ * הסשנים של opencode.
  *
- * מבנה: session (title, directory, tokens) → message (role) → part (תוכן).
- * התוכן נמצא **רק** ב-part; ל-message יש מטא-דאטה בלבד.
+ * שני מבנים באותו קובץ:
+ *   ישן  session → message (role) → part (תוכן).
+ *   v2   session_v2 → session_message, והתוכן כולו ב-data.
+ * OpenCode מעתיק שיחות ישנות ל-v2 ושומר עליהן את אותם מזהים, ולכן שיחה שקיימת
+ * במבנה הישן נקראת ממנו: כך המיקום והטקסט של כל הודעה נשארים כפי שכבר נשמרו.
+ *
+ * העמודות נבחרות לפי מה שקיים בפועל. עד 2026-12-07 עמודה אחת שנעלמה הפילה את
+ * השאילתה, והקורא החזיר רשימה ריקה בלי שגיאה. עכשיו כשל נזרק.
  *
  * אותם כללי בטיחות כמו ב-cursor-store: mode=ro, busy_timeout=5000,
  * בלי immutable (הוא מתעלם מה-WAL).
@@ -13,7 +18,7 @@ import { Database } from "bun:sqlite";
 import { existsSync, statSync } from "node:fs";
 import { join } from "node:path";
 
-export type OcMsg = { role: string; content: string };
+export type OcMsg = { role: string; content: string; created_at?: string; model?: string };
 export type OcSession = {
   id: string; title?: string; directory?: string; agent?: string;
   createdAt?: number; updatedAt?: number;
@@ -22,6 +27,7 @@ export type OcSession = {
   model?: string; parentId?: string; forkSessionId?: string;
   messages: OcMsg[];
 };
+type Json = Record<string, unknown>;
 
 export function opencodeDbPath(home: string): string {
   return join(home, ".local", "share", "opencode", "opencode.db");
@@ -35,67 +41,108 @@ export function opencodeSignature(db: string): string {
   return `${part(db)}|${part(db + "-wal")}`;
 }
 
-/** מחלץ טקסט קריא מ-part.data. reasoning ו-step-* אינם תוכן שיחה. */
-function partText(raw: string): string | null {
-  let o: Record<string, unknown>;
-  try { o = JSON.parse(raw); } catch { return null; }
-  const t = o.type;
-  if (t === "text" && typeof o.text === "string") return o.text;
-  if (t === "tool") {
-    const st = o.state as Record<string, unknown> | undefined;
-    const bits = [o.tool, st?.title, typeof st?.output === "string" ? (st.output as string).slice(0, 2000) : ""]
-      .filter((x) => typeof x === "string" && x) as string[];
-    return bits.length ? bits.join(" · ") : null;
-  }
-  return null;   // reasoning / step-start / step-finish — רעש לחיפוש
+const parse = (raw: unknown): Json => {
+  try {
+    const o = JSON.parse(String(raw ?? ""));
+    return o && typeof o === "object" ? o as Json : {};
+  } catch { return {}; }
+};
+
+/** מחלץ טקסט קריא מ-part. reasoning ו-step-* אינם תוכן שיחה. */
+function partText(o: Json): string | null {
+  if (o.type === "text" && typeof o.text === "string") return o.text;
+  if (o.type !== "tool") return null;
+  const st = (o.state ?? {}) as Json;
+  const output = typeof st.output === "string" ? st.output
+    : Array.isArray(st.content) ? st.content.map((c) => (c as Json | null)?.text).filter((t) => typeof t === "string").join("\n")
+    : (st.error as Json | undefined)?.message;
+  const bits = [o.tool ?? o.name, st.title, typeof output === "string" ? output.slice(0, 2000) : ""]
+    .filter((x) => typeof x === "string" && x) as string[];
+  return bits.length ? bits.join(" · ") : null;
 }
 
+/** הודעה במבנה v2, או null כשאין בה תוכן שיחה (idle, model-switched). */
+function v2Message(type: string, o: Json, created: unknown): OcMsg | null {
+  const content = type === "compaction" ? o.summary
+    : Array.isArray(o.content) ? o.content.map((p) => p && typeof p === "object" ? partText(p as Json) : null).filter(Boolean).join("\n")
+    : o.text;
+  if (typeof content !== "string" || !content) return null;
+  const model = (o.model as Json | undefined)?.id;
+  return {
+    role: type, content, model: typeof model === "string" ? model : undefined,
+    created_at: Number(created) ? new Date(Number(created)).toISOString() : undefined,
+  };
+}
+
+/** זורק כשאי אפשר לקרוא את המאגר; רשימה ריקה פירושה שאין קובץ או שאין שיחות. */
 export function readOpencode(dbPath: string): OcSession[] {
   if (!existsSync(dbPath)) return [];
-  let db: Database;
-  try { db = new Database(dbPath, { readonly: true }); } catch { return []; }
+  const db = new Database(dbPath, { readonly: true });
   try {
     db.exec("pragma busy_timeout=5000");
-    const sessions = db.query(
-      "select id, title, directory, agent, model, parent_id, fork_session_id, " +
-      "time_created, time_updated, cost, tokens_input, tokens_output, " +
-      "tokens_reasoning, tokens_cache_read, tokens_cache_write from session"
-    ).all() as Record<string, unknown>[];
+    const columns = (table: string) =>
+      new Set((db.query(`pragma table_info("${table}")`).all() as { name: string }[]).map((c) => c.name));
+    const rows = (sql: string) => db.query(sql).all() as Json[];
 
-    // כל ה-parts בשאילתה אחת, ממוינים — זול יותר מ-N שאילתות
-    const parts = db.query(
-      "select p.session_id, p.message_id, p.data, m.data as mdata from part p " +
-      "left join message m on m.id = p.message_id order by p.session_id, p.time_created"
-    ).all() as Record<string, unknown>[];
+    const sessions = new Map<string, Json>();
+    let layouts = 0;
+    for (const table of ["session_v2", "session"]) {   // הישן גובר, כמו בהודעות
+      const have = columns(table);
+      if (!have.size) continue;
+      layouts++;
+      const wanted = ["id", "title", "directory", "agent", "model", "parent_id", "fork_session_id",
+        "time_created", "time_updated", "cost", "tokens_input", "tokens_output",
+        "tokens_reasoning", "tokens_cache_read", "tokens_cache_write"].filter((c) => have.has(c));
+      for (const s of rows(`select ${wanted.join(", ")} from ${table}`)) sessions.set(String(s.id), { ...sessions.get(String(s.id)), ...s });
+    }
+    if (!layouts) throw new Error("no known session table");
 
     const bySession = new Map<string, OcMsg[]>();
-    let lastMsg = "", buf: string[] = [], role = "unknown", sid = "";
-    const flush = () => {
-      if (buf.length && sid) {
-        const arr = bySession.get(sid) ?? [];
-        arr.push({ role, content: buf.join("\n") });
-        bySession.set(sid, arr);
-      }
-      buf = [];
+    const push = (sid: string, m: OcMsg) => {
+      const arr = bySession.get(sid);
+      if (arr) arr.push(m); else bySession.set(sid, [m]);
     };
-    for (const p of parts) {
-      const mid = String(p.message_id ?? "");
-      if (mid !== lastMsg) {
-        flush();
-        lastMsg = mid; sid = String(p.session_id ?? "");
-        try { role = String(JSON.parse(String(p.mdata ?? "{}")).role ?? "unknown"); } catch { role = "unknown"; }
+
+    const legacy = columns("part").size > 0 && columns("message").size > 0;
+    if (legacy) {
+      // כל ה-parts בשאילתה אחת, ממוינים — זול יותר מ-N שאילתות
+      const parts = rows(
+        "select p.session_id, p.message_id, p.data, m.data as mdata from part p " +
+        "left join message m on m.id = p.message_id order by p.session_id, p.time_created");
+      let lastMsg = "", buf: string[] = [], role = "unknown", sid = "";
+      const flush = () => {
+        if (buf.length && sid) push(sid, { role, content: buf.join("\n") });
+        buf = [];
+      };
+      for (const p of parts) {
+        const mid = String(p.message_id ?? "");
+        if (mid !== lastMsg) {
+          flush();
+          lastMsg = mid; sid = String(p.session_id ?? "");
+          role = String(parse(p.mdata).role ?? "unknown");
+        }
+        const t = partText(parse(p.data));
+        if (t) buf.push(t);
       }
-      const t = partText(String(p.data ?? ""));
-      if (t) buf.push(t);
+      flush();
     }
-    flush();
+
+    if (columns("session_message").size) {
+      const fresh = legacy ? "where s.id not in (select id from message) " +
+        // שיחה ישנה ממשיכה ב-v2 רק אחרי ההודעה הישנה האחרונה; רשומות המערכת שהועתקו איתה אינן חדשות.
+        "and s.time_created > coalesce((select max(m.time_created) from message m where m.session_id = s.session_id), 0) " : "";
+      for (const r of rows(
+        `select s.session_id, s.type, s.data, s.time_created from session_message s ${fresh}order by s.session_id, s.seq`)) {
+        const m = v2Message(String(r.type), parse(r.data), r.time_created);
+        if (m) push(String(r.session_id), m);
+      }
+    }
 
     const out: OcSession[] = [];
-    for (const s of sessions) {
-      const msgs = bySession.get(String(s.id)) ?? [];
-      if (!msgs.length) continue;
+    for (const [id, msgs] of bySession) {
+      const s = sessions.get(id) ?? {};
       out.push({
-        id: String(s.id), title: s.title as string | undefined,
+        id, title: s.title as string | undefined,
         directory: s.directory as string | undefined, agent: s.agent as string | undefined,
         createdAt: Number(s.time_created) || undefined, updatedAt: Number(s.time_updated) || undefined,
         cost: Number(s.cost) || undefined,
@@ -110,6 +157,5 @@ export function readOpencode(dbPath: string): OcSession[] {
       });
     }
     return out;
-  } catch { return []; }
-  finally { try { db.close(); } catch { /* ignore */ } }
+  } finally { try { db.close(); } catch { /* ignore */ } }
 }

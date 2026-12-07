@@ -173,7 +173,15 @@ export function readCodexSession(path: string): { meta: CodexMeta; messages: Jso
     const ts = r.timestamp;
     if (kind === "message") {
       const text = textOf(pl.content);
-      if (!text) continue;
+      if (!text) {
+        // הודעה של תמונה בלבד. מערך ריק אינו הודעה.
+        const kinds = Array.isArray(pl.content) ? pl.content.map((c) => String((c as Record<string, unknown> | null)?.type ?? "?")) : [];
+        if (kinds.some((k) => !k.endsWith("_text"))) {
+          const marker = kinds.map((k) => `[${k}]`).join("\n");
+          messages.push({ role: String(pl.role ?? "assistant"), content: marker, lean: marker, created_at: ts, heavy: [{ kind, payload: pl }], aside: true });
+        }
+        continue;
+      }
       messages.push({ role: String(pl.role ?? "assistant"), content: text, lean: text, created_at: ts });
     } else if (kind === "reasoning") {
       const text = textOf(pl.summary ?? pl.content);
@@ -192,6 +200,18 @@ export function readCodexSession(path: string): { meta: CodexMeta; messages: Jso
         role: "tool", content: body.slice(0, 2000),
         lean: `[tool_result: ${body.length}]`, created_at: ts, heavy: [{ kind, payload: pl }],
       });
+    } else if (kind === "agent_message") {
+      // הודעה בין סוכנים. כשהתוכן מוצפן נשארת גלויה רק כותרת, ולכן היא לא נכנסת לחיפוש.
+      const text = textOf(pl.content) || "[agent_message]";
+      const sealed = Array.isArray(pl.content) && pl.content.some((c) => (c as Record<string, unknown> | null)?.type === "encrypted_content");
+      messages.push({
+        role: sealed ? "control" : "assistant", content: text, lean: text, created_at: ts, aside: true,
+        extra: { agent_message: true, author: pl.author, recipient: pl.recipient }, heavy: [{ kind, payload: pl }],
+      });
+    } else if (kind !== "additional_tools") {   // הגדרות הכלים, זהות כמעט בכל סשן
+      // סוג שטרם ראינו נשמר במלואו, במקום להיעלם בשקט.
+      const marker = `[response_item: ${kind}]`;
+      messages.push({ role: "control", content: marker, lean: marker, created_at: ts, heavy: [{ kind, payload: pl }], aside: true });
     }
   }
 

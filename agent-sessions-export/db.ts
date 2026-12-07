@@ -56,6 +56,10 @@ export type DbMsg = {
   lean?: string;
   extra?: Record<string, unknown>;  // מטא שלם — נשמר גלוי
   heavy?: unknown[];                // I/O מלא של כלים — נדחס
+  /** מזהה ההודעה נגזר ממיקומה בסשן, ולכן סוג רשומה שהקורא מתחיל לשמור באמצע הדרך
+   *  היה מזיז את כל מה שאחריו ומכפיל סשנים שכבר נשמרו. רשומה כזו מקבלת את המיקום של
+   *  ההודעה שלפניה, עם מונה משלה, ומוצגת מיד אחריה. */
+  aside?: true;
 };
 
 export type DbSession = {
@@ -420,11 +424,15 @@ export class SessionsDb {
       (id, content_hash, session_id, seq, role, model, ts, parent_id, text, extra, updated_at${heavyColumn})
       VALUES ($id,$ch,$session,$seq,$role,$model,$ts,$parent,$text,$extra,${stamp}${heavyValue}) RETURNING id`;
 
-    for (const [seq, m] of msgs.entries()) {
+    let seq = -1, asides = 0;
+    for (const m of msgs) {
+      if (m.aside) asides++;
+      else { seq++; asides = 0; }
+      const position = m.aside ? `${seq}+${asides}` : seq;
       const text = m.lean ?? m.content ?? "";
       if (!text && !m.heavy?.length) continue;
       const ch = sha(text);
-      const id = sha(`${s.machine}\0${s.agent}\0${sid}\0${seq}\0${ch}`).slice(0, 32);
+      const id = sha(`${s.machine}\0${s.agent}\0${sid}\0${position}\0${ch}`).slice(0, 32);
       const extra: Record<string, unknown> = { ...(m.extra ?? {}) };
       if (m.author) extra.author = m.author;
       if (m.created_at) extra.created_at_raw = m.created_at;
@@ -447,7 +455,7 @@ export class SessionsDb {
       statements.push({ sql: updateSql, args });
       inserts.push(statements.length);
       statements.push({ sql: insertSql, args: {
-        ...args, $ch: ch, $session: sid, $seq: seq, $role: m.role, $ts: tsMs(m.created_at), $text: text,
+        ...args, $ch: ch, $session: sid, $seq: Math.max(seq, 0), $role: m.role, $ts: tsMs(m.created_at), $text: text,
       } });
       if (!this.staging && INDEXED_ROLES.has(m.role)) {
         statements.push({

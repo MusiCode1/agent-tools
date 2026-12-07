@@ -51,6 +51,9 @@ append-only: סשן שכבר יוצא לא נכתב מחדש.
 
 ## סכמות הפורמט הגולמי
 
+**סוג הודעה שהקורא מתחיל לשמור:** מזהה הודעה נגזר ממיקומה בסשן. כדי שסוג חדש לא יזיז את ההודעות
+שאחריו ויכפיל סשנים שכבר נשמרו, הקורא מסמן אותו `aside: true` (ראו `DbMsg` ב־`db.ts`).
+
 הסכמות של הפורמטים של הספקים (Claude Code, ‏Codex, ‏Antigravity, ‏Cursor, ‏OpenCode) יושבות בריפו
 הציבורי [agent-session-schemas](https://github.com/MusiCode1/agent-session-schemas),
 ונצרכות מכאן בגרסה נעוצה (`package.json`). המקור שם הוא JSON Schema, וממנו נגזרים

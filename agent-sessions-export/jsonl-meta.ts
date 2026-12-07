@@ -19,6 +19,8 @@ export type JsonlMsg = {
   heavy?: unknown[];
   /** טקסט ל-DB/FTS: סימון במקום פלט-כלי. הארכיון מקבל את content. */
   lean?: string;
+  /** רשומה שלא נספרת במיקום ההודעות (`DbMsg.aside`). */
+  aside?: true;
 };
 
 export type JsonlMeta = {
@@ -29,6 +31,8 @@ export type JsonlMeta = {
   cli_version?: string;
   attachments?: number;     // כמה קבצים צורפו (לא הבייטים)
   record_types?: Record<string, number>;
+  pr_links?: { url: string; repository?: unknown; number?: unknown }[];
+  derived_from?: Record<string, unknown>[];   // הסשנים שמהם נגזר: {id, type, via}
   primary_model?: string;
   started_at?: string;
   ended_at?: string;
@@ -208,7 +212,14 @@ export function readJsonlMeta(path: string): JsonlMeta | null {
     const t = String(o.type ?? "?");
     types[t] = (types[t] ?? 0) + 1;
     if (t === "agent-setting" && typeof o.agentSetting === "string") meta.agent_setting = o.agentSetting;
-    else if (t === "attachment") meta.attachments = (meta.attachments ?? 0) + 1;
+    else if (t === "pr-link" && typeof o.prUrl === "string") {
+      if (!meta.pr_links?.some((l) => l.url === o.prUrl))
+        (meta.pr_links ??= []).push({ url: o.prUrl, repository: o.prRepository, number: o.prNumber });
+    } else if (t === "derived-from" && Array.isArray(o.sessions)) {
+      for (const from of o.sessions as Record<string, unknown>[])
+        if (from && typeof from === "object" && !meta.derived_from?.some((d) => d.id === from.id && d.via === from.via))
+          (meta.derived_from ??= []).push(from);
+    } else if (t === "attachment") meta.attachments = (meta.attachments ?? 0) + 1;
     else if (t === "user" || t === "assistant") {
       if (meta.cwd === undefined && typeof o.cwd === "string") meta.cwd = o.cwd;
       if (meta.git_branch === undefined && typeof o.gitBranch === "string") meta.git_branch = o.gitBranch;
