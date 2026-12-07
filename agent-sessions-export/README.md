@@ -51,7 +51,7 @@ append-only: סשן שכבר יוצא לא נכתב מחדש.
 
 ## סכמות הפורמט הגולמי
 
-הסכמות של הפורמטים של הספקים (Claude Code, ‏Codex, ‏Cursor, ‏OpenCode) יושבות בריפו
+הסכמות של הפורמטים של הספקים (Claude Code, ‏Codex, ‏Antigravity, ‏Cursor, ‏OpenCode) יושבות בריפו
 הציבורי [agent-session-schemas](https://github.com/MusiCode1/agent-session-schemas),
 ונצרכות מכאן בגרסה נעוצה (`package.json`). המקור שם הוא JSON Schema, וממנו נגזרים
 validators של ArkType וטיפוסי TS. ‏`schema-check.ts` מריץ אותם על הקורפוס ומדפיס
@@ -109,6 +109,9 @@ python3 sessions_sync.py serve                   # ל־command= ב־authorized_k
 `export.ts` רץ גם בלי מסד cass. הוא מדפיס אזהרה, וממשיך עם הקוראים הישירים.
 ⚠️ **`machine` בקונפיג חייב להיות שם המכונה הזו.** קונפיג שהועתק ממכונה אחרת
 יכתוב את הסשנים תחת הזהות שלה.
+
+**מכונה שה־home שלה הועתק ממכונה אחרת:** שיחות Antigravity שהועתקו היו נשמרות שוב תחת
+שם המכונה החדשה. `"antigravity_since": "<תאריך>"` ב־`config.json` מדלג על תמלילים שלא השתנו מאז.
 
 ## סקיל
 

@@ -3,7 +3,7 @@
   "private": true,
   "dependencies": {
     "@libsql/client": "0.15.15",
-    "agent-session-schemas": "github:MusiCode1/agent-session-schemas#v0.1.0",
+    "agent-session-schemas": "github:MusiCode1/agent-session-schemas#v0.2.0",
     "arktype": "^2.2.9"
   },
   "description": "ייצוא סשני-סוכנים לארכיון ול-DB"

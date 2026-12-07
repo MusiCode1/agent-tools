@@ -166,6 +166,78 @@ class FileMode(unittest.TestCase):
         self.assertLessEqual(stage.stat().st_size, 1024**2)
 
 
+    def test_antigravity_and_codex_voice(self):
+        def jsonl(path, *records):
+            path.parent.mkdir(parents=True)
+            path.write_text("".join(json.dumps(r) + "\n" for r in records) + '{"partial')
+
+        def step(index, source, kind, **fields):
+            return {"step_index": index, "source": source, "type": kind, "status": "DONE",
+                    "created_at": f"2026-03-01T10:00:0{index}Z", **fields}
+
+        secret = "sk-" + "a" * 24
+        agy = self.home / ".gemini/antigravity-cli"
+        t3 = self.home / ".t3/userdata/providers/antigravity/instance/antigravity-acp"
+        logs = "brain/{}/.system_generated/logs/{}"
+        jsonl(agy / logs.format("from-cli", "transcript_full.jsonl"),
+              step(1, "USER_EXPLICIT", "USER_INPUT", content=(
+                  f"<USER_REQUEST>\nbuild it {secret}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nclock\n</ADDITIONAL_METADATA>")),
+              step(3, "MODEL", "PLANNER_RESPONSE", content="on it", thinking="hidden", model="m1",
+                   tool_calls=[{"name": "view_file", "args": {"Path": "full argument"}}], input_tokens=5),
+              step(2, "SYSTEM", "EPHEMERAL_MESSAGE", content="ephemeral"),
+              step(4, "MODEL", "VIEW_FILE", content="file body"))
+        (agy / logs.format("from-cli", "transcript.jsonl")).write_text("not the source\n")
+        jsonl(t3 / logs.format("from-t3", "transcript_full.jsonl"),
+              step(1, "USER_EXPLICIT", "USER_INPUT", content="plain request"))
+        with closing(sqlite3.connect(agy / "conversation_summaries.db")) as con, con:
+            con.executescript("""CREATE TABLE conversation_summaries(conversation_id, title, workspace_uris,
+                                 parent_conversation_id, agent_name);
+                                 INSERT INTO conversation_summaries VALUES
+                                 ('from-cli', 'Titled', '["file:///srv/%D7%90"]', 'parent', 'helper');""")
+        codex_id = "01a00000-0000-7000-8000-000000000000"
+        def said(role, text):
+            return {"timestamp": "2026-03-01T10:00:00Z", "type": "realtime_item", "payload": {
+                "type": "transcript_segment", "id": text, "realtime_session_id": "rt", "role": role, "text": text}}
+        jsonl(self.home / f".codex/archived_sessions/rollout-2026-03-01T10-00-00-{codex_id}.jsonl",
+              said("user", "only spoken"), said("assistant", "Already, saved."),
+              {"timestamp": "2026-03-01T10:00:01Z", "type": "response_item", "payload": {
+                  "type": "message", "role": "user",
+                  "content": [{"text": "<realtime_delegation>assistant: already saved? Already saved</realtime_delegation>"}]}})
+
+        export = (BUN, "export.ts", "--apply", "--out=db", "--no-probe")
+        self.cli(*export)
+        with closing(sqlite3.connect(self.file_db)) as con:
+            rows = con.execute("SELECT role, text, heavy FROM messages WHERE session_id='from-cli' ORDER BY seq").fetchall()
+            self.assertEqual([r[:2] for r in rows], [
+                ("user", "build it [REDACTED:openai]"), ("assistant", "on it\n[Tool: view_file]"),
+                ("control", "[EPHEMERAL_MESSAGE]"), ("tool", "[tool_result: VIEW_FILE 9]")])
+            heavy = [zlib.decompress(r[2]).decode() for r in rows]
+            for expected, blob in zip(("clock", "full argument", "ephemeral", "file body"), heavy):
+                self.assertIn(expected, blob)
+            self.assertNotIn(secret, "".join(heavy))
+            self.assertEqual(con.execute(
+                "SELECT cli, title, cwd, parent_session_id, model FROM sessions WHERE session_id='from-cli'").fetchone(),
+                ("antigravity", "Titled", "/srv/א", "parent", "m1"))
+            self.assertEqual(con.execute("SELECT cli, title FROM sessions WHERE session_id='from-t3'").fetchone(),
+                             ("antigravity", "plain request"))
+            self.assertEqual([r[:2] for r in con.execute(
+                "SELECT role, text FROM messages WHERE session_id=? ORDER BY seq", (codex_id,))][:2],
+                [("user", "only spoken"), ("control", "[realtime_item: transcript_segment]")])
+
+        # A step appended to a live conversation must add one row and leave the others alone.
+        live = agy / logs.format("from-cli", "transcript_full.jsonl")
+        text = live.read_text().removesuffix('{"partial')
+        live.write_text(text + json.dumps(step(5, "MODEL", "PLANNER_RESPONSE", content="done")) + "\n")
+        self.assertIn("1 חדשות", self.cli(*export).stdout)
+        # A home copied from another machine: conversations older than the cutoff stay out.
+        self.file_db.unlink()
+        (self.cfg / "export-state.json").unlink()
+        (self.cfg / "config.json").write_text(json.dumps(self.config | {"antigravity_since": "2999-01-01"}))
+        self.cli(*export)
+        with closing(sqlite3.connect(self.file_db)) as con:
+            self.assertEqual(con.execute("SELECT count(*) FROM sessions WHERE cli='antigravity'").fetchone()[0], 0)
+
+
     def test_secondary_stage_drains_only_acknowledged_pre_capture_rows(self):
         cass = self.temp / "cass.sqlite"
         self.config.update(machine="source-secondary", cass_db=str(cass))

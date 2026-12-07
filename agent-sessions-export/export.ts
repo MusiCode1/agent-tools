@@ -16,6 +16,7 @@ import { findStores, readStore, storeSignature } from "./cursor-store";
 import { redact, type RedactStats } from "./redact";
 import { readOpencode, opencodeDbPath, opencodeSignature } from "./opencode-store";
 import { indexClaudeJsonl, readJsonlMeta, readJsonlSession } from "./jsonl-meta";
+import { findAntigravity, readAntigravity } from "./antigravity-store";
 import { indexCodexSessions, readCodexSession, codexTitles } from "./codex-store";
 import { acquireWriterLock, SessionsDb, schemaProbeReport, type DbMsg, type DbSession } from "./db";
 import { dbTarget, serverTargetKey } from "./connection";
@@ -29,6 +30,9 @@ type Config = {
   default: string;
   routes: Route[];
   cass_db?: string;
+  /** דילוג על שיחות Antigravity שקובץ התמליל שלהן לא השתנה מאז המועד הזה (ISO).
+   *  למכונה שה-home שלה הועתק ממכונה אחרת: בלי זה אותן שיחות נשמרות פעמיים. */
+  antigravity_since?: string;
   db_path?: string;
 };
 
@@ -136,7 +140,7 @@ if (REBUILD_DB) {
 
 const DB_PATH = cfg.cass_db ?? join(HOME, ".local/share/coding-agent-search/agent_search.db");
 // cass is one source among several. A machine without it still has the direct readers below —
-// Claude JSONL, Codex, Cursor, opencode — so a missing cass DB is skipped out loud instead of
+// Claude JSONL, Codex, Antigravity, Cursor, opencode — so a missing cass DB is skipped out loud instead of
 // stopping the whole export. Measured 2026-11-18: on a machine whose cass index had been stale
 // for two months, every newer session had come from the direct readers.
 const HAVE_CASS = existsSync(DB_PATH);
@@ -711,6 +715,87 @@ for (const [sid, rolloutPath] of codexIdx) {
   }
 }
 
+// ---------- מקור שישי: Antigravity, מה-CLI ומתוך T3 Code ----------
+// עד 06/09/2026 נכנס רק דרך cass, כמו Codex, ונשאר בלי קורא אחריה.
+let antigravityRead = 0;
+const antigravitySince = cfg.antigravity_since ? Date.parse(cfg.antigravity_since) : 0;
+if (Number.isNaN(antigravitySince)) die(`antigravity_since אינו תאריך תקין: ${cfg.antigravity_since}`);
+for (const { id: sid, path: transcriptPath, info } of findAntigravity(HOME, antigravitySince)) {
+  const sigKey = `antigravity:${transcriptPath}`;
+  const sig = storeSignature(transcriptPath);
+  nextState[sigKey] = sig;
+  if (!DB_BACKFILL && state[sigKey] === sig) continue;
+  const r = readAntigravity(transcriptPath);
+  if (!r) {
+    if (useDbSignatures) delete nextState[sigKey];
+    continue;
+  }
+  const wsRaw = info.cwd ?? null;
+  const ws = wsRaw ? resolvePath(wsRaw) : null;
+  const routed = routeOf(ws, transcriptPath);
+  const repoName = routed.repo;
+  if (repoName === null) { skippedRoute++; continue; }
+  const rs = repoState[repoName];
+  if (!rs) continue;
+  const derived = labelOf(ws, rs.paths);
+  const project = routed.label ?? derived.label;
+  const registerPath = routed.label ? null : derived.registerPath;
+  const agent = "antigravity";
+  const base = safeName(sid);
+  const mdDir = join(rs.root, "data", cfg.machine, "sessions", project, agent);
+  const jsonDir = join(rs.root, "data", cfg.machine, "meta", project, agent);
+  const jsonPath = join(jsonDir, base + ".json");
+  const mdPath = join(mdDir, base + ".md");
+  const archiveCurrent = currentArchive(jsonPath, mdPath, r.messages.length);
+  if (archiveCurrent && (!sdb || !useDbSignatures)) { alreadyDone++; continue; }
+  antigravityRead++;
+  const session = {
+    export_version: EXPORT_VERSION,
+    external_id: sid, title: redact(info.title ?? r.messages.find((m) => m.role === "user")?.content.slice(0, 80) ?? "") || undefined, agent,
+    machine: cfg.machine, project, workspace: wsRaw, source_path: transcriptPath,
+    started_at: r.meta.started_at, ended_at: r.meta.ended_at,
+    primary_model: r.meta.primary_model, message_count: r.messages.length,
+    parent_session_id: info.parent, antigravity_agent: info.agent,
+    jsonl_meta: r.meta,
+  };
+  const safe = r.messages.map((m) => ({
+    ...m,
+    content: redact(m.content, redactStats),
+    lean: m.lean === undefined ? undefined : redact(m.lean, redactStats),
+    extra: redactDeep(m.extra, redactStats),
+    heavy: redactDeep(m.heavy, redactStats),
+  }));
+  if (sdb) dbAdded += await sdb.upsertSession(session, safe);
+  if (archiveCurrent) { alreadyDone++; continue; }
+  if (staging) continue;
+  const jsonBody = JSON.stringify(
+    { session, messages: safe.map(({ heavy, ...rest }) => rest) }, null, 2);
+  const md = [
+    `# ${session.title ?? "(ללא כותרת)"}`, "",
+    `*${agent} · ${project} · ${r.meta.started_at?.slice(0, 19) ?? "?"}*`, "",
+    wsRaw ? `*${wsRaw}*` : "", "", "---", "",
+    ...safe.flatMap((m) => [`## ${m.role}`, "", m.content, "", "---", ""]),
+  ].join("\n");
+  const bytes = Buffer.byteLength(jsonBody) + Buffer.byteLength(md);
+  (stats[repoName] ??= {});
+  const stt = (stats[repoName][project] ??= { convs: 0, bytes: 0 });
+  stt.convs++; stt.bytes += bytes;
+  written++; totalBytes += bytes;
+  if (registerPath && !(registerPath in rs.paths)) { rs.paths[registerPath] = project; rs.dirty = true; }
+  rs.indexLines.push(JSON.stringify({
+    external_id: sid, agent, project, workspace: wsRaw, title: session.title,
+    started_at: r.meta.started_at, messages: r.messages.length,
+    md: `data/${cfg.machine}/sessions/${project}/${agent}/${base}.md`,
+    json: `data/${cfg.machine}/meta/${project}/${agent}/${base}.json`,
+  }));
+  if (APPLY && WANT_FILES) {
+    mkdirSync(mdDir, { recursive: true });
+    mkdirSync(jsonDir, { recursive: true });
+    writeFileSync(jsonPath, jsonBody);
+    writeFileSync(mdPath, md);
+  }
+}
+
 // ---------- persist ----------
 const dbEnriched = sdb?.enrichedTotal ?? 0;
 if (sdb) await sdb.close();
@@ -751,6 +836,8 @@ console.log(`סה"כ לכתיבה: ${written} שיחות · ${mb(totalBytes)}`);
 console.log(`כבר קיימים (דילוג): ${alreadyDone}`);
 console.log(`דולגו ע"י routing (repo:null): ${skippedRoute}`);
 console.log(`Claude .jsonl ישיר: ${claudeRead} סשנים`);
+console.log(`Codex: ${codexRead} סשנים`);
+console.log(`Antigravity: ${antigravityRead} סשנים`);
 console.log(`opencode.db: ${ocRead} סשנים${ocUnchanged ? " · ללא שינוי" : ""}`);
 console.log(`מאגרי Cursor store.db: ${cursorRead} נקראו · ${cursorUnchanged} ללא שינוי · ${cursorSkipped} ריקים/כשלו`);
 const rTot = Object.values(redactStats).reduce((a, b) => a + b, 0);

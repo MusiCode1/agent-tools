@@ -7,6 +7,7 @@
  * כתובה בסכמות (היום בריפו agent-session-schemas), אבל איש לא כתב קורא. זה הקורא.
  *
  * מקור: `~/.codex/sessions/<שנה>/<חודש>/<יום>/rollout-<ISO>-<sessionId>.jsonl`
+ *        ו־`~/.codex/archived_sessions/` לסשנים שהועברו לארכיון.
  * כל שורה: `{timestamp, ordinal, type, payload}` — ‏`ordinal` דטרמיניסטי.
  *
  * 🔑 המפתח הוא `session_meta.payload.session_id` — המזהה הילידי של codex,
@@ -30,8 +31,6 @@ const UUID_RE = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\
 /** אינדקס sessionId → נתיב. המפתח נגזר משם-הקובץ כדי לא לפתוח 150+ קבצים. */
 export function indexCodexSessions(home: string): Map<string, string> {
   const out = new Map<string, string>();
-  const root = join(home, ".codex", "sessions");
-  if (!existsSync(root)) return out;
   const walk = (dir: string, depth = 0) => {
     if (depth > 4) return;
     let entries: string[];
@@ -47,7 +46,11 @@ export function indexCodexSessions(home: string): Map<string, string> {
       }
     }
   };
-  walk(root);
+  // Codex מעביר סשן שהועבר לארכיון ל-archived_sessions. אם הקובץ קיים בשניהם, sessions גובר.
+  for (const name of ["archived_sessions", "sessions"]) {
+    const root = join(home, ".codex", name);
+    if (existsSync(root)) walk(root);
+  }
   return out;
 }
 
@@ -81,6 +84,9 @@ const textOf = (content: unknown): string => {
   return parts.join("\n");
 };
 
+/** השוואת טקסט בלי רווחים ופיסוק. */
+const bare = (s: string) => s.replace(/[^\p{L}\p{N}]+/gu, "");
+
 /**
  * קריאת rollout יחיד. כל `response_item` הופך לרשומה משלו — בשונה מ-Claude,
  * שבו בלוקים יושבים בתוך הודעה אחת. כך נשמרים `ordinal` והחותמת לכל פריט.
@@ -106,6 +112,13 @@ export function readCodexSession(path: string): { meta: CodexMeta; messages: Jso
   const messages: JsonlMsg[] = [];
   const usage = { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, thinking_tokens: 0 };
   let sawUsage = false;
+
+  // בשיחה קולית Codex מעתיק את רוב התמליל להודעות realtime_delegation, ושם הוא כבר נשמר.
+  const delegated = recs
+    .filter((r) => r.type === "response_item" && r.payload?.type === "message")
+    .map((r) => textOf(r.payload!.content))
+    .filter((text) => text.includes("<realtime_delegation>"))
+    .map(bare).join("\n");
 
   for (const r of recs) {
     const t = String(r.type ?? "?");
@@ -143,6 +156,14 @@ export function readCodexSession(path: string): { meta: CodexMeta; messages: Jso
         if (typeof pl.time_to_first_token_ms === "number") meta.time_to_first_token_ms = pl.time_to_first_token_ms;
       }
       if (t === "event_msg" && sub === "token_count" && pl.rate_limits) meta.rate_limits = pl.rate_limits;
+      if (t === "realtime_item" && sub === "transcript_segment" && typeof pl.text === "string") {
+        const said = bare(pl.text);
+        if (said && !delegated.includes(said)) {
+          const extra = { voice: true, realtime_session_id: pl.realtime_session_id };
+          messages.push({ role: pl.role === "user" ? "user" : "assistant", content: pl.text, created_at: r.timestamp, extra });
+          continue;
+        }
+      }
       const marker = `[${t}: ${sub}]`;
       messages.push({ role: "control", content: marker, lean: marker, created_at: r.timestamp, heavy: [{ kind: t, sub, payload: pl }] });
       continue;
