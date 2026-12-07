@@ -1,0 +1,60 @@
+import { Database } from "bun:sqlite";
+import { afterAll, beforeAll, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { check, record, type Health, type Lookup } from "./source-health";
+
+const NOW = Date.parse("2026-01-10T12:00:00Z");
+const HOUR = 3_600_000;
+let home: string;
+
+const claude = (rel: string, hoursAgo: number, n = 2) => {
+  const p = join(home, ".claude", "projects", rel);
+  mkdirSync(join(p, ".."), { recursive: true });
+  writeFileSync(p, Array.from({ length: n }, (_, i) => JSON.stringify({
+    type: "user", uuid: `u${i}`, sessionId: "s", timestamp: "2026-01-01T00:00:00Z", cwd: "/x", message: { role: "user", content: `text ${i}` },
+  })).join("\n") + "\n");
+  utimesSync(p, (NOW - hoursAgo * HOUR) / 1000, (NOW - hoursAgo * HOUR) / 1000);
+};
+const db = (counts: Record<string, number>): Lookup => ({ has: (id) => id in counts, counts: async () => new Map(Object.entries(counts)) });
+const problems = (h: Health) => h.problems.map((p) => `${p.source} ${p.kind} ${p.id}`);
+
+beforeAll(() => {
+  home = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "health-"));
+  claude("p/stored.jsonl", 5);
+  claude("p/behind.jsonl", 5);
+  claude("p/lost.jsonl", 5);
+  claude("p/live.jsonl", 0.1);
+  claude("a/b/c/d/e/deep.jsonl", 5);
+  writeFileSync(join(home, ".claude", "projects", "p", "meta.jsonl"), '{"type":"summary"}\n');
+  utimesSync(join(home, ".claude", "projects", "p", "meta.jsonl"), 1, 1);
+  const oc = join(home, ".local", "share", "opencode");
+  mkdirSync(oc, { recursive: true });
+  // A future layout: the conversation sits in a table the reader has never heard of.
+  const d = new Database(join(oc, "opencode.db"));
+  d.exec("create table session (id text, title text); create table message_v9 (session_id text, time_updated integer, data text)");
+  d.query("insert into message_v9 values ('ses_new', ?, '{}')").run(NOW - 5 * HOUR);
+  d.close();
+});
+afterAll(() => rmSync(home, { recursive: true, force: true }));
+
+test("every way a conversation can be lost is reported", async () => {
+  const h = await check(home, db({ stored: 2, behind: 1 }), NOW);
+  expect(problems(h).sort()).toEqual([
+    "claude_code behind behind", "claude_code missing lost", "claude_code unopened deep.jsonl", "opencode empty ses_new",
+  ]);
+  expect(h.sources.claude_code).toMatchObject({ onDisk: 6, inDb: 2, noTalk: 1, tooNew: 1, problems: 3 });
+});
+
+test("an unreachable database hides nothing that is already known", async () => {
+  const dir = mkdtempSync(join(home, "state-"));
+  record(await check(home, db({ stored: 2, behind: 1 }), NOW), dir);
+  const down = await check(home, null, NOW);
+  expect(problems(down).sort()).toEqual(["claude_code unopened deep.jsonl", "opencode empty ses_new"]);
+  record(down, dir);
+  expect(JSON.parse(readFileSync(join(dir, "health.json"), "utf8")).problems.length).toBe(4);
+  record(await check(home, db({ stored: 2, behind: 2, lost: 2 }), NOW), dir);
+  const events = readFileSync(join(dir, "health-events.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  expect(events.map((e) => e.event)).toEqual(["appeared", "appeared", "appeared", "appeared", "db-unreachable", "gone", "gone"]);
+});

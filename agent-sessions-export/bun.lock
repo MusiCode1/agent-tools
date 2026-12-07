@@ -6,7 +6,7 @@
       "name": "agent-sessions-export",
       "dependencies": {
         "@libsql/client": "0.15.15",
-        "agent-session-schemas": "github:MusiCode1/agent-session-schemas#v0.2.0",
+        "agent-session-schemas": "github:MusiCode1/agent-session-schemas#v0.4.1",
         "arktype": "^2.2.9",
       },
     },
@@ -50,7 +50,7 @@
 
     "@types/ws": ["@types/ws@8.18.2", "", { "dependencies": { "@types/node": "*" } }, "sha512-67MQl+fpWKVTT1NYdnmo3U4sc/xPo/zQBncVnI74qmQa0z/b+1g6iYqNmGCPbxO+zz2aklb08a0oHfegiVd0/w=="],
 
-    "agent-session-schemas": ["agent-session-schemas@github:MusiCode1/agent-session-schemas#1cb1e40", { "dependencies": { "arktype": "^2.2.9" }, "bin": { "agent-session-schemas": "src/cli.ts" } }, "MusiCode1-agent-session-schemas-1cb1e40", "sha512-Q9y/FOjACupXATjEqPB1NtYWgmUccvPzuBqlqgKesryHevZLf2wwyAH05Q1ZyzZrmlY/yaxqJsGprWasI/PgvQ=="],
+    "agent-session-schemas": ["agent-session-schemas@github:MusiCode1/agent-session-schemas#50505ad", { "dependencies": { "arktype": "^2.2.9" }, "bin": { "agent-session-schemas": "src/cli.ts" } }, "MusiCode1-agent-session-schemas-50505ad", "sha512-auvTE1oJ5da+FW6egWNTl9A5RLiB/mSdwjx3PHtqPpQVPNXPYvSIBLd7uReHJFzH6Qf0cNc4e5nEznmGX3k8UQ=="],
 
     "arkregex": ["arkregex@0.0.14", "", { "dependencies": { "@ark/util": "0.56.8" } }, "sha512-G3I/uCtWE0IKQiPh0qqmmAFDdtjZKZQ5mNPR6gJBeAMZ7VqYCpoaDeXnLju2Zo6ywExtmxZJELeVFb0MPDjPyA=="],
 
