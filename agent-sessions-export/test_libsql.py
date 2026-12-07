@@ -204,8 +204,8 @@ class FileMode(unittest.TestCase):
                   "type": "message", "role": "user",
                   "content": [{"text": "<realtime_delegation>assistant: already saved? Already saved</realtime_delegation>"}]}})
 
-        export = (BUN, "export.ts", "--apply", "--out=db", "--no-probe")
-        self.cli(*export)
+        export = (BUN, "export.ts", "--apply", "--out=db")
+        self.assertIn("ללא חריגות", self.cli(*export).stdout)
         with closing(sqlite3.connect(self.file_db)) as con:
             rows = con.execute("SELECT role, text, heavy FROM messages WHERE session_id='from-cli' ORDER BY seq").fetchall()
             self.assertEqual([r[:2] for r in rows], [

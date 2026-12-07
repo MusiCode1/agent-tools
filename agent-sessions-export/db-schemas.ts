@@ -40,6 +40,7 @@ export const DbSessionSchema = type({
   "store_kind?": s,
   "cursor_mode?": s,
   "opencode_agent?": s,
+  "antigravity_agent?": s,
   "export_version?": n,
   "estimated_cost_usd?": n,
   "total_input_tokens?": n,
