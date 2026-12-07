@@ -15,24 +15,29 @@ export class Device {
     return this._root;
   }
 
-  private spawn(argv: string[], script: string): string {
+  private runWithResult(wrap: string, script: string) {
+    const argv = buildInvocation(this.name, this.profile, wrap, this.transportOverride);
     const p = Bun.spawnSync(argv, {
       stdin: new TextEncoder().encode(script),
       stdout: "pipe",
       stderr: "pipe",
     });
-    return (p.stdout?.toString() ?? "") + (p.stderr?.toString() ?? "");
+    return { stdout: p.stdout.toString(), stderr: p.stderr.toString(), exitCode: p.exitCode };
   }
 
   /** מריץ סקריפט בעטיפה מפורשת. */
   runWith(wrap: string, script: string): string {
-    const argv = buildInvocation(this.name, this.profile, wrap, this.transportOverride);
-    return this.spawn(argv, script);
+    const result = this.runWithResult(wrap, script);
+    return result.stdout + result.stderr;
   }
 
   /** מריץ בעטיפה שנקבעה ב-detect (או root מפורש). */
   sh(script: string, opts?: { asRoot?: boolean }): string {
     return this.runWith(opts?.asRoot ? "su -c" : this.wrap, script);
+  }
+
+  shResult(script: string) {
+    return this.runWithResult(this.wrap, script);
   }
 
   detect(): void {

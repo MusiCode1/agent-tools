@@ -1,14 +1,17 @@
 ---
 name: agent-sessions
-description: Search local coding-agent session history in Hebrew or English via ask, across Claude Code, Codex, Cursor, opencode, grok, Gemini/Antigravity, pi, omp and more. Use when an agent needs to find what was done in a previous session, recover a conversation whose source file was deleted, read per-session metadata, or make the current conversation searchable right now.
+description: Search local coding-agent session history in Hebrew or English via ask, across Claude Code, Codex, Cursor, opencode and Antigravity, plus older sessions of other CLIs. Use when an agent needs to find what was done in a previous session, recover a conversation whose source file was deleted, read per-session metadata, or make the current conversation searchable right now.
 ---
 
 # agent-sessions
 
 ארכיון מקומי של סשני סוכנים, ניתן לחיפוש **בעברית ובאנגלית**.
 
-מקורות: Claude Code · Codex · Cursor (‏acp-sessions + chats) · opencode ·
-grok · Gemini/Antigravity · pi · omp · hermes · openclaw · cline.
+נאספים היום: Claude Code · Codex · Cursor (‏acp-sessions + chats) · opencode ·
+Antigravity (ה־CLI והשיחות שלו ב־T3 Code).
+
+יש רק שיחות ישנות, בלי איסוף חדש: grok · pi · omp · hermes · openclaw · cline.
+הן נאספו דרך cass, שהוסר ב־2026-09-06.
 
 ## 🛑 שני כללים קשיחים
 

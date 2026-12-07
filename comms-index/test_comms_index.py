@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """בדיקות ל-comms-index ולארכיון ה-SMS שבטלפון. נתונים סינתטיים בלבד."""
+from contextlib import closing
 import importlib.machinery
 import importlib.util
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -12,6 +14,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
+from types import SimpleNamespace
 
 HERE = Path(__file__).resolve().parent
 TOOL = HERE / "comms-index"
@@ -35,7 +38,8 @@ create table contacts (jid text primary key, phone text, push_name text, full_na
 create table contact_aliases (jid text primary key, alias text not null, notes text, updated_at integer);
 create table messages (rowid integer primary key autoincrement, chat_jid text not null, chat_name text,
                        msg_id text not null, sender_jid text, sender_name text, ts integer not null,
-                       from_me integer not null, text text, display_text text, media_caption text, filename text,
+                       from_me integer not null, text text, display_text text, media_type text,
+                       media_caption text, filename text, direct_path text, media_key blob,
                        revoked integer not null default 0, deleted_for_me integer not null default 0,
                        unique(chat_jid, msg_id));
 """
@@ -71,6 +75,7 @@ class WhatsAppSyncTest(unittest.TestCase):
         self.wa = self.dir / "wacli.db"
         make_wacli(self.wa)
         self.con = ci.open_db(str(self.dir / "comms.db"))
+        self.addCleanup(self.con.close)
 
     def sync(self, **kw):
         res = ci.sync_rows(self.con, "wa", "personal", ci.wa_rows(str(self.wa)), **kw)
@@ -89,8 +94,38 @@ class WhatsAppSyncTest(unittest.TestCase):
         self.assertEqual(got["111@s.whatsapp.net/m1"], ("דנה", "דנה", 0, "נקבעה פגישה ביום שני"))
         self.assertEqual(got["111@s.whatsapp.net/m2"], ("דנה", "", 1, "אני מאחר לפגישה"))
         self.assertEqual(got["999@g.us/m3"], ("ועד הבית", "Example Shop", 0, "חשבונית מצורפת\ninvoice.pdf"))
+        self.assertNotIn("999@g.us/m4", got)
         self.assertNotIn("999@g.us/m5", got)
         self.assertEqual(sorted(self.fts('"פגישה"')), ["111@s.whatsapp.net/m1", "111@s.whatsapp.net/m2"])
+
+    def test_existing_index_gains_media_and_preserves_refs(self):
+        self.sync()
+        document_ref = self.con.execute("select ref from messages where ext_id='999@g.us/m3'").fetchone()[0]
+        with closing(sqlite3.connect(self.wa)) as src, src:
+            src.execute("update messages set media_type='document', text=media_caption where msg_id='m3'")
+            src.execute("update messages set media_type='image' where msg_id='m5'")
+            src.executemany(
+                "insert into messages(chat_jid, msg_id, ts, from_me, media_type, display_text, deleted_for_me) "
+                "values ('999@g.us', ?, 1700000500, 0, ?, ?, ?)",
+                [("photo", "image", "Sent image", 0),
+                 ("voice", "audio", "Sent audio", 0),
+                 ("new-type", "future-media", "(message)", 0),
+                 ("deleted", "image", "Sent image", 1)],
+            )
+        self.assertEqual(self.sync(), (3, 1, 0, 6))
+        got = dict(self.con.execute("select ext_id, text from messages"))
+        self.assertEqual(got["999@g.us/m3"], "📎 קובץ invoice.pdf\nחשבונית מצורפת")
+        self.assertEqual(got["999@g.us/photo"], "📷 תמונה")
+        self.assertEqual(got["999@g.us/voice"], "🎤 הקלטה")
+        self.assertEqual(got["999@g.us/new-type"], "📎 מדיה")
+        self.assertNotIn("999@g.us/m4", got)
+        self.assertNotIn("999@g.us/m5", got)
+        self.assertNotIn("999@g.us/deleted", got)
+        self.assertEqual(self.con.execute("select ref from messages where ext_id='999@g.us/m3'").fetchone()[0],
+                         document_ref)
+        self.assertEqual(self.fts('"תמונה"'), ["999@g.us/photo"])
+        self.assertEqual(self.fts('"invoice.pdf"'), ["999@g.us/m3"])
+        self.assertEqual(self.sync(), (0, 0, 0, 6))
 
     def test_edit_and_revoke_are_mirrored(self):
         self.sync()
@@ -160,8 +195,11 @@ class SmsImportTest(unittest.TestCase):
     def test_rows_resolve_contacts_and_direction(self):
         rows = {r[0]: r for r in ci.sms_rows(str(self.dir / "archive.db"))}
         self.assertEqual(set(rows), {"1:2026-01-01 10:00:00", "2:2026-01-01 10:05:00", "3:2026-01-02 09:00:00"})
-        _, conv_id, conv, sender, from_me, ts, text = rows["1:2026-01-01 10:00:00"]
+        _, conv_id, conv, sender, from_me, ts, text, _, identity = rows["1:2026-01-01 10:00:00"]
         self.assertEqual((conv_id, conv, sender, from_me), ("7", "דנה", "דנה", False))
+        self.assertEqual(identity[0], "direct")
+        self.assertEqual(ci.norm_number(identity[1]), "0500000001")
+        self.assertEqual(ci.norm_number(identity[3]), "0500000001")
         self.assertEqual(rows["2:2026-01-01 10:05:00"][2:5], ("דנה", "", True))
         self.assertEqual(rows["3:2026-01-02 09:00:00"][2], "EXAMPLEBANK")
 
@@ -169,6 +207,27 @@ class SmsImportTest(unittest.TestCase):
         self.assertEqual(ci.norm_number("+972-50-000-0001"), "0500000001")
         self.assertEqual(ci.norm_number("050 000 0001"), "0500000001")
         self.assertEqual(ci.norm_number("ExampleBank"), "examplebank")
+
+    def test_existing_sms_snapshot_gains_identity_without_new_mtime(self):
+        archive = self.dir / "archive.db"
+        db = self.dir / "comms.db"
+        cfg = {"sms": {"account": "phone", "local_copy": str(archive)}}
+        legacy_schema = ci.SCHEMA
+        for field in ("conv_kind", "conv_phone", "sender_id", "sender_phone"):
+            legacy_schema = legacy_schema.replace(f",\n  {field} text not null default ''", "")
+        with closing(sqlite3.connect(db)) as legacy, legacy:
+            legacy.executescript(legacy_schema)
+            legacy.execute("insert into meta(key,value) values ('schema_version','1')")
+            legacy.execute("insert into messages(ref,source,account,ext_id,conv_id,ts,text,sig) "
+                           "values ('old-ref','sms','phone','1:2026-01-01 10:00:00','7',1767254400,'example','')")
+            ci.state_set(legacy, "sms", "phone", imported_mtime=archive.stat().st_mtime_ns)
+        with closing(ci.open_db(str(db))) as con:
+            args = SimpleNamespace(no_pull=True, force_import=False, allow_shrink=False, quiet=True)
+            self.assertTrue(ci.update_sms(cfg, con, args))
+            self.assertEqual(con.execute("select ref, conv_kind, conv_phone, sender_phone from messages where "
+                                         "ext_id='1:2026-01-01 10:00:00'").fetchone(),
+                             ("old-ref", "direct", "0500000001", "0500000001"))
+            self.assertEqual(ci.state_get(con, "sms", "phone")["identity_version"], "1")
 
     def test_pull_validates_and_refuses_shrink(self):
         local = self.dir / "state" / "sms-archive.db"
@@ -231,6 +290,8 @@ class RcsSourceTest(unittest.TestCase):
             self.assertEqual(set(rows), {"m2", "m3"})
             self.assertEqual(rows["m2"][1:5], ("c1", "דנה", "דנה", False))
             self.assertEqual(rows["m3"][3:5], ("", True))
+            self.assertEqual(rows["m2"][8], ("direct", "+972500000001", "p1", "+972500000001"))
+            self.assertEqual(rows["m3"][8], ("direct", "+972500000001", "", ""))
             self.assertEqual(len(ci.gm_rows(str(d / "gmcli.db"))), 3, "בלי ארכיון — אין סינון")
 
 
@@ -393,6 +454,65 @@ class PhoneArchiveTest(unittest.TestCase):
 
 
 class CliTest(unittest.TestCase):
+    def test_media_is_searchable_and_appears_in_message_context(self):
+        with tempfile.TemporaryDirectory(prefix="comms-index-media-") as d:
+            home = Path(d)
+            wa = home / "wacli.db"
+            make_wacli(wa)
+            with closing(sqlite3.connect(wa)) as src, src:
+                src.execute("update messages set media_type='image', display_text='Sent image', "
+                            "direct_path='/synthetic', media_key=zeroblob(32) where msg_id='m4'")
+                src.execute("update messages set media_type='document', direct_path='/synthetic' where msg_id='m3'")
+            cfg = home / ".config" / "comms-index" / "config.json"
+            cfg.parent.mkdir(parents=True)
+            db = home / "comms.db"
+            account = "test'account"
+            cfg.write_text(json.dumps({"db_path": str(db),
+                                       "whatsapp": [{"account": account, "db": str(wa)}]}))
+            env = {**os.environ, "HOME": str(home), "COMMS_INDEX_CONFIG": str(cfg)}
+            ask = HERE.parent / "ask" / "ask"
+
+            def run(tool, *args):
+                result = subprocess.run([sys.executable, str(tool), *args], env=env, text=True, capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                return result.stdout
+
+            with closing(sqlite3.connect(db)) as legacy, legacy:
+                legacy.executescript(ci.SCHEMA.replace(",\n  media_downloadable integer not null default 0", ""))
+                legacy.execute("insert into meta(key,value) values ('schema_version','1')")
+                legacy.execute("insert into messages(ref,source,account,ext_id,conv_id,ts,text,sig) "
+                               "values ('deadbeefdead','wa',?,'999@g.us/m1','999@g.us',1,'legacy text','')",
+                               (account,))
+            legacy_search = json.loads(run(ask, "legacy", "--comms", "--json"))
+            self.assertEqual(legacy_search["results"][0]["hits"][0]["ref"], "deadbeefdead")
+            legacy_context = json.loads(run(ask, "msg", "deadbeefdead", "--around", "0", "--json"))
+            self.assertNotIn("download", legacy_context["messages"][0])
+
+            run(TOOL, "update", "--source", "wa")
+            search = json.loads(run(ask, "תמונה", "--comms", "--channel", "wa", "--json"))
+            [photo] = search["results"][0]["hits"]
+            self.assertIn("📷", photo["text"])
+            download = {"account": account, "chat_jid": "999@g.us", "message_id": "m4"}
+            self.assertEqual(photo["download"], download)
+            context = json.loads(run(ask, "msg", photo["ref"], "--around", "1", "--json"))
+            self.assertEqual([msg["text"] for msg in context["messages"]],
+                             ["📎 קובץ invoice.pdf\nחשבונית מצורפת", "📷 תמונה"])
+            self.assertEqual([msg["match"] for msg in context["messages"]], [False, True])
+            self.assertNotIn("download", context["messages"][0])
+            self.assertEqual(context["messages"][1]["download"], download)
+            for output in (run(ask, "תמונה", "--comms"), run(ask, "msg", context["messages"][0]["ref"])):
+                [command] = [line.strip() for line in output.splitlines() if line.strip().startswith("wacli ")]
+                self.assertEqual(shlex.split(command), ["wacli", "--read-only", "--account", account,
+                                 "media", "download", "--chat", "999@g.us", "--id", "m4",
+                                 "--output", "<path>", "--json"])
+
+            with closing(sqlite3.connect(wa)) as src, src:
+                src.execute("update messages set media_key=null where msg_id='m4'")
+            run(TOOL, "update", "--source", "wa")
+            context = json.loads(run(ask, "msg", photo["ref"], "--around", "0", "--json"))
+            self.assertNotIn("download", context["messages"][0])
+            self.assertEqual(context["messages"][0]["text"], "📷 תמונה")
+
     def test_update_and_status(self):
         with tempfile.TemporaryDirectory(prefix="comms-index-cli-") as d:
             d = Path(d)

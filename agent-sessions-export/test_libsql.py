@@ -219,6 +219,165 @@ class FileMode(unittest.TestCase):
         self.assertLessEqual(stage.stat().st_size, 1024**2)
 
 
+    def test_antigravity_and_codex_voice(self):
+        def jsonl(path, *records):
+            path.parent.mkdir(parents=True)
+            path.write_text("".join(json.dumps(r) + "\n" for r in records) + '{"partial')
+
+        def step(index, source, kind, **fields):
+            return {"step_index": index, "source": source, "type": kind, "status": "DONE",
+                    "created_at": f"2026-03-01T10:00:0{index}Z", **fields}
+
+        secret = "sk-" + "a" * 24
+        agy = self.home / ".gemini/antigravity-cli"
+        t3 = self.home / ".t3/userdata/providers/antigravity/instance/antigravity-acp"
+        logs = "brain/{}/.system_generated/logs/{}"
+        jsonl(agy / logs.format("from-cli", "transcript_full.jsonl"),
+              step(1, "USER_EXPLICIT", "USER_INPUT", content=(
+                  f"<USER_REQUEST>\nbuild it {secret}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nclock\n</ADDITIONAL_METADATA>")),
+              step(3, "MODEL", "PLANNER_RESPONSE", content="on it", thinking="hidden", model="m1",
+                   tool_calls=[{"name": "view_file", "args": {"Path": "full argument"}}], input_tokens=5),
+              step(2, "SYSTEM", "EPHEMERAL_MESSAGE", content="ephemeral"),
+              step(4, "MODEL", "VIEW_FILE", content="file body"))
+        (agy / logs.format("from-cli", "transcript.jsonl")).write_text("not the source\n")
+        jsonl(t3 / logs.format("from-t3", "transcript_full.jsonl"),
+              step(1, "USER_EXPLICIT", "USER_INPUT", content="plain request"))
+        with closing(sqlite3.connect(agy / "conversation_summaries.db")) as con, con:
+            con.executescript("""CREATE TABLE conversation_summaries(conversation_id, title, workspace_uris,
+                                 parent_conversation_id, agent_name);
+                                 INSERT INTO conversation_summaries VALUES
+                                 ('from-cli', 'Titled', '["file:///srv/%D7%90"]', 'parent', 'helper');""")
+        codex_id = "01a00000-0000-7000-8000-000000000000"
+        def said(role, text):
+            return {"timestamp": "2026-03-01T10:00:00Z", "type": "realtime_item", "payload": {
+                "type": "transcript_segment", "id": text, "realtime_session_id": "rt", "role": role, "text": text}}
+        jsonl(self.home / f".codex/archived_sessions/rollout-2026-03-01T10-00-00-{codex_id}.jsonl",
+              said("user", "only spoken"), said("assistant", "Already, saved."),
+              {"timestamp": "2026-03-01T10:00:01Z", "type": "response_item", "payload": {
+                  "type": "message", "role": "user",
+                  "content": [{"text": "<realtime_delegation>assistant: already saved? Already saved</realtime_delegation>"}]}})
+
+        export = (BUN, "export.ts", "--apply", "--out=db")
+        self.assertIn("ללא חריגות", self.cli(*export).stdout)
+        with closing(sqlite3.connect(self.file_db)) as con:
+            rows = con.execute("SELECT role, text, heavy FROM messages WHERE session_id='from-cli' ORDER BY seq").fetchall()
+            self.assertEqual([r[:2] for r in rows], [
+                ("user", "build it [REDACTED:openai]"), ("assistant", "on it\n[Tool: view_file]"),
+                ("control", "[EPHEMERAL_MESSAGE]"), ("tool", "[tool_result: VIEW_FILE 9]")])
+            heavy = [zlib.decompress(r[2]).decode() for r in rows]
+            for expected, blob in zip(("clock", "full argument", "ephemeral", "file body"), heavy):
+                self.assertIn(expected, blob)
+            self.assertNotIn(secret, "".join(heavy))
+            self.assertEqual(con.execute(
+                "SELECT cli, title, cwd, parent_session_id, model FROM sessions WHERE session_id='from-cli'").fetchone(),
+                ("antigravity", "Titled", "/srv/א", "parent", "m1"))
+            self.assertEqual(con.execute("SELECT cli, title FROM sessions WHERE session_id='from-t3'").fetchone(),
+                             ("antigravity", "plain request"))
+            self.assertEqual([r[:2] for r in con.execute(
+                "SELECT role, text FROM messages WHERE session_id=? ORDER BY seq", (codex_id,))][:2],
+                [("user", "only spoken"), ("control", "[realtime_item: transcript_segment]")])
+
+        # A step appended to a live conversation must add one row and leave the others alone.
+        live = agy / logs.format("from-cli", "transcript_full.jsonl")
+        text = live.read_text().removesuffix('{"partial')
+        live.write_text(text + json.dumps(step(5, "MODEL", "PLANNER_RESPONSE", content="done")) + "\n")
+        self.assertIn("1 חדשות", self.cli(*export).stdout)
+        # A home copied from another machine: conversations older than the cutoff stay out.
+        self.file_db.unlink()
+        (self.cfg / "export-state.json").unlink()
+        (self.cfg / "config.json").write_text(json.dumps(self.config | {"antigravity_since": "2999-01-01"}))
+        self.cli(*export)
+        with closing(sqlite3.connect(self.file_db)) as con:
+            self.assertEqual(con.execute("SELECT count(*) FROM sessions WHERE cli='antigravity'").fetchone()[0], 0)
+
+
+    def test_opencode_layouts_and_kept_codex_items(self):
+        store = self.home / ".local/share/opencode/opencode.db"
+        store.parent.mkdir(parents=True)
+
+        def rows(session):
+            with closing(sqlite3.connect(self.file_db)) as con:
+                return con.execute("SELECT role, text FROM messages WHERE session_id=? ORDER BY seq, rowid", (session,)).fetchall()
+
+        def data(**fields):
+            return json.dumps(fields)
+
+        with closing(sqlite3.connect(store)) as con, con:
+            # No fork_session_id in the old table: a vanished column must not empty the reader.
+            con.executescript("""
+                CREATE TABLE session(id, title, directory, time_created, time_updated);
+                CREATE TABLE message(id, session_id, time_created, data);
+                CREATE TABLE part(id, message_id, session_id, time_created, data);
+                CREATE TABLE session_v2(id, title, directory, time_created, time_updated, fork_session_id);
+                CREATE TABLE session_message(id, session_id, type, seq, time_created, data);
+                INSERT INTO session VALUES ('kept', 'Kept', '/srv/a', 1000, 2000), ('old', 'Old', '/srv/a', 1000, 2000);
+                INSERT INTO session_v2 VALUES ('old', 'Old', '/srv/a', 1000, 2000, NULL), ('new', 'New', '/srv/b', 5000, 6000, 'old');
+            """)
+            con.executemany("INSERT INTO message VALUES (?,?,?,?)", [
+                ("k1", "kept", 1000, data(role="user")), ("m1", "old", 1000, data(role="user"))])
+            con.executemany("INSERT INTO part VALUES (?,?,?,?,?)", [
+                ("p0", "k1", "kept", 1000, data(type="text", text="kept question")),
+                ("p1", "m1", "old", 1000, data(type="text", text="old question"))])
+            con.executemany("INSERT INTO session_message VALUES (?,?,?,?,?,?)", [
+                ("m1", "old", "user", 1, 1000, data(text="old question")),
+                ("x1", "old", "system", 0, 900, data(text="copied with the old session")),
+                ("m2", "old", "user", 2, 3000, data(text="continued")),
+                ("n1", "new", "user", 1, 5000, data(text="new question")),
+                ("n2", "new", "assistant", 2, 5001, data(model={"id": "m"}, content=[
+                    {"type": "reasoning", "text": "hidden"}, {"type": "text", "text": "answer"},
+                    {"type": "tool", "name": "bash", "state": {"status": "completed", "content": [{"type": "text", "text": "output"}]}}])),
+                ("n3", "new", "idle", 3, 5002, data(outcome="done"))])
+
+        agent = "01a00000-0000-7000-8000-00000000000a"
+        rollout = self.home / f".codex/sessions/2026/03/01/rollout-2026-03-01T10-00-00-{agent}.jsonl"
+        rollout.parent.mkdir(parents=True)
+
+        def item(**payload):
+            return json.dumps({"timestamp": "2026-03-01T10:00:00Z", "type": "response_item", "payload": payload}) + "\n"
+        first = item(type="message", role="user", content=[{"type": "input_text", "text": "first"}])
+        last = item(type="message", role="assistant", content=[{"type": "output_text", "text": "last"}])
+        rollout.write_text(first + last)
+        (self.cfg / "export-state.json").write_text(json.dumps({"opencode:kept": "1:13"}))
+        export = (BUN, "export.ts", "--apply", "--out=db")
+        self.assertIn("ללא חריגות", self.cli(*export).stdout)
+        self.assertEqual(rows("kept"), [])
+        self.assertEqual(rows("old"), [("user", "old question"), ("user", "continued")])
+        self.assertEqual(rows("new"), [("user", "new question"), ("assistant", "answer\nbash · output")])
+
+        # Records the reader starts to keep must not move, and so duplicate, what is already stored.
+        rollout.write_text(
+            first + item(type="agent_message", author="a", recipient="b", content=[{"type": "input_text", "text": "between agents"}])
+            + item(type="agent_message", content=[{"type": "input_text", "text": "header"}, {"type": "encrypted_content"}])
+            + item(type="never_seen", value=1) + item(type="additional_tools", tools=[])
+            + item(type="message", role="user", content=[{"type": "input_image", "image_url": "x"}])
+            + item(type="message", role="user", content=[]) + last)
+        self.assertIn("4 חדשות", self.cli(*export).stdout)
+        self.assertEqual(sorted(rows(agent)), sorted([
+            ("user", "first"), ("assistant", "between agents"), ("control", "header"),
+            ("control", "[response_item: never_seen]"), ("user", "[input_image]"), ("assistant", "last")]))
+        with closing(sqlite3.connect(self.file_db)) as con:
+            self.assertEqual(con.execute("SELECT seq FROM messages WHERE text='last'").fetchall(), [(1,)])
+
+        claude = self.home / ".claude/projects/p/linked.jsonl"
+        claude.parent.mkdir(parents=True)
+        link = {"type": "pr-link", "prUrl": "https://example.test/1", "prRepository": "o/r", "prNumber": 1}
+        origin = {"type": "derived-from", "sessions": [{"id": "parent", "type": "t", "via": "v"}]}
+        claude.write_text("".join(json.dumps(r) + "\n" for r in (
+            link, link, origin, origin, {"type": "user", "message": {"content": "hi"}})))
+        # A store that cannot be read is reported, and the other sources still go in.
+        with closing(sqlite3.connect(store)) as con, con:
+            con.execute("ALTER TABLE session_message RENAME COLUMN seq TO gone")
+        result = self.cli(*export)
+        self.assertIn("opencode.db לא נקרא", result.stderr)
+        self.assertIn("הקריאה נכשלה", result.stdout)
+        state = json.loads((self.cfg / "export-state.json").read_text())
+        self.assertNotIn(str(store), state)
+        self.assertEqual(state["opencode:kept"], "1:13")
+        with closing(sqlite3.connect(self.file_db)) as con:
+            meta = json.loads(con.execute("SELECT meta FROM sessions WHERE session_id='linked'").fetchone()[0])["jsonl_meta"]
+        self.assertEqual(meta["pr_links"], [{"url": "https://example.test/1", "repository": "o/r", "number": 1}])
+        self.assertEqual(meta["derived_from"], origin["sessions"])
+
     def test_secondary_stage_drains_only_acknowledged_pre_capture_rows(self):
         cass = self.temp / "cass.sqlite"
         self.config.update(machine="source-secondary", cass_db=str(cass))

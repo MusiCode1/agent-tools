@@ -4,9 +4,10 @@
  * עד 06/09/2026 סשני codex נכנסו לארכיון **דרך cass בלבד**; כשהיא פרשה
  * הקליטה מתה בשקט (נמדד 01/11: אפס סשני codex מאז 01/09 ב-violate9,
  * ואפס אי-פעם ב-mission13 — שם cass ריקה). הסכמה של codex כבר הייתה
- * כתובה ב-`schemas.ts`, אבל איש לא כתב קורא. זה הקורא.
+ * כתובה בסכמות (היום בריפו agent-session-schemas), אבל איש לא כתב קורא. זה הקורא.
  *
  * מקור: `~/.codex/sessions/<שנה>/<חודש>/<יום>/rollout-<ISO>-<sessionId>.jsonl`
+ *        ו־`~/.codex/archived_sessions/` לסשנים שהועברו לארכיון.
  * כל שורה: `{timestamp, ordinal, type, payload}` — ‏`ordinal` דטרמיניסטי.
  *
  * 🔑 המפתח הוא `session_meta.payload.session_id` — המזהה הילידי של codex,
@@ -30,8 +31,6 @@ const UUID_RE = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\
 /** אינדקס sessionId → נתיב. המפתח נגזר משם-הקובץ כדי לא לפתוח 150+ קבצים. */
 export function indexCodexSessions(home: string): Map<string, string> {
   const out = new Map<string, string>();
-  const root = join(home, ".codex", "sessions");
-  if (!existsSync(root)) return out;
   const walk = (dir: string, depth = 0) => {
     if (depth > 4) return;
     let entries: string[];
@@ -47,7 +46,11 @@ export function indexCodexSessions(home: string): Map<string, string> {
       }
     }
   };
-  walk(root);
+  // Codex מעביר סשן שהועבר לארכיון ל-archived_sessions. אם הקובץ קיים בשניהם, sessions גובר.
+  for (const name of ["archived_sessions", "sessions"]) {
+    const root = join(home, ".codex", name);
+    if (existsSync(root)) walk(root);
+  }
   return out;
 }
 
@@ -81,6 +84,9 @@ const textOf = (content: unknown): string => {
   return parts.join("\n");
 };
 
+/** השוואת טקסט בלי רווחים ופיסוק. */
+const bare = (s: string) => s.replace(/[^\p{L}\p{N}]+/gu, "");
+
 /**
  * קריאת rollout יחיד. כל `response_item` הופך לרשומה משלו — בשונה מ-Claude,
  * שבו בלוקים יושבים בתוך הודעה אחת. כך נשמרים `ordinal` והחותמת לכל פריט.
@@ -106,6 +112,13 @@ export function readCodexSession(path: string): { meta: CodexMeta; messages: Jso
   const messages: JsonlMsg[] = [];
   const usage = { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, thinking_tokens: 0 };
   let sawUsage = false;
+
+  // בשיחה קולית Codex מעתיק את רוב התמליל להודעות realtime_delegation, ושם הוא כבר נשמר.
+  const delegated = recs
+    .filter((r) => r.type === "response_item" && r.payload?.type === "message")
+    .map((r) => textOf(r.payload!.content))
+    .filter((text) => text.includes("<realtime_delegation>"))
+    .map(bare).join("\n");
 
   for (const r of recs) {
     const t = String(r.type ?? "?");
@@ -143,6 +156,14 @@ export function readCodexSession(path: string): { meta: CodexMeta; messages: Jso
         if (typeof pl.time_to_first_token_ms === "number") meta.time_to_first_token_ms = pl.time_to_first_token_ms;
       }
       if (t === "event_msg" && sub === "token_count" && pl.rate_limits) meta.rate_limits = pl.rate_limits;
+      if (t === "realtime_item" && sub === "transcript_segment" && typeof pl.text === "string") {
+        const said = bare(pl.text);
+        if (said && !delegated.includes(said)) {
+          const extra = { voice: true, realtime_session_id: pl.realtime_session_id };
+          messages.push({ role: pl.role === "user" ? "user" : "assistant", content: pl.text, created_at: r.timestamp, extra });
+          continue;
+        }
+      }
       const marker = `[${t}: ${sub}]`;
       messages.push({ role: "control", content: marker, lean: marker, created_at: r.timestamp, heavy: [{ kind: t, sub, payload: pl }] });
       continue;
@@ -152,7 +173,15 @@ export function readCodexSession(path: string): { meta: CodexMeta; messages: Jso
     const ts = r.timestamp;
     if (kind === "message") {
       const text = textOf(pl.content);
-      if (!text) continue;
+      if (!text) {
+        // הודעה של תמונה בלבד. מערך ריק אינו הודעה.
+        const kinds = Array.isArray(pl.content) ? pl.content.map((c) => String((c as Record<string, unknown> | null)?.type ?? "?")) : [];
+        if (kinds.some((k) => !k.endsWith("_text"))) {
+          const marker = kinds.map((k) => `[${k}]`).join("\n");
+          messages.push({ role: String(pl.role ?? "assistant"), content: marker, lean: marker, created_at: ts, heavy: [{ kind, payload: pl }], aside: true });
+        }
+        continue;
+      }
       messages.push({ role: String(pl.role ?? "assistant"), content: text, lean: text, created_at: ts });
     } else if (kind === "reasoning") {
       const text = textOf(pl.summary ?? pl.content);
@@ -171,6 +200,18 @@ export function readCodexSession(path: string): { meta: CodexMeta; messages: Jso
         role: "tool", content: body.slice(0, 2000),
         lean: `[tool_result: ${body.length}]`, created_at: ts, heavy: [{ kind, payload: pl }],
       });
+    } else if (kind === "agent_message") {
+      // הודעה בין סוכנים. כשהתוכן מוצפן נשארת גלויה רק כותרת, ולכן היא לא נכנסת לחיפוש.
+      const text = textOf(pl.content) || "[agent_message]";
+      const sealed = Array.isArray(pl.content) && pl.content.some((c) => (c as Record<string, unknown> | null)?.type === "encrypted_content");
+      messages.push({
+        role: sealed ? "control" : "assistant", content: text, lean: text, created_at: ts, aside: true,
+        extra: { agent_message: true, author: pl.author, recipient: pl.recipient }, heavy: [{ kind, payload: pl }],
+      });
+    } else if (kind !== "additional_tools") {   // הגדרות הכלים, זהות כמעט בכל סשן
+      // סוג שטרם ראינו נשמר במלואו, במקום להיעלם בשקט.
+      const marker = `[response_item: ${kind}]`;
+      messages.push({ role: "control", content: marker, lean: marker, created_at: ts, heavy: [{ kind, payload: pl }], aside: true });
     }
   }
 
