@@ -22,7 +22,7 @@ export type CursorMsg = { role: string; content: string; source: "json" | "proto
 export type CursorSession = {
   storePath: string; agentId?: string; title?: string; cwd?: string;
   parentAgentId?: string; mode?: string;
-  createdAt?: number; kind: "acp-sessions" | "chats";
+  createdAt?: number; kind: "acp-sessions" | "chats" | "sdk";
   messages: CursorMsg[]; blobStats: { json: number; proto: number; skipped: number };
 };
 
@@ -152,7 +152,7 @@ export function readStore(storePath: string, kind: CursorSession["kind"]): Curso
       parentAgentId: (meta.subagentInfo as { parentAgentId?: string } | undefined)?.parentAgentId,
       mode: meta.mode as string | undefined,
       title: (meta.name as string) ?? (side.title as string),
-      cwd: side.cwd as string | undefined,
+      cwd: (side.cwd as string | undefined) ?? (kind === "sdk" ? sdkWorkspace(storePath, meta.agentId) : undefined),
       createdAt: meta.createdAt as number | undefined,
       blobStats: { json: nJson, proto: nProto, skipped: nSkip },
     };
@@ -177,9 +177,30 @@ export function findStores(home: string): { path: string; kind: CursorSession["k
       if (existsSync(p)) out.push({ path: p, kind: "chats" });
     }
   }
+  // Cursor SDK: אותו מבנה store.db, תיקייה לכל סוכן תחת הפרויקט.
+  const projects = join(home, ".cursor", "projects");
+  const list = (d: string) => { try { return readdirSync(d); } catch { return []; } };
+  for (const project of list(projects)) {
+    const root = join(projects, project, "sdk-agent-store");
+    for (const id of list(root)) for (const agent of list(join(root, id, "agents"))) {
+      const p = join(root, id, "agents", agent, "store.db");
+      if (existsSync(p)) out.push({ path: p, kind: "sdk" });
+    }
+  }
   return out;
 }
 
+/** ל-SDK אין meta.json; תיקיית העבודה רשומה ב-index.db שמעל תיקיית הסוכנים. */
+function sdkWorkspace(storePath: string, agentId: unknown): string | undefined {
+  if (typeof agentId !== "string") return undefined;
+  let db: Database | undefined;
+  try {
+    db = new Database(join(storePath, "..", "..", "..", "index.db"), { readonly: true });
+    const row = db.query("select workspace_ref w from agents where agent_id = ?").get(agentId) as { w: unknown } | null;
+    return typeof row?.w === "string" && row.w.startsWith("/") ? row.w : undefined;
+  } catch { return undefined; }
+  finally { try { db?.close(); } catch { /* ignore */ } }
+}
 
 /** חתימת שינוי זולה: גודל ו-mtime של ה-DB ושל ה-WAL.
  *  ה-WAL הוא הקריטי — הוא זה שגדל בזמן שיחה פעילה, ולעיתים הוא

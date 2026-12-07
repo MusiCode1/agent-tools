@@ -426,7 +426,7 @@ for (const st of stores) {
   const derived = labelOf(ws, rs.paths);
   const project = routed.label ?? derived.label;
   const registerPath = routed.label ? null : derived.registerPath;
-  const agent = st.kind === "chats" ? "cursor-chats" : "cursor-acp";
+  const agent = st.kind === "chats" ? "cursor-chats" : st.kind === "sdk" ? "cursor-sdk" : "cursor-acp";
   const base = safeName(s.agentId ?? st.path.split("/").slice(-2)[0]!);
   const mdDir = join(rs.root, "data", cfg.machine, "sessions", project, agent);
   const jsonDir = join(rs.root, "data", cfg.machine, "meta", project, agent);

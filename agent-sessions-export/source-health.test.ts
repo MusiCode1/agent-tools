@@ -3,6 +3,7 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { findStores, readStore } from "./cursor-store";
 import { check, record, type Health, type Lookup } from "./source-health";
 
 const NOW = Date.parse("2026-01-10T12:00:00Z");
@@ -29,6 +30,17 @@ beforeAll(() => {
   claude("a/b/c/d/e/deep.jsonl", 5);
   writeFileSync(join(home, ".claude", "projects", "p", "meta.jsonl"), '{"type":"summary"}\n');
   utimesSync(join(home, ".claude", "projects", "p", "meta.jsonl"), 1, 1);
+  const sdk = join(home, ".cursor", "projects", "p", "sdk-agent-store", "x");
+  mkdirSync(join(sdk, "agents", "hash"), { recursive: true });
+  const index = new Database(join(sdk, "index.db"));
+  index.exec("create table agents (agent_id text, workspace_ref text); insert into agents values ('agent-1', '/w')");
+  index.close();
+  const store = new Database(join(sdk, "agents", "hash", "store.db"));
+  store.exec("create table meta (key text, value text); create table blobs (id text, data blob)");
+  store.query("insert into meta values ('0', ?)").run(Buffer.from(JSON.stringify({ agentId: "agent-1" })).toString("hex"));
+  store.query("insert into blobs values ('1', ?)").run(Buffer.from(JSON.stringify({ role: "user", content: "text" })));
+  store.close();
+  utimesSync(join(sdk, "agents", "hash", "store.db"), (NOW - 5 * HOUR) / 1000, (NOW - 5 * HOUR) / 1000);
   const oc = join(home, ".local", "share", "opencode");
   mkdirSync(oc, { recursive: true });
   // A future layout: the conversation sits in a table the reader has never heard of.
@@ -40,7 +52,7 @@ beforeAll(() => {
 afterAll(() => rmSync(home, { recursive: true, force: true }));
 
 test("every way a conversation can be lost is reported", async () => {
-  const h = await check(home, db({ stored: 2, behind: 1 }), NOW);
+  const h = await check(home, db({ "agent-1": 1, stored: 2, behind: 1 }), NOW);
   expect(problems(h).sort()).toEqual([
     "claude_code behind behind", "claude_code missing lost", "claude_code unopened deep.jsonl", "opencode empty ses_new",
   ]);
@@ -49,12 +61,18 @@ test("every way a conversation can be lost is reported", async () => {
 
 test("an unreachable database hides nothing that is already known", async () => {
   const dir = mkdtempSync(join(home, "state-"));
-  record(await check(home, db({ stored: 2, behind: 1 }), NOW), dir);
+  record(await check(home, db({ "agent-1": 1, stored: 2, behind: 1 }), NOW), dir);
   const down = await check(home, null, NOW);
   expect(problems(down).sort()).toEqual(["claude_code unopened deep.jsonl", "opencode empty ses_new"]);
   record(down, dir);
   expect(JSON.parse(readFileSync(join(dir, "health.json"), "utf8")).problems.length).toBe(4);
-  record(await check(home, db({ stored: 2, behind: 2, lost: 2 }), NOW), dir);
+  record(await check(home, db({ "agent-1": 1, stored: 2, behind: 2, lost: 2 }), NOW), dir);
   const events = readFileSync(join(dir, "health-events.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
   expect(events.map((e) => e.event)).toEqual(["appeared", "appeared", "appeared", "appeared", "db-unreachable", "gone", "gone"]);
+});
+
+test("Cursor SDK stores are read with their agent id and workspace", () => {
+  const [st] = findStores(home);
+  expect(st!.kind).toBe("sdk");
+  expect(readStore(st!.path, st!.kind)).toMatchObject({ agentId: "agent-1", cwd: "/w", messages: [{ role: "user", content: "text" }] });
 });

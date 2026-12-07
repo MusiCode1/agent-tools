@@ -7,7 +7,7 @@ description: Search local coding-agent session history in Hebrew or English via 
 
 ארכיון מקומי של סשני סוכנים, ניתן לחיפוש **בעברית ובאנגלית**.
 
-נאספים היום: Claude Code · Codex · Cursor (‏acp-sessions + chats) · opencode ·
+נאספים היום: Claude Code · Codex · Cursor (‏acp-sessions + chats + SDK) · opencode ·
 Antigravity (ה־CLI והשיחות שלו ב־T3 Code).
 
 יש רק שיחות ישנות, בלי איסוף חדש: grok · pi · omp · hermes · openclaw · cline.
