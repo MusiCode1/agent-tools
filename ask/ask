@@ -29,6 +29,7 @@ HEB = "\u05d0-\u05ea"
 WORDCH = "\\w\u0590-\u05ff"          # אות לצורך גבול-מילה, כולל ניקוד וטעמים
 HEB_PREFIX = "[ובהלמשכ]{0,3}"        # ו/ה/ב/ל/מ/ש/כ נצמדות למילה, גם בצירופים (וכש, שב, מה)
 FTS_OPS = {"AND", "OR", "NOT", "NEAR"}
+GERSHAYIM = "\u05f4"
 
 
 class _Quiet:
@@ -191,12 +192,28 @@ def _session_queries(con, statements):
     return [con.execute(sql, params) for sql, params in statements]
 
 
+def mark_gershayim(term):
+    """מע"מ: מרכאה בין אותיות עבריות היא ראשי תיבות ולא תחביר. מסומנת ב-״, ומשם
+    spellings מחפש את שתי צורות הכתיב."""
+    return re.sub(f'(?<=[{HEB}])"(?=[{HEB}])', GERSHAYIM, term)
+
+
+def spellings(text):
+    return [text.replace(GERSHAYIM, '"'), text] if GERSHAYIM in text else [text]
+
+
+def fts_phrase(text):
+    quoted = ['"' + s.replace('"', '""') + '"' for s in spellings(text)]
+    return quoted[0] if len(quoted) == 1 else "(" + " OR ".join(quoted) + ")"
+
+
 def term_parts(term):
     """מונח → חלקים לסינון. ביטוי במרכאות הוא חלק אחד; כל מילה אחרת חלק משלה.
 
     🛑 תחביר FTS (מרכאות, סוגריים, AND/OR/NOT) אינו טקסט: גרסה קודמת חיפשה את תו
     המרכאה עצמו, ו-'"worktree prune"' השאיר 5 תוצאות מתוך 674.
     """
+    term = mark_gershayim(term)
     parts = [p.split() for p in re.findall(r'"([^"]*)"', term) if p.split()]
     rest = re.sub(r'"[^"]*"', " ", term).replace('"', " ")
     parts += [[w] for w in (t.strip("()") for t in rest.split()) if w and w not in FTS_OPS]
@@ -214,7 +231,7 @@ def part_re(words, whole_word=True):
     words = [w.strip("*") for w in words if w.strip("*")]
     if not words:
         return None
-    body = r"\s+".join(re.escape(w) for w in words)
+    body = r"\s+".join(re.escape(w) for w in words).replace(GERSHAYIM, f'["{GERSHAYIM}]')
     if not whole_word:
         return re.compile(body, re.I)
     lead = HEB_PREFIX if re.match(f"[{HEB}]", words[0]) else ""
@@ -309,6 +326,13 @@ def fts_query(term):
     וה-DB זורק `no such column`. מחרוזת שכבר מכילה מרכאות עוברת כמו שהיא —
     המשתמש בחר בה תחביר FTS במפורש.
     """
+    term = mark_gershayim(term)
+    if GERSHAYIM in term:
+        tokens = re.findall(r'"[^"]*"|[^\s"]+', term)
+        explicit = any(t in FTS_OPS for t in tokens)
+        # FTS5 אינו מוסיף AND משתמע ליד סוגריים, ולכן הוא נכתב במפורש.
+        return (" " if explicit else " AND ").join(
+            t if t in FTS_OPS else fts_phrase(t.strip('"')) for t in tokens if t.strip('"'))
     if '"' in term:
         return term
     return " ".join(tok if re.fullmatch(r"\w+", tok) else '"' + tok + '"'
@@ -399,7 +423,7 @@ def comms_fts(term, parts):
     """trigram הוא התאמת תת-מחרוזת, ולכן כל חלק נשלח כרצף. תחביר בוליאני עובר כמו שהוא."""
     if re.search(r"\b(OR|NOT|NEAR)\b", term):
         return fts_query(term)
-    return " ".join('"' + " ".join(w.strip("*") for w in p).replace('"', '""') + '"' for p in parts)
+    return " AND ".join(fts_phrase(" ".join(w.strip("*") for w in p)) for p in parts)
 
 
 def downloadable_column(con):
@@ -440,8 +464,9 @@ def search_comms(term, limit, ctx, filters, whole_word):
         # 🛑 trigram אינו מוצא מחרוזת קצרה משלושה תווים — אפס תוצאות, בלי שגיאה.
         # ההודעות קצרות, וסריקה ישירה של כולן מהירה מספיק.
         for p in parts:
-            where.append("m.text like ?")
-            params.append(f"%{' '.join(w.strip('*') for w in p)}%")
+            forms = spellings(" ".join(w.strip("*") for w in p))
+            where.append("(" + " or ".join(["m.text like ?"] * len(forms)) + ")")
+            params += [f"%{form}%" for form in forms]
     if filters.get("channel"):
         chans = sorted({CHANNELS.get(c.strip().lower(), c.strip().lower())
                         for c in filters["channel"].split(",") if c.strip()})

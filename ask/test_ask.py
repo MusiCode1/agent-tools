@@ -99,6 +99,16 @@ class SessionLookupTest(unittest.TestCase):
             self.assertEqual(result.returncode,0,result.stderr)
             self.assertEqual(len(json.loads(result.stdout)['results'][0]['hits']),1,term)
 
+    def test_gershayim_in_session_search(self):
+        with sqlite3.connect(self.home / 'sessions.db') as con:
+            for seq, text in ((5, 'הסכום כולל מע"מ'), (6, 'בלי מע״מ'), (7, 'הסכום הסופי')):
+                con.execute('insert into messages values (?,?,?,?,?,?)', (self.target,'user','test-model',seq,text,seq))
+            con.execute("insert into messages_fts(messages_fts) values('rebuild')")
+        for term, expected in (('מע"מ', 2), ('סכום מע"מ', 1)):
+            result = self.ask(term,'--sessions','--json')
+            self.assertEqual(result.returncode,0,result.stderr)
+            self.assertEqual(len(json.loads(result.stdout)['results'][0]['hits']),expected,term)
+
 
 def load_script(path, name):
     loader = importlib.machinery.SourceFileLoader(name, str(path))
@@ -178,6 +188,22 @@ class CommsSearchTest(unittest.TestCase):
         out, comms = self.search('פגישה')
         self.assertEqual(out['sources'], ['knowledge', 'sessions'])
         self.assertIsNone(comms)
+
+    def test_gershayim_is_part_of_the_word(self):
+        con = comms_index.open_db(str(self.db))
+        comms_index.sync_rows(con, 'wa', 'personal', [
+            ('c2/m1', 'c2', 'דנה', 'דנה', 0, self.T0, 'המחיר כולל מע"מ'),
+            ('c2/m2', 'c2', 'דנה', 'דנה', 0, self.T0 + 60, 'בלי מע״מ זה פחות'),
+            ('c2/m3', 'c2', 'דנה', 'דנה', 0, self.T0 + 120, 'מעט מאוד'),
+        ])
+        con.commit()
+        refs = dict(con.execute("select ext_id, ref from messages where conv_id = 'c2'"))
+        con.close()
+        for term in ('מע"מ', 'מע״מ', '"מע"מ"'):
+            _, comms = self.search(term, '--comms')
+            self.assertEqual({h['ref'] for h in comms['hits']}, {refs['c2/m1'], refs['c2/m2']}, term)
+        _, both = self.search('מחיר מע"מ', '--comms')
+        self.assertEqual([h['ref'] for h in both['hits']], [refs['c2/m1']])
 
     def test_prefixed_forms_found_plural_not(self):
         _, comms = self.search('פגישה', '--comms')
