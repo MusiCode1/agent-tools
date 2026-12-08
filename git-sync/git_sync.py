@@ -544,6 +544,32 @@ class Sync:
         rendered = yaml.safe_dump(header, allow_unicode=True, sort_keys=False).encode().replace(b"\n", eol)
         return target, b"---" + eol + rendered + b"---" + eol + original[match.end():]
 
+    def check_renames(self, base, remote, local_changed, base_tree, remote_tree):
+        """Stop when the remote moved a file that changed here, or the whole folder of a note added here.
+
+        Where such a note belongs now is a person's decision. A move elsewhere is none of its business.
+        """
+        def folders(paths):
+            return {str(parent) for path in paths for parent in PurePosixPath(path).parents if parent.name}
+
+        # A folder that still has files on the remote was not moved, even if some of its files were.
+        vanished = folders(base_tree) - folders(remote_tree)
+        # Generated files are rebuilt after the merge, wherever their neighbours went.
+        added = sorted(p for p in local_changed if p not in base_tree and not generated_path(p))
+        records = iter(names(self.g("diff", "--name-status", "-z", "--find-renames", base, remote)))
+        for change in records:
+            before = next(records)
+            if change[0] not in "RC":
+                continue
+            after = next(records)
+            move = f"{before} → {after}"
+            if before in local_changed or after in local_changed:
+                raise Stop("parallel_rename", path=move)
+            moved = folders([before]) & vanished
+            for note in added:
+                if folders([note]) & moved:
+                    raise Stop("parallel_folder_move", path=move, note=note)
+
     def merge_candidate(self, local, remote, attempt):
         bases = self.g("merge-base", "--all", local, remote).decode().splitlines()
         if len(bases) != 1:
@@ -555,17 +581,7 @@ class Sync:
         self.mine = local_changed
         if any(p not in l for p in local_changed):
             raise Stop("local_deletion_or_rename")
-        # A directory rename can move a newly added local note even without a
-        # textual conflict. This first version leaves such decisions to a person.
-        rename_records = iter(self.g("diff", "--name-status", "-z", "--find-renames", base, remote).split(b"\0"))
-        for change in rename_records:
-            if not change:
-                continue
-            before = next(rename_records)
-            if change[:1] in {b"R", b"C"}:
-                after = next(rename_records)
-                if local_changed:
-                    raise Stop("parallel_rename", path=f"{before.decode()} → {after.decode()}")
+        self.check_renames(base, remote, local_changed, b, r)
         copies, must_preserve = {}, {}
         for name in sorted(local_changed & remote_changed):
             if l.get(name) == r.get(name):
@@ -599,7 +615,9 @@ class Sync:
                 must_preserve[name] = (left, right)
         scratch = self.worktree(f"merge-{attempt}", remote if base == local else local)
         if base not in {local, remote}:
-            merge = self.private_git(scratch, "merge", "--no-commit", "--no-ff", remote, check=False)
+            # check_renames() decides about moved folders; Git must not move a local note by itself.
+            merge = self.private_git(scratch, "-c", "merge.directoryRenames=false",
+                                     "merge", "--no-commit", "--no-ff", remote, check=False)
             if merge.returncode not in {0, 1}:
                 raise Stop("merge_failed")
         unresolved = set(names(self.private_git(scratch, "diff", "--name-only", "--diff-filter=U", "-z")))

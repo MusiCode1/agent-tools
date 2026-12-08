@@ -470,14 +470,74 @@ class SyncTest(unittest.TestCase):
         self.assertEqual(oid(self.remote, "main"), remote)
         self.assertTrue(attributes.exists())
 
-    def test_remote_rename_with_local_edit_stops(self):
-        self.write(self.a, "library/one.md", note("local\n"))
-        self.g(self.b, "mv", "--", "library/two.md", "library/renamed.md")
-        self.g(self.b, "commit", "-m", "rename fixture")
+    def add_shared(self, *paths):
+        for path in paths:
+            self.write(self.a, path, note(f"shared text of {path}\n" * 5))
+        self.commit(self.a, list(paths))
+        self.g(self.a, "push", "origin", "main")
+
+    def remote_move(self, *moves):
+        self.g(self.b, "pull", "--ff-only")
+        for before, after in moves:
+            (self.b / after).parent.mkdir(parents=True, exist_ok=True)
+            self.g(self.b, "mv", "--", before, after)
+        self.g(self.b, "commit", "-m", "move fixture")
         self.g(self.b, "push", "origin", "main")
+
+    def test_unrelated_remote_rename_does_not_stop_a_local_edit(self):
+        self.write(self.a, "library/one.md", note("local\n"))
+        self.remote_move(("library/two.md", "library/renamed.md"))
+        self.assertEqual(self.sync()["status"], "synced")
+        self.assertEqual(self.g(self.remote, "show", "main:library/one.md"), note("local\n"))
+        self.assertFalse((self.a / "library/two.md").exists())
+        self.assertEqual((self.a / "library/renamed.md").read_bytes(), self.files["library/two.md"])
+
+    def test_remote_rename_of_a_locally_edited_note_stops(self):
+        self.write(self.a, "library/two.md", note("local edit of the moved note\n"))
+        self.remote_move(("library/two.md", "library/renamed.md"))
+        remote = oid(self.remote, "main")
         result = self.stops("parallel_rename")
         self.assertIn("library/two.md → library/renamed.md", explain.failure(result))
-        self.assertTrue((self.a / "library/two.md").exists())
+        self.assertTrue(result["saved_locally"])
+        self.assertEqual(oid(self.remote, "main"), remote)
+        self.assertEqual((self.a / "library/two.md").read_bytes(), note("local edit of the moved note\n"))
+
+    def test_remote_rename_onto_a_locally_added_note_stops(self):
+        self.write(self.a, "library/new.md", note("mine\n"))
+        self.remote_move(("library/two.md", "library/new.md"))
+        self.stops("parallel_rename")
+        self.assertEqual((self.a / "library/new.md").read_bytes(), note("mine\n"))
+
+    def test_new_note_in_a_folder_the_remote_moved_stops(self):
+        self.add_shared("library/old/sub/a.md", "library/old/sub/b.md")
+        # The second one is not next to a moved file, but its folder is gone as well.
+        for path in ("library/old/sub/mine.md", "library/old/mine.md"):
+            self.write(self.a, path, note("mine\n"))
+        self.remote_move(("library/old/sub/a.md", "library/new/sub/a.md"),
+                         ("library/old/sub/b.md", "library/new/sub/b.md"))
+        remote = oid(self.remote, "main")
+        result = self.stops("parallel_folder_move")
+        self.assertIn("library/old/mine.md", explain.failure(result))
+        self.assertEqual(oid(self.remote, "main"), remote)
+        for path in ("library/old/sub/mine.md", "library/old/mine.md"):
+            self.assertEqual((self.a / path).read_bytes(), note("mine\n"))
+
+    def test_new_note_stays_put_when_only_some_files_left_its_folder(self):
+        self.add_shared("library/project/a.md", "library/project/b.md", "library/project/c.md")
+        self.write(self.a, "library/project/mine.md", note("mine\n"))
+        self.remote_move(("library/project/a.md", "library/archive/a.md"),
+                         ("library/project/b.md", "library/archive/b.md"))
+        self.assertEqual(self.sync()["status"], "synced")
+        self.assertEqual(self.g(self.remote, "show", "main:library/project/mine.md"), note("mine\n"))
+        self.assertEqual(self.g(self.remote, "ls-tree", "--name-only", "main", "library/archive/"),
+                         b"library/archive/a.md\nlibrary/archive/b.md\n")
+
+    def test_generated_files_next_to_a_remote_rename_do_not_stop(self):
+        self.write(self.a, "wiki/devices/new/new.md", note(OPENING, audience=["human", "agents"]))
+        self.write(self.a, "wiki/home.md", note("[New](devices/new/new.md)\n", audience=["human", "agents"]))
+        self.remote_move(("agents/rules/example.md", "agents/rules/moved/example.md"))
+        self.assertEqual(self.sync()["status"], "synced")
+        self.command_gate(self.a, "pre-commit")
 
     def test_invalid_metadata_does_not_stage_or_commit(self):
         self.write(self.a, "library/one.md", b"missing metadata\n")

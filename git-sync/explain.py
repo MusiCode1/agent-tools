@@ -42,7 +42,8 @@ REASONS = {
     "unexpected_staging": "התוכן שהוכן לקומיט שונה ממה שנבדק. להריץ שוב.",
     "unexpected_commit": "הקומיט יצא שונה ממה שנבדק. ייתכן ש־hook שינה אותו.",
     # Merging.
-    "parallel_rename": "בשרת הועבר קובץ, ויש גם שינויים מקומיים: {path}\n" + MANUAL,
+    "parallel_rename": "קובץ ששינית כאן הועבר בשרת למקום אחר:\n{path}\n" + MANUAL,
+    "parallel_folder_move": "התיקייה של פתק חדש שלך הועברה בשרת.\nהפתק: {note}\nההעברה: {path}\n" + MANUAL,
     "local_deletion_or_rename": "קומיט מקומי מחק או העביר קובץ. " + MANUAL,
     "structural_conflict": "הקובץ השתנה גם כאן וגם בשרת, ואי אפשר לשלב לבד: {path}\n" + MANUAL,
     "protected_parallel_edit": "קובץ שאינו פתק השתנה גם כאן וגם בשרת: {path}\n" + MANUAL,
