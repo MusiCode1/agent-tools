@@ -6,7 +6,7 @@
 #   git-sync install <profile.json> [--replace]   install a profile from its repository
 #
 # The profile is $GIT_SYNC_CONFIG, or --config PATH, or
-# ~/.config/knowledge-git-sync/profile.json. Extra flags pass through (--quiet).
+# ~/.config/knowledge-git-sync/profile.json. Extra flags pass through (--quiet, --json).
 # notes mode: running `sync` by hand is the statement that no editor is writing.
 set -euo pipefail
 

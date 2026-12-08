@@ -13,6 +13,7 @@ import unittest
 
 import yaml
 
+import explain
 from git_sync import Config, Sync, Stop, FRONTMATTER, execute, git, oid, subsequence
 
 
@@ -105,7 +106,8 @@ class SyncTest(unittest.TestCase):
     def sync(self, cls=Sync):
         return cls(self.config).sync(editor_paused=True)
 
-    def fail(self, reason, cls=Sync):
+    # Not named `fail`: unittest calls self.fail() itself when an assertion fails.
+    def stops(self, reason, cls=Sync):
         with self.assertRaises(Stop) as caught:
             self.sync(cls)
         self.assertEqual(caught.exception.result["reason"], reason, caught.exception.result)
@@ -128,6 +130,22 @@ class SyncTest(unittest.TestCase):
         self.assertEqual(self.sync()["head"], remote)
         self.assertEqual(self.sync()["head"], remote)
         self.assertEqual(oid(self.remote, "main"), remote)
+
+    def test_nothing_to_sync_ends_after_the_fetch(self):
+        import io
+        self.config = dataclasses.replace(self.config, validator=str(self.base / "validator.py"))
+        (self.base / "validator.py").write_text("raise SystemExit('must not run')\n")
+        sync = Sync(self.config)
+        sync.progress = io.StringIO()
+        result = sync.sync(editor_paused=True)
+        self.assertEqual((result["status"], result["head"], result["pushed_commits"]), ("synced", self.initial, 0))
+        self.assertFalse(list(sync.run_dir.glob("merge-*")))
+        self.assertNotIn("משלב", sync.progress.getvalue())
+        # A commit that was not pushed yet is still checked before it goes out.
+        self.write(self.a, "library/one.md", note("committed by hand\n"))
+        self.commit(self.a, ["library/one.md"])
+        self.stops("validation_failed")
+        self.assertEqual(oid(self.remote, "main"), self.initial)
 
     def test_disjoint_additions_merge(self):
         original = self.files["library/one.md"]
@@ -209,7 +227,7 @@ class SyncTest(unittest.TestCase):
         name, _ = Sync(self.config).conflict_copy("library/one.md", local, left.decode().strip(), right.decode().strip())
         collision = self.write(self.a, name, note("existing different content\n"))
         before = oid(self.remote, "main")
-        self.fail("conflict_copy_collision")
+        self.stops("conflict_copy_collision")
         self.assertEqual(collision.read_bytes(), note("existing different content\n"))
         self.assertEqual(oid(self.remote, "main"), before)
 
@@ -231,7 +249,7 @@ class SyncTest(unittest.TestCase):
         self.g(self.a, "add", "--", "library/one.md")
         self.write(self.a, "library/one.md", note("worktree unique\n"))
         index = Sync(self.config).index_bytes()
-        self.fail("staged_changes")
+        self.stops("staged_changes")
         self.assertEqual(Sync(self.config).index_bytes(), index)
         self.assertEqual(self.g(self.a, "show", ":library/one.md"), note("index unique\n"))
         self.assertEqual((self.a / "library/one.md").read_bytes(), note("worktree unique\n"))
@@ -240,22 +258,22 @@ class SyncTest(unittest.TestCase):
         for filename in ("index.lock", "MERGE_HEAD", "CHERRY_PICK_HEAD"):
             path = self.a / ".git" / filename
             path.write_bytes(b"owned elsewhere")
-            self.fail("git_operation_in_progress")
+            self.stops("git_operation_in_progress")
             self.assertEqual(path.read_bytes(), b"owned elsewhere")
             path.unlink()
 
     def test_protected_dirty_file_and_local_delete_stop(self):
         self.write(self.a, "tool.py", b"another agent\n")
-        self.fail("protected_local_change")
+        self.stops("protected_local_change")
         self.write(self.a, "tool.py", self.files["tool.py"])
         (self.a / "library/one.md").unlink()
-        self.fail("unsupported_local_change")
+        self.stops("unsupported_local_change")
         self.assertEqual(oid(self.a), self.initial)
 
     def test_committed_local_delete_and_modify_delete_conflict_stop(self):
         (self.a / "library/two.md").unlink()
         self.commit(self.a, ["library/two.md"])
-        self.fail("local_deletion_or_rename")
+        self.stops("local_deletion_or_rename")
         self.assertEqual(oid(self.remote, "main"), self.initial)
 
     def test_modify_delete_conflict_stops_after_local_commit(self):
@@ -264,24 +282,24 @@ class SyncTest(unittest.TestCase):
         self.commit(self.b, ["library/one.md"])
         self.g(self.b, "push", "origin", "main")
         remote = oid(self.remote, "main")
-        self.fail("structural_conflict")
+        self.stops("structural_conflict")
         self.assertEqual(self.g(self.a, "show", "HEAD:library/one.md"), note("local edit\n"))
         self.assertEqual(oid(self.remote, "main"), remote)
 
     def test_symlink_and_binary_notes_stop(self):
         (self.a / "library/one.md").unlink()
         (self.a / "library/one.md").symlink_to(self.base / "outside")
-        self.fail("unsupported_local_change")
+        self.stops("unsupported_local_change")
         (self.a / "library/one.md").unlink()
         self.write(self.a, "library/one.md", b"binary\x00data")
-        self.fail("binary_note")
+        self.stops("binary_note")
         self.assertEqual(oid(self.a), self.initial)
 
     def test_offline_local_commit_then_reconnect(self):
         self.write(self.a, "library/one.md", note("offline edit\n"))
         offline = self.remote.with_name("temporarily-offline.git")
         self.remote.rename(offline)
-        self.fail("fetch_failed")
+        self.stops("fetch_failed")
         local = oid(self.a)
         self.assertNotEqual(local, self.initial)
         self.assertEqual(self.g(self.a, "show", "HEAD:library/one.md"), note("offline edit\n"))
@@ -308,7 +326,7 @@ class SyncTest(unittest.TestCase):
             with self.assertRaises(Stop) as caught:
                 Sync(self.config).inspect()
             self.assertEqual(caught.exception.result["reason"], "missing_git_identity")
-            self.fail("missing_git_identity")
+            self.stops("missing_git_identity")
             self.assertEqual(self.g(self.a, "diff", "--cached", "--name-only"), b"")
             self.assertEqual(oid(self.a), self.initial)
         finally:
@@ -364,7 +382,7 @@ class SyncTest(unittest.TestCase):
             Sync(self.config).sync()
         self.assertEqual(caught.exception.result["reason"], "exclusive_paused_editor_required")
         self.g(self.a, "config", "remote.origin.pushurl", str(self.base / "wrong.git"))
-        self.fail("remote_identity_changed")
+        self.stops("remote_identity_changed")
         self.assertEqual(oid(self.a), self.initial)
 
     def test_concurrent_edit_before_apply_preserved(self):
@@ -375,7 +393,7 @@ class SyncTest(unittest.TestCase):
                 super().checkpoint(phase, **values)
                 if phase == "before_apply":
                     fixture.write(fixture.a, "library/one.md", note("new live edit\n"))
-        self.fail("worktree_changed", Writer)
+        self.stops("worktree_changed", Writer)
         self.assertEqual((self.a / "library/one.md").read_bytes(), note("new live edit\n"))
         self.assertEqual(oid(self.a), self.initial)
 
@@ -388,7 +406,7 @@ class SyncTest(unittest.TestCase):
                 if phase == "before_stage":
                     fixture.write(fixture.a, "tool.py", b"other actor\n")
                     fixture.g(fixture.a, "add", "--", "tool.py")
-        self.fail("worktree_changed", Writer)
+        self.stops("worktree_changed", Writer)
         self.assertEqual(self.g(self.a, "show", ":tool.py"), b"other actor\n")
         self.assertEqual(oid(self.a), self.initial)
 
@@ -411,7 +429,7 @@ class SyncTest(unittest.TestCase):
         hook.write_text("#!/bin/sh\nexit 1\n")
         hook.chmod(0o700)
         self.write(self.a, "library/one.md", note("kept after hook failure\n"))
-        self.fail("git_failed")
+        self.stops("git_failed")
         self.assertEqual(oid(self.remote, "main"), self.initial)
         self.assertEqual(self.g(self.a, "show", ":library/one.md"), note("kept after hook failure\n"))
 
@@ -448,7 +466,7 @@ class SyncTest(unittest.TestCase):
         self.write(self.a, "library/one.md", original.replace(b"two\n", b"two\nleft\n"))
         self.remote_change("library/one.md", original.replace(b"eight\n", b"eight\nright\n"))
         remote = oid(self.remote, "main")
-        self.fail("merge_did_not_preserve_content")
+        self.stops("merge_did_not_preserve_content")
         self.assertEqual(oid(self.remote, "main"), remote)
         self.assertTrue(attributes.exists())
 
@@ -457,15 +475,137 @@ class SyncTest(unittest.TestCase):
         self.g(self.b, "mv", "--", "library/two.md", "library/renamed.md")
         self.g(self.b, "commit", "-m", "rename fixture")
         self.g(self.b, "push", "origin", "main")
-        self.fail("parallel_rename")
+        result = self.stops("parallel_rename")
+        self.assertIn("library/two.md → library/renamed.md", explain.failure(result))
         self.assertTrue((self.a / "library/two.md").exists())
 
     def test_invalid_metadata_does_not_stage_or_commit(self):
         self.write(self.a, "library/one.md", b"missing metadata\n")
         index = Sync(self.config).index_bytes()
-        self.fail("validation_failed")
+        self.stops("validation_failed")
         self.assertEqual(Sync(self.config).index_bytes(), index)
         self.assertEqual(oid(self.a), self.initial)
+
+    def break_base(self, path="agents/rules/example.md", content=b"no header\n"):
+        """A file that this device did not touch, already broken in the history both sides share."""
+        self.write(self.a, path, content)
+        self.commit(self.a, [path])
+        self.g(self.a, "push", "origin", "main")
+        self.initial = oid(self.a)
+
+    def test_own_invalid_note_is_described_and_nothing_is_saved(self):
+        self.write(self.a, "library/רשימה חדשה.md", b"no header\n")
+        result = self.stops("validation_failed")
+        self.assertEqual([(p["code"], p["path"], p["mine"]) for p in result["problems"]],
+                         [("missing_header", "library/רשימה חדשה.md", True)])
+        self.assertFalse(result["saved_locally"])
+        self.assertEqual(oid(self.a), self.initial)
+        text = explain.failure(result)
+        for part in ["קובץ אחד לא עבר בדיקה", "פתק שלך", 'title: "רשימה חדשה"', "audience: [human]", "לא נדחף כלום"]:
+            self.assertIn(part, text)
+
+    def test_old_problem_fixed_on_remote_does_not_block_local_notes(self):
+        """The base is broken and the fix is on the remote: it must be possible to reach it."""
+        self.break_base()
+        self.g(self.b, "pull", "--ff-only")
+        fixed = self.remote_change("agents/rules/example.md", note("fixed\n", audience=["agents"]))
+        self.write(self.a, "library/one.md", note("my edit\n"))
+        self.assertEqual(self.sync()["status"], "synced")
+        self.assertEqual(self.g(self.remote, "show", "main:library/one.md"), note("my edit\n"))
+        self.assertIn(fixed, self.g(self.remote, "log", "--format=%H", "main").decode())
+        self.command_gate(self.a, "pre-commit")
+
+    def test_old_problem_in_an_indexed_wiki_page_does_not_block_either(self):
+        """Here the index build fails before the content check does."""
+        page = note(OPENING, audience=["human", "agents"])
+        self.write(self.a, "wiki/devices/new/new.md", page)
+        self.write(self.a, "wiki/home.md", note("[New](devices/new/new.md)\n", audience=["human", "agents"]))
+        self.assertEqual(self.sync()["status"], "synced")
+        self.break_base("wiki/devices/new/new.md", page.replace(b"- agents\n", b""))
+        self.remote_change("wiki/devices/new/new.md", page)
+        self.write(self.a, "library/one.md", note("my edit\n"))
+        self.assertEqual(self.sync()["status"], "synced")
+
+    def test_old_problem_not_fixed_yet_keeps_the_note_locally_and_blocks_the_push(self):
+        self.break_base()
+        self.write(self.a, "library/one.md", note("my edit\n"))
+        os.environ["KNOWLEDGE_DEFER_UNCHANGED"] = "1"    # inherited by accident; must not reach the push
+        self.addCleanup(os.environ.pop, "KNOWLEDGE_DEFER_UNCHANGED", None)
+        result = self.stops("validation_failed")
+        self.assertEqual([(p["path"], p["mine"]) for p in result["problems"]], [("agents/rules/example.md", False)])
+        self.assertTrue(result["saved_locally"])
+        self.assertEqual(oid(self.remote, "main"), self.initial)
+        self.assertEqual(self.g(self.a, "show", "HEAD:library/one.md"), note("my edit\n"))
+        text = explain.failure(result)
+        for part in ["לא מהשינויים שלך", "נשמרו במכשיר הזה", "אין לך מה לתקן"]:
+            self.assertIn(part, text)
+        # Once it is fixed on the remote, the same note goes out.
+        self.g(self.b, "pull", "--ff-only")
+        self.remote_change("agents/rules/example.md", note("fixed\n", audience=["agents"]))
+        self.assertEqual(self.sync()["status"], "synced")
+        self.assertEqual(self.g(self.remote, "show", "main:library/one.md"), note("my edit\n"))
+
+    def test_generated_file_missing_from_the_base_is_added(self):
+        self.break_base()
+        self.break_base("agents/rules/machines/testbox/rules/one.md",
+                        note("rule\n", audience=["agents"], scope=["machine:testbox"]))
+        self.remote_change("agents/rules/example.md", note("fixed\n", audience=["agents"]))
+        self.write(self.a, "library/one.md", note("my edit\n"))
+        self.assertEqual(self.sync()["status"], "synced")
+        self.assertIn(b"generated: true", self.g(self.remote, "show", "main:agents/rules/machines/testbox/AGENTS.md"))
+        self.command_gate(self.a, "pre-commit")
+
+    def test_own_problem_blocks_even_next_to_an_old_one(self):
+        self.break_base()
+        self.write(self.a, "library/one.md", b"mine is broken too\n")
+        result = self.stops("validation_failed")
+        self.assertEqual({p["path"]: p["mine"] for p in result["problems"]},
+                         {"agents/rules/example.md": False, "library/one.md": True})
+        self.assertEqual(oid(self.a), self.initial)
+
+    def test_old_problem_passes_the_repository_hook_too(self):
+        self.break_base()
+        self.remote_change("agents/rules/example.md", note("fixed\n", audience=["agents"]))
+        hook = self.base / "phone-hooks/pre-commit"
+        hook.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(VALIDATOR))} '
+                        'pre-commit --root "$(git rev-parse --show-toplevel)"\n')
+        hook.chmod(0o700)
+        self.write(self.a, "library/one.md", note("my edit\n"))
+        self.assertEqual(self.sync()["status"], "synced")
+
+    def test_validator_that_describes_nothing_has_its_output_shown(self):
+        old = self.base / "old_validator.py"
+        old.write_text("import sys\nif sys.argv[1] == 'pre-commit':\n    sys.exit('plain text complaint {x}')\n")
+        self.config = dataclasses.replace(self.config, validator=str(old))
+        self.write(self.a, "library/one.md", note("edit\n"))
+        result = self.stops("validation_failed")
+        self.assertEqual(result["problems"], [])
+        self.assertIn("plain text complaint {x}", explain.failure(result))
+
+    def test_cli_explains_to_a_person_and_keeps_json_for_scripts(self):
+        self.write(self.a, "library/one.md", b"no header\n")
+        cfg = self.base / "profile.json"
+        cfg.write_text(json.dumps({k: (str(v) if isinstance(v, Path) else v)
+                                   for k, v in dataclasses.asdict(self.config).items()}))
+        command = [sys.executable, str(SCRIPT), "sync", "--config", str(cfg), "--editor-paused"]
+        run = subprocess.run(command, capture_output=True, text=True, timeout=120)
+        self.assertEqual(run.returncode, 2)
+        self.assertEqual(json.loads(run.stdout)["reason"], "validation_failed")
+        self.assertIn("[missing_header]  library/one.md", run.stderr)
+        # At a terminal only the explanation is shown.
+        outer, inner = os.openpty()
+        run = subprocess.run(command, stdout=inner, stderr=inner, timeout=120)
+        os.close(inner)
+        shown = b""
+        try:
+            while chunk := os.read(outer, 65536):
+                shown += chunk
+        except OSError:
+            pass                      # Linux reports the closed terminal as EIO
+        os.close(outer)
+        self.assertEqual(run.returncode, 2)
+        self.assertIn("[missing_header]  library/one.md", shown.decode())
+        self.assertNotIn('"status"', shown.decode())
 
     def test_new_note_index_and_generated_outputs(self):
         self.write(self.a, "wiki/devices/new/new.md", note(OPENING + "entity\n", audience=["human", "agents"]))
@@ -477,19 +617,19 @@ class SyncTest(unittest.TestCase):
 
     def test_extra_root_note_requires_explicit_selection(self):
         self.write(self.a, "-root.md", note("explicit\n"))
-        self.fail("protected_local_change")
+        self.stops("protected_local_change")
         self.config = dataclasses.replace(self.config, extra_notes=("-root.md",))
         self.assertEqual(self.sync()["status"], "synced")
 
     def test_second_sync_cannot_take_live_lock(self):
         first = Sync(self.config)
         with first.lock():
-            self.fail("sync_already_running")
+            self.stops("sync_already_running")
 
     def test_remote_dirty_settings_collision_preserved(self):
         self.write(self.a, ".obsidian/app.json", b'{"local":true}\n')
         self.remote_change(".obsidian/app.json", b'{"remote":true}\n')
-        self.fail("git_failed")
+        self.stops("git_failed")
         self.assertEqual((self.a / ".obsidian/app.json").read_bytes(), b'{"local":true}\n')
         self.assertEqual(oid(self.a), self.initial)
 
@@ -498,7 +638,7 @@ class SyncTest(unittest.TestCase):
         hook.write_text("#!/bin/sh\nexit 1\n")
         hook.chmod(0o700)
         self.write(self.a, "library/one.md", note("pending push\n"))
-        self.fail("push_not_accepted")
+        self.stops("push_not_accepted")
         self.assertNotEqual(oid(self.a), self.initial)
         self.assertEqual(oid(self.remote, "main"), self.initial)
         hook.unlink()
@@ -513,7 +653,7 @@ class SyncTest(unittest.TestCase):
         self.write(self.a, path, private)
         self.assertEqual(self.g(self.a, "status", "--porcelain"), b"")
         remote = self.remote_change(path, note("new remote note\n"))
-        self.fail("git_failed")
+        self.stops("git_failed")
         self.assertEqual((self.a / path).read_bytes(), private)
         self.assertEqual(oid(self.a), self.initial)
         self.assertEqual(oid(self.remote, "main"), remote)

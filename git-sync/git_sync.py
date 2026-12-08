@@ -33,10 +33,16 @@ import uuid
 
 import yaml
 
+import explain
+
 
 # notes mode: the knowledge repository's own validator and layout contract.
 DEFAULT_VALIDATOR = "agents/infra/scripts/knowledge_tools.py"
 CONTRACT = "agents/infra/config/knowledge-layout.json"
+# The validator writes the problems it found to this file, as a JSON list, and with DEFER=1 it only
+# warns about files that did not change. A validator that does not know them simply ignores them.
+PROBLEMS_ENV = "KNOWLEDGE_PROBLEMS_FILE"
+DEFER_ENV = "KNOWLEDGE_DEFER_UNCHANGED"
 MODES = ("notes", "mirror", "append")
 OPERATIONS = ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "REBASE_HEAD",
               "rebase-merge", "rebase-apply", "sequencer", "BISECT_LOG", "index.lock")
@@ -50,11 +56,13 @@ class Stop(Exception):
         super().__init__(reason)
 
 
-def execute(argv, *, cwd=None, data=None, timeout=45):
+def execute(argv, *, cwd=None, data=None, timeout=45, extra_env=None):
     # Do not inherit a caller's alternate index, worktree or command-scope Git
     # configuration. Authentication helpers still receive their normal tokens.
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    env.update(GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0", LC_ALL="C.UTF-8")
+    # A caller's DEFER must not weaken the full check before a push.
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith("GIT_") and k not in {PROBLEMS_ENV, DEFER_ENV}}
+    env.update(GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0", LC_ALL="C.UTF-8", **(extra_env or {}))
     process = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.PIPE,
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                start_new_session=True)
@@ -73,10 +81,10 @@ def execute(argv, *, cwd=None, data=None, timeout=45):
     return subprocess.CompletedProcess(argv, process.returncode, out, err)
 
 
-def git(root, *args, check=True, data=None, timeout=45, native_symlinks=False):
+def git(root, *args, check=True, data=None, timeout=45, native_symlinks=False, extra_env=None):
     options = ["-c", "core.symlinks=true"] if native_symlinks else []
     result = execute(["git", "--literal-pathspecs", *options, "-C", str(root), *args],
-                     data=data, timeout=timeout)
+                     data=data, timeout=timeout, extra_env=extra_env)
     if check and result.returncode:
         # Raw stderr may contain remote credentials or user content.
         raise Stop("git_failed", command=args[0], returncode=result.returncode)
@@ -240,6 +248,8 @@ class Sync:
         self.run_dir = None
         self.record = {}
         self.copies = set()
+        self.mine = set()             # paths changed on this device, to tell whose a content problem is
+        self.deferred = set()
         self.progress = None          # a text stream for human progress lines (stderr), or None
         self.started = time.monotonic()
 
@@ -381,13 +391,44 @@ class Sync:
         self.checkpoint("worktree_created", worktree=str(path))
         return path
 
-    def validate(self, path, command="pre-commit"):
-        result = execute([sys.executable, str(self.validator), command, "--root", str(path)],
-                         timeout=self.c.command_timeout)
+    def run_validator(self, path, command, *args, defer=False):
+        """Run the repository's validator; return its result and the problems it described.
+
+        defer: a problem in a file that did not change here only warns. The fix may already be on the
+        remote, and stopping before the fetch would keep it from ever arriving. The merged result is
+        always checked in full before it is applied and pushed.
+        """
+        report = self.run_dir / "problems.json"
+        report.unlink(missing_ok=True)
+        result = execute([sys.executable, str(self.validator), command, "--root", str(path), *args],
+                         timeout=self.c.command_timeout,
+                         extra_env={PROBLEMS_ENV: str(report), **({DEFER_ENV: "1"} if defer else {})})
+        try:
+            found = [dict(x) for x in json.loads(report.read_text(encoding="utf-8"))]
+        except (OSError, ValueError, TypeError):
+            found = []                # no problems, or a validator that does not describe them
+        problems = []
+        for problem in found:
+            name = problem.get("path") or ""
+            problems.append({**{k: str(problem.get(k) or "") for k in ("code", "path", "message", "fix")},
+                             "mine": name in self.mine if name else None})
+        if result.returncode == 0:
+            for name in sorted({p["path"] for p in problems} - self.deferred):
+                self.deferred.add(name)
+                self.say(f"בעיה בקובץ שלא שינית, אולי כבר תוקנה בשרת: {name}")
+        return result, problems
+
+    def rejected(self, reason, result, problems, evidence, **details):
+        output = result.stdout + result.stderr
+        atomic_write(self.run_dir / evidence, output)
+        if not problems:              # nothing structured to explain: show what the validator said
+            details["output"] = output.decode("utf-8", "replace").strip()[-2000:]
+        return Stop(reason, problems=problems, evidence=str(self.run_dir / evidence), **details)
+
+    def validate(self, path, command="pre-commit", defer=False):
+        result, problems = self.run_validator(path, command, defer=defer)
         if result.returncode:
-            atomic_write(self.run_dir / "validation-error.txt", result.stdout + result.stderr)
-            raise Stop("validation_failed", command=command,
-                       evidence=str(self.run_dir / "validation-error.txt"))
+            raise self.rejected("validation_failed", result, problems, "validation-error.txt", command=command)
 
     def stage(self, path, paths):
         # A literal NUL-delimited enumeration, never a directory, glob or -A.
@@ -396,7 +437,7 @@ class Sync:
                 data=b"\0".join(x.encode() for x in sorted(paths)) + b"\0",
                 timeout=self.c.command_timeout, native_symlinks=path != self.root)
 
-    def generated(self, path):
+    def generated(self, path, defer=False):
         layout = json.loads(safe_file(path, CONTRACT).read_text())
         outputs = [layout["outputs"]["entities"], layout["outputs"]["workflows"]]
         if (outputs != ["agents/infra/generated/wiki-entities.md", "agents/procedures/INDEX.md"]
@@ -410,18 +451,16 @@ class Sync:
                 raise Stop("generation_contract_changed")
             outputs.append(extra)
         for command in ("wiki-index", "workflows-index"):
-            self.validate(path, command)
+            self.validate(path, command, defer)
         machines = safe_file(path, layout["roots"]["machine_rules"])
         if machines.is_dir():
             for folder in sorted(machines.iterdir()):
                 if folder.is_symlink() or not (folder / "rules").is_dir():
                     continue
-                result = execute([sys.executable, str(self.validator), "build-agents", "--root", str(path),
-                                  "--machine", folder.name], timeout=self.c.command_timeout)
+                result, problems = self.run_validator(path, "build-agents", "--machine", folder.name, defer=defer)
                 if result.returncode:
-                    evidence = self.run_dir / "generation-error.txt"
-                    atomic_write(evidence, result.stdout + result.stderr)
-                    raise Stop("generated_output_failed", machine=folder.name, evidence=str(evidence))
+                    raise self.rejected("generated_output_failed", result, problems, "generation-error.txt",
+                                        machine=folder.name)
                 outputs.append(str((folder / "AGENTS.md").relative_to(path)))
         return outputs
 
@@ -430,6 +469,7 @@ class Sync:
         head = inspection["head"]
         if not selected:
             return head
+        self.mine = set(selected)
         scratch = self.worktree("prepare", head)
         for name in selected:
             source = safe_file(self.root, name)
@@ -441,13 +481,16 @@ class Sync:
             data.decode("utf-8")
             atomic_write(self.run_dir / "originals" / hashlib.sha256(name.encode()).hexdigest(), data)
             atomic_write(safe_file(scratch, name), data)
-        outputs = self.generated(scratch)
+        outputs = self.generated(scratch, defer=True)
         changed = set(names(self.private_git(scratch, "diff", "--name-only", "-z"))) | set(selected)
+        # A generated file that the base lacks altogether is untracked, so diff does not list it.
+        changed |= set(outputs) & set(names(self.private_git(scratch, "ls-files", "--others",
+                                                             "--exclude-standard", "-z")))
         if changed - set(outputs) - set(selected):
             raise Stop("unexpected_generated_change")
         self.stage(scratch, changed)
         self.say("בודק את תוכן הפתקים (pre-commit)…")
-        self.validate(scratch)
+        self.validate(scratch, defer=True)
         expected_tree = oid(scratch, self.private_git(scratch, "write-tree").decode().strip())
         self.checkpoint("before_stage", selected=selected, staged_paths=sorted(changed))
         self.guard(head, files, index)
@@ -463,8 +506,9 @@ class Sync:
         self.guard(head, expected_files)
         if self.g("write-tree").decode().strip() != expected_tree:
             raise Stop("unexpected_staging")
-        self.validate(self.root)
-        self.g("commit", "-m", self.c.commit_message)
+        self.validate(self.root, defer=True)
+        # The repository's own pre-commit hook usually runs the same validator.
+        self.g("commit", "-m", self.c.commit_message, extra_env={DEFER_ENV: "1"})
         current = oid(self.root)
         if oid(self.root, "HEAD^{tree}") != expected_tree or oid(self.root, "HEAD^") != head:
             raise Stop("unexpected_commit")
@@ -508,6 +552,7 @@ class Sync:
         b, l, r = (tree(self.root, x) for x in (base, local, remote))
         local_changed = {p for p in set(b) | set(l) if b.get(p) != l.get(p)}
         remote_changed = {p for p in set(b) | set(r) if b.get(p) != r.get(p)}
+        self.mine = local_changed
         if any(p not in l for p in local_changed):
             raise Stop("local_deletion_or_rename")
         # A directory rename can move a newly added local note even without a
@@ -516,11 +561,11 @@ class Sync:
         for change in rename_records:
             if not change:
                 continue
-            next(rename_records)
+            before = next(rename_records)
             if change[:1] in {b"R", b"C"}:
-                next(rename_records)
+                after = next(rename_records)
                 if local_changed:
-                    raise Stop("parallel_rename")
+                    raise Stop("parallel_rename", path=f"{before.decode()} → {after.decode()}")
         copies, must_preserve = {}, {}
         for name in sorted(local_changed & remote_changed):
             if l.get(name) == r.get(name):
@@ -628,6 +673,13 @@ class Sync:
                     files, index = self.fingerprint(), self.index_bytes()
                     local = oid(self.root)
                     remote = self.fetch(attempt)
+                    if local == remote:
+                        # Nothing to merge, check or push: this is already the server's own state.
+                        self.checkpoint("up_to_date", head=local)
+                        self.say("הסתיים")
+                        pending = oid(self.root) != local or self.fingerprint() != files
+                        return {"status": "local_changes_pending" if pending else "synced", "head": local, "copies": sorted(self.copies),
+                                "pushed_commits": 0, "recovery": str(self.run_dir)}
                     self.say("משלב ובודק בעותק פרטי…")
                     scratch, candidate = self.merge_candidate(local, remote, attempt)
                     self.checkpoint("before_apply", candidate=candidate)
@@ -669,6 +721,7 @@ class Sync:
                                 reason=exc.result["reason"] if isinstance(exc, Stop) else type(exc).__name__)
                 if isinstance(exc, Stop):
                     exc.result["recovery"] = str(self.run_dir)
+                    exc.result["saved_locally"] = "local" in self.record
                 raise
 
 
@@ -830,8 +883,21 @@ def main(argv=None):
     parser.add_argument("command", choices=["status", "plan", "sync"])
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--editor-paused", action="store_true", help="notes mode: you state that no editor is writing")
-    parser.add_argument("--quiet", action="store_true", help="no progress lines on stderr")
+    parser.add_argument("--quiet", action="store_true", help="JSON only, nothing on stderr")
+    parser.add_argument("--json", action="store_true", help="print the JSON line in a terminal as well")
     args = parser.parse_args(argv)
+    # A person at a terminal reads the explanation; the JSON line is for scripts.
+    terminal = args.command == "sync" and not args.quiet and sys.stdout.isatty()
+
+    def finish(result, code, detail=""):
+        if code and not args.quiet:
+            print("\n" + explain.failure(result, detail), file=sys.stderr, flush=True)
+        elif terminal:
+            print(explain.success(result), file=sys.stderr, flush=True)
+        if args.json or not terminal:
+            print(json.dumps(result, ensure_ascii=True))
+        return code
+
     try:
         config = Config.load(args.config)
         runner = {"notes": Sync, "mirror": Mirror, "append": Append}.get(config.mode, Sync)(config)
@@ -846,17 +912,15 @@ def main(argv=None):
                        ["take_pending", "fetch", "append_in_private_worktree", "commit", "push"])
         if args.command == "plan":
             result["actions"] = actions
-        print(json.dumps(result, ensure_ascii=True))
-        return 0
+        return finish(result, 0)
     except Stop as exc:
-        print(json.dumps(exc.result, ensure_ascii=True))
-        return 3 if exc.result["status"] in {"busy", "waiting_remote"} else 2
+        return finish(exc.result, 3 if exc.result["status"] in {"busy", "waiting_remote"} else 2)
     except (OSError, ValueError, TypeError, KeyError, yaml.YAMLError) as exc:
-        print(json.dumps({"status": "needs_attention", "reason": type(exc).__name__}))
-        return 2
+        # Other exceptions may quote file content, so only a file error is described.
+        detail = f"{exc.strerror}: {exc.filename}" if isinstance(exc, OSError) and exc.filename else ""
+        return finish({"status": "needs_attention", "reason": type(exc).__name__}, 2, detail)
     except KeyboardInterrupt:
-        print(json.dumps({"status": "interrupted", "reason": "run_interrupted"}))
-        return 130
+        return finish({"status": "interrupted", "reason": "run_interrupted"}, 130)
 
 
 if __name__ == "__main__":

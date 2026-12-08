@@ -2,7 +2,8 @@
 
 כלי אחד לשלושה מקרים שבהם `git pull` ו־`git push` רגילים מסוכנים: עץ שעורכים בו
 פתקים, עץ שמשמש מראה לקריאה, ויומן append-only שנכתב מחוץ לגיט. כל ריצה מפורשת;
-אין טיימר בכלי עצמו. הפלט הוא שורת JSON אחת ב־stdout, וההתקדמות ב־stderr.
+אין טיימר בכלי עצמו. בטרמינל מוצגים ההתקדמות, והסבר בעברית כשהסנכרון נעצר. לסקריפט,
+כש־stdout אינו טרמינל, נכתבת שם שורת JSON אחת, וההסבר הולך ל־stderr.
 
 | מצב | מה הוא עושה | מה הוא **לא** עושה |
 |---|---|---|
@@ -23,6 +24,38 @@ git-sync install  <repo>/<profiles>/<name>.json --config ~/.config/git-sync/<nam
 ‏`knowledge-sync` הוא השם הקודם, ונשמר להתקנות קיימות.
 
 קודי יציאה: `0` הצליח · `2` דורש תשומת לב (`reason` מסביר) · `3` עסוק או ממתין לשרת — לנסות שוב.
+דגלים: `--quiet` — JSON בלבד · `--json` — שורת ה־JSON גם בטרמינל.
+
+## כשהסנכרון נעצר
+
+לכל `reason` יש הסבר ב־`explain.py`. כשבדיקת התוכן נכשלת (`validation_failed`), מוצגים הקבצים
+שנפסלו, מה לא תקין בכל אחד, ומה להדביק כדי לתקן:
+
+```
+✗ הסנכרון נעצר: קובץ אחד לא עבר בדיקה.
+  לא נדחף כלום, והפתקים שלך במקומם.
+
+[missing_header]  library/example.md
+  פתק שלך. חסרים title ו־audience. להדביק בראש הקובץ:
+---
+title: "example"
+audience: [human]
+---
+```
+
+**בעיה בקובץ שלא שינית** אינה עוצרת את הקומיט המקומי, כי התיקון יכול כבר להיות בשרת. אחרי
+המיזוג הכול נבדק שוב, ודחיפה יוצאת רק אם הבדיקה המלאה עברה.
+
+**אין מה לסנכרן:** אם אין פתקים לשמירה והעותק זהה לשרת, הריצה מסתיימת מיד אחרי ה־fetch.
+
+### החוזה עם ה־validator
+
+הכלי מעביר לו שני משתני סביבה. validator שאינו מכיר אותם פועל כרגיל, והפלט שלו מוצג כמו שהוא.
+
+| משתנה | מה |
+|---|---|
+| `KNOWLEDGE_PROBLEMS_FILE` | לכתוב לכאן את הבעיות: רשימת JSON של `{code, path, message, fix}` |
+| `KNOWLEDGE_DEFER_UNCHANGED=1` | בעיה בקובץ שלא השתנה לעומת `HEAD` היא אזהרה, וקוד היציאה `0` |
 
 ## פרופיל
 
@@ -55,7 +88,7 @@ git-sync install  <repo>/<profiles>/<name>.json --config ~/.config/git-sync/<nam
 ## בדיקות
 
 ```bash
-python3 -m unittest test_mirror_append test_install_profile
+python3 -m unittest test_explain test_mirror_append test_install_profile
 GIT_SYNC_KB_REPO=<checkout של מאגר ידע> python3 -m unittest test_notes   # בלעדיו — מדולג
 ```
 
