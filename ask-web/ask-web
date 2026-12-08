@@ -1,0 +1,320 @@
+#!/usr/bin/env python3
+"""ask-web: a private web page for searching everything that ask can search.
+
+    ask-web serve    run the server
+    ask-web pair     print a link that connects a device (valid for 24 hours)
+
+Read-only. Queries and results are never logged.
+"""
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import socket
+import subprocess
+import sys
+import threading
+import time
+from http.cookies import CookieError, SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+sys.dont_write_bytecode = True
+from documents import Documents
+from sessions import Sessions, load_ask
+
+HERE = Path(__file__).resolve().parent
+STATIC = HERE / "static"
+CONFIG = Path(os.environ.get("ASK_WEB_CONFIG", "~/.config/ask-web/config.json")).expanduser()
+STATE = Path(os.environ.get("ASK_WEB_STATE", "~/.local/state/ask-web")).expanduser()
+DEFAULTS = {
+    "listen": ["127.0.0.1:4390"],
+    "ask": str(HERE.parent / "ask" / "ask"),
+    "roots": ["~/Projects"],
+    "obsidian": {},
+}
+PAIR_SECONDS = 24 * 3600
+DEVICE_SECONDS = 400 * 24 * 3600
+COOKIE = "ask_web"
+IP_FREEBIND = 15
+DOCUMENT_TYPES = ("text/markdown", "text/html", "application/pdf", "application/msword",
+                  "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                  "application/vnd.oasis.opendocument.text")
+TYPES = {".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml"}
+HEADERS = {
+    "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
+                               "img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    "Cache-Control": "no-store",
+}
+
+
+class SearchError(Exception):
+    """Carries a short code that the page turns into a sentence."""
+
+
+def clean_term(term):
+    """What was typed, without an unpaired quote; "" when there is nothing to look for."""
+    term = " ".join(term.split())[:500]
+    syntax = re.sub(r'(?<=[\u05d0-\u05ea])"(?=[\u05d0-\u05ea])', "", term)
+    if syntax.count('"') % 2:
+        term = re.sub(r'(?<![\u05d0-\u05ea])"|"(?![\u05d0-\u05ea])', " ", term).strip()
+    return term if re.search(r"\w", term) else ""
+
+
+def load_config():
+    config = dict(DEFAULTS)
+    if CONFIG.exists():
+        config.update(json.loads(CONFIG.read_text(encoding="utf-8")))
+    return config
+
+
+# Device pairing -----------------------------------------------------------------
+
+def private_file(name, make):
+    STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
+    path = STATE / name
+    if not path.exists():
+        with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as file:
+            file.write(make())
+    return path
+
+
+def signing_key():
+    return private_file("key", lambda: secrets.token_hex(32)).read_text(encoding="utf-8").strip().encode()
+
+
+def sign(key, value):
+    return hmac.new(key, value.encode(), hashlib.sha256).hexdigest()
+
+
+def new_pair_code():
+    code = secrets.token_urlsafe(18)
+    path = private_file("pair.json", lambda: "{}")
+    path.write_text(json.dumps({"hash": hashlib.sha256(code.encode()).hexdigest(),
+                                "expires": int(time.time()) + PAIR_SECONDS}), encoding="utf-8")
+    return code
+
+
+def pair_code_valid(code):
+    try:
+        saved = json.loads((STATE / "pair.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return (saved.get("expires", 0) > time.time()
+            and hmac.compare_digest(saved.get("hash", ""), hashlib.sha256(code.encode()).hexdigest()))
+
+
+# Search -------------------------------------------------------------------------
+
+class Search:
+    def __init__(self, config):
+        self.ask_path = os.path.expanduser(config["ask"])
+        self.documents = Documents(config["roots"], config["obsidian"])
+        self.sessions = Sessions(load_ask(self.ask_path))
+        self.slots = threading.BoundedSemaphore(8)
+
+    def ask(self, *args):
+        with self.slots:
+            try:
+                done = subprocess.run([sys.executable, self.ask_path, *args], capture_output=True, text=True,
+                                      timeout=30, stdin=subprocess.DEVNULL)
+            except subprocess.TimeoutExpired:
+                raise SearchError("timeout") from None
+        if done.returncode:
+            raise SearchError("failed")
+        return json.loads(done.stdout)
+
+    def search(self, source, term, since, limit):
+        if source == "sessions":
+            try:
+                return {"hits": self.sessions.search(term, since, limit)}
+            except self.sessions.ask.SessionsConnectionError:
+                raise SearchError("unreachable") from None
+        if source == "comms":
+            extra = ["--since", since] if since else []
+            result = self.ask("--json", "--comms", "-n", str(limit), *extra, "--", term)
+            return self.reply(result, result["results"][0]["hits"])
+        if source not in ("docs", "diary"):
+            raise SearchError("failed")
+        query = term + (f" date:{since}/" if since else "")
+        if source == "docs":
+            query += "".join(f" mime:{kind}" for kind in DOCUMENT_TYPES)
+        flag = "--knowledge" if source == "docs" else "--diary"
+        result = self.ask("--json", flag, "-n", str(limit), "--context", "16", "--", query)
+        hits = {}
+        for hit in result["results"][0]["hits"]:
+            target = self.documents.locate(hit["path"])
+            if target is not None and str(target) not in hits:
+                hits[str(target)] = {**self.documents.describe(target), "title": hit["title"],
+                                     "text": " … ".join(s["text"] for s in hit["snippets"])}
+        return self.reply(result, list(hits.values()))
+
+    @staticmethod
+    def reply(result, hits):
+        if result["results"][0].get("error"):
+            raise SearchError("failed")
+        return {"hits": hits, "stale": bool(result.get("warnings"))}
+
+    def message(self, ref, around):
+        if not re.fullmatch(r"[0-9a-fA-F]{4,40}", ref):
+            return None
+        return self.ask("msg", ref, "--around", str(around), "--json")
+
+
+# Server -------------------------------------------------------------------------
+
+class Handler(BaseHTTPRequestHandler):
+    server_version, sys_version = "ask-web", ""
+    protocol_version = "HTTP/1.1"
+    timeout = 60
+
+    def log_message(self, *args):
+        pass
+
+    def send(self, status, body=b"", kind="application/json", extra=()):
+        if not isinstance(body, bytes):
+            body = json.dumps(body, ensure_ascii=False).encode()
+        self.send_response(status)
+        for name, value in (*HEADERS.items(), *extra):
+            self.send_header(name, value)
+        self.send_header("Content-Type", f"{kind}; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def static(self, name):
+        path = (STATIC / name).resolve()
+        if not path.is_relative_to(STATIC) or not path.is_file():
+            return self.send(404, {"error": "missing"})
+        self.send(200, path.read_bytes(), TYPES.get(path.suffix, "application/octet-stream"))
+
+    def host_allowed(self):
+        # Without this, another site could point its own name at this address and read the replies.
+        return self.headers.get("Host", "") in self.server.app.hosts
+
+    def device(self):
+        try:
+            cookie = SimpleCookie(self.headers.get("Cookie", "")).get(COOKIE)
+        except CookieError:
+            return False
+        value, _, signature = (cookie.value if cookie else "").rpartition(".")
+        if not value or not hmac.compare_digest(signature, sign(self.server.app.key, value)):
+            return False
+        expires = value.partition(".")[0]
+        return expires.isdigit() and int(expires) > time.time()
+
+    def do_GET(self):
+        if not self.host_allowed():
+            return self.send(421, {"error": "host"})
+        url = urlsplit(self.path)
+        if url.path in ("/", "/pair"):
+            return self.static("index.html")
+        if not url.path.startswith("/api/"):
+            return self.static(url.path.lstrip("/"))
+        if not self.device():
+            return self.send(401, {"error": "device"})
+        query = {k: v[0] for k, v in parse_qs(url.query).items()}
+        try:
+            result = self.api(url.path[len("/api/"):], query)
+        except SearchError as error:
+            return self.send(502, {"error": str(error)})
+        except Exception as error:
+            # The type only: the message could contain the query or a result.
+            print(f"ask-web: {url.path}: {type(error).__name__}", file=sys.stderr, flush=True)
+            return self.send(500, {"error": "failed"})
+        self.send(404, {"error": "missing"}) if result is None else self.send(200, result)
+
+    do_HEAD = do_GET
+
+    def api(self, name, query):
+        search = self.server.app.search
+
+        def number(key, default, top):
+            value = query.get(key, "")
+            return min(top, max(1, int(value))) if re.fullmatch(r"\d{1,6}", value) else default
+
+        if name == "search":
+            term, since = clean_term(query.get("q", "")), query.get("since", "")
+            if not term or (since and not re.fullmatch(r"\d{4}-\d\d-\d\d", since)):
+                return {"hits": []}
+            return search.search(query.get("src", ""), term, since, number("n", 30, 60))
+        if name == "doc":
+            return search.documents.read(query.get("path", ""))
+        if name == "session":
+            return search.sessions.read(query.get("id", ""))
+        if name == "message":
+            return search.message(query.get("ref", ""), number("around", 10, 300))
+        return None
+
+    def do_POST(self):
+        body = self.rfile.read(min(int(self.headers.get("Content-Length") or 0), 4096))
+        if not self.host_allowed():
+            return self.send(421, {"error": "host"})
+        if self.path != "/pair":
+            return self.send(404, {"error": "missing"})
+        try:
+            code = str(json.loads(body)["code"])
+        except (ValueError, KeyError, TypeError):
+            code = ""
+        if not pair_code_valid(code):
+            return self.send(403, {"error": "code"})
+        value = f"{int(time.time()) + DEVICE_SECONDS}.{secrets.token_hex(8)}"
+        cookie = (f"{COOKIE}={value}.{sign(self.server.app.key, value)}; Path=/; Max-Age={DEVICE_SECONDS}; "
+                  "HttpOnly; SameSite=Lax")
+        self.send(200, {"ok": True}, extra=[("Set-Cookie", cookie)])
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def server_bind(self):
+        # Start even when the private network is not up yet.
+        self.socket.setsockopt(socket.IPPROTO_IP, IP_FREEBIND, 1)
+        self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        # HTTPServer.server_bind would do a reverse DNS lookup here.
+        self.socket.bind(self.server_address)
+        self.server_name, self.server_port = self.socket.getsockname()[:2]
+
+
+class App:
+    def __init__(self, config):
+        self.key = signing_key()
+        self.search = Search(config)
+        self.hosts = set(config["listen"])
+
+
+def make_servers(config):
+    app = App(config)
+    servers = []
+    for address in config["listen"]:
+        host, _, port = address.rpartition(":")
+        server = Server((host, int(port)), Handler)
+        server.app = app
+        servers.append(server)
+    return servers
+
+
+def main():
+    command = sys.argv[1] if len(sys.argv) == 2 else ""
+    config = load_config()
+    if command == "pair":
+        code = new_pair_code()
+        for address in config["listen"]:
+            print(f"http://{address}/pair#{code}")
+    elif command == "serve":
+        servers = make_servers(config)
+        for server in servers[1:]:
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+        servers[0].serve_forever()
+    else:
+        sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    main()

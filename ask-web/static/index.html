@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="he" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="robots" content="noindex">
+<title>ask</title>
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+<script src="vendor/markdown-it.min.js" defer></script>
+<script src="app.js" type="module"></script>
+</head>
+<body>
+<header id="top" hidden>
+  <form id="form" role="search">
+    <input id="q" type="search" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="search" dir="auto">
+    <select id="since"></select>
+  </form>
+  <nav id="sources"></nav>
+</header>
+<main id="main" hidden>
+  <section id="list"></section>
+  <article id="reader" tabindex="-1"></article>
+</main>
+<section id="notice" hidden></section>
+</body>
+</html>

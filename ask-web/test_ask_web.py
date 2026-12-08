@@ -1,0 +1,246 @@
+#!/usr/bin/env python3
+"""Checks for ask-web: who may connect, which files can be read, and what a search shows."""
+import importlib.machinery
+import importlib.util
+import json
+import os
+import sqlite3
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
+
+sys.dont_write_bytecode = True
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+from documents import Documents
+from sessions import Sessions, load_ask, readable, title_of
+
+FAKE_ASK = '''
+import json, sys
+if sys.argv[1] == "msg":
+    print(json.dumps({"conversation": {"name": "Example"}, "messages": [{"ref": sys.argv[2], "text": "hi"}]}))
+elif "broken" in sys.argv[-1]:
+    sys.exit(2)
+else:
+    print(json.dumps({"warnings": [], "args": sys.argv[1:], "results": [{"hits": [
+        {"path": %r, "title": "Doc", "snippets": [{"text": sys.argv[-1]}]},
+        {"path": "/etc/passwd", "title": "", "snippets": []}] if "--comms" not in sys.argv else []}]}))
+class SessionsConnectionError(Exception): pass
+'''
+
+
+def load_server():
+    loader = importlib.machinery.SourceFileLoader("ask_web", str(HERE / "ask-web"))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader("ask_web", loader))
+    loader.exec_module(module)
+    return module
+
+
+class ServerTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="ask-web-test-")
+        self.addCleanup(temp.cleanup)
+        home = Path(temp.name)
+        self.doc = home / "docs" / "note.md"
+        self.doc.parent.mkdir()
+        self.doc.write_text("# Note\n", encoding="utf-8")
+        fake = home / "ask"
+        # The guard keeps the fake importable, as the real script is.
+        head, tail = (FAKE_ASK % str(self.doc)).split("class ", 1)
+        body = "\n".join("    " + line for line in head.strip().splitlines())
+        fake.write_text(f"class {tail}\nif __name__ == '__main__':\n{body}\n")
+        self.web = load_server()
+        self.web.STATE = home / "state"
+        app = self.web.App({**self.web.DEFAULTS, "listen": [], "ask": str(fake), "roots": [str(self.doc.parent)]})
+        self.server = self.web.Server(("127.0.0.1", 0), self.web.Handler)
+        self.server.app = app
+        self.host = f"127.0.0.1:{self.server.server_port}"
+        app.hosts = {self.host}
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.cookie = ""
+
+    def call(self, path, data=None, **headers):
+        if self.cookie:
+            headers.setdefault("Cookie", self.cookie)
+        try:
+            with urlopen(Request(f"http://{self.host}{path}", data=data, headers=headers), timeout=10) as reply:
+                return reply.status, reply.read(), reply.headers
+        except HTTPError as error:
+            with error:
+                return error.code, error.read(), error.headers
+
+    def pair(self):
+        status, _, headers = self.call("/pair", json.dumps({"code": self.web.new_pair_code()}).encode())
+        self.assertEqual(status, 200)
+        self.cookie = headers["Set-Cookie"].split(";")[0]
+
+    def api(self, name, **params):
+        status, body, _ = self.call(f"/api/{name}?{urlencode(params)}")
+        return status, json.loads(body)
+
+    def test_only_paired_devices_can_search(self):
+        for name in ("search", "doc", "session", "message", "anything"):
+            self.assertEqual(self.api(name, q="x")[0], 401, name)
+        self.pair()
+        self.assertEqual(self.api("search", src="docs", q="x")[0], 200)
+        good = self.cookie
+        for bad in (good[:-1] + ("0" if good[-1] != "0" else "1"), "ask_web=", "ask_web=9999999999.x.", "ask_web=.",
+                    good.replace("=", "=9", 1)):
+            self.cookie = bad
+            self.assertEqual(self.api("search", src="docs", q="x")[0], 401, bad)
+
+    def test_pair_code_expires_and_is_required(self):
+        code = self.web.new_pair_code()
+        for body in (b"", b"[]", b'{"code": ""}', b'{"code": "wrong"}'):
+            self.assertEqual(self.call("/pair", body)[0], 403, body)
+        path = self.web.STATE / "pair.json"
+        path.write_text(json.dumps({**json.loads(path.read_text()), "expires": 1}))
+        self.assertEqual(self.call("/pair", json.dumps({"code": code}).encode())[0], 403)
+
+    def test_private_files_are_private(self):
+        self.pair()
+        for name in ("key", "pair.json"):
+            self.assertEqual((self.web.STATE / name).stat().st_mode & 0o077, 0, name)
+
+    def test_other_host_names_are_refused(self):
+        self.pair()
+        self.assertEqual(self.call("/api/search?src=docs&q=x", Host="evil.example")[0], 421)
+        self.assertEqual(self.call("/pair", b"{}", Host="evil.example")[0], 421)
+
+    def test_static_files_stay_inside_their_folder(self):
+        self.assertEqual(self.call("/")[0], 200)
+        self.assertEqual(self.call("/app.js")[0], 200)
+        for path in ("/../ask-web", "/vendor/../../ask-web", "//etc/passwd"):
+            self.assertEqual(self.call(path)[0], 404, path)
+
+    def test_search_and_read(self):
+        self.pair()
+        status, found = self.api("search", src="docs", q='"two words"', since="2026-01-31")
+        self.assertEqual([h["path"] for h in found["hits"]], [str(self.doc)], "files outside the roots are dropped")
+        self.assertTrue(found["hits"][0]["text"].startswith('"two words" date:2026-01-31/ mime:'))
+        self.assertEqual(self.api("search", src="comms", q="--help")[1]["hits"], [])
+        self.assertEqual(self.api("search", src="docs", q="x", n="junk", since="junk")[1]["hits"], [])
+        self.assertEqual(self.api("search", src="diary", q="broken"), (502, {"error": "failed"}))
+        self.assertEqual(self.api("doc", path=str(self.doc))[1]["kind"], "markdown")
+        self.assertEqual(self.api("doc", path="/etc/passwd")[0], 404)
+        self.assertEqual(self.api("message", ref="abcd1234")[1]["messages"][0]["ref"], "abcd1234")
+        self.assertEqual(self.api("message", ref="--help")[0], 404)
+
+
+    def test_typed_terms(self):
+        for typed, meant in (('  a   b ', 'a b'), ('"a b"', '"a b"'), ('"a b', 'a b'), ('מע"מ', 'מע"מ'),
+                             ('"מע"מ', 'מע"מ'), ('"מע"מ"', '"מע"מ"'), ('"', ''), ('?!', '')):
+            self.assertEqual(self.web.clean_term(typed), meant, typed)
+
+
+class DocumentsTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="ask-web-docs-")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve() / "Projects"
+        for name in ("repo/wiki/page.md", "repo/.env", "repo/.git/config", "repo/deploy.pem", "copy/wiki/page.md",
+                     "copy/wiki/new.md"):
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("text")
+        (self.root / "copy/.git").write_text(f"gitdir: {self.root}/repo/.git/worktrees/copy\n")
+        (self.root.parent / "outside.md").write_text("text")
+        (self.root / "link.md").symlink_to(self.root.parent / "outside.md")
+        self.documents = Documents([str(self.root)], {str(self.root / "repo"): "my vault"})
+
+    def test_only_ordinary_files_inside_the_roots(self):
+        page = self.root / "repo/wiki/page.md"
+        self.assertEqual(self.documents.locate(str(page)), page)
+        for name in ("repo/.env", "repo/.git/config", "repo/deploy.pem", "repo", "missing.md", "../outside.md", "link.md"):
+            self.assertIsNone(self.documents.locate(str(self.root / name)), name)
+        self.assertIsNone(self.documents.locate("bad\0path"))
+
+    def test_worktree_copy_is_shown_from_the_main_checkout(self):
+        self.assertEqual(self.documents.locate(str(self.root / "copy/wiki/page.md")), self.root / "repo/wiki/page.md")
+        self.assertEqual(self.documents.locate(str(self.root / "copy/wiki/new.md")), self.root / "copy/wiki/new.md")
+
+    def test_obsidian_link(self):
+        read = self.documents.read(str(self.root / "repo/wiki/page.md"))
+        self.assertEqual(read["obsidian"], "obsidian://open?vault=my%20vault&file=wiki%2Fpage")
+
+
+class SessionsTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="ask-web-sessions-")
+        self.addCleanup(temp.cleanup)
+        db = Path(temp.name) / "sessions.db"
+        previous = os.environ.get("SESSIONS_DB_URL")
+        os.environ["SESSIONS_DB_URL"] = db.as_uri()
+        self.addCleanup(lambda: os.environ.pop("SESSIONS_DB_URL") if previous is None
+                        else os.environ.__setitem__("SESSIONS_DB_URL", previous))
+        self.con = sqlite3.connect(db)
+        self.addCleanup(self.con.close)
+        self.con.executescript("""
+            create table sessions (session_id text, project text, cli text, title text, started_at integer);
+            create table messages (session_id text, seq integer, role text, ts integer, text text);
+            create virtual table messages_fts using fts5(text, content='messages', content_rowid='rowid', tokenize='trigram');
+        """)
+        self.sessions = Sessions(load_ask(str(HERE.parent / "ask" / "ask")))
+
+    def add(self, session, *messages, title="Title"):
+        self.con.execute("insert into sessions values (?, 'project', 'codex', ?, 1)", (session, title))
+        for seq, (role, ts, text) in enumerate(messages):
+            self.con.execute("insert into messages values (?, ?, ?, ?, ?)", (session, seq, role, ts, text))
+        self.con.execute("insert into messages_fts(messages_fts) values ('rebuild')")
+        self.con.commit()
+
+    def found(self, term, **kwargs):
+        return [hit["id"] for hit in self.sessions.search(term, **kwargs)]
+
+    def test_injected_instructions_are_not_results(self):
+        self.add("real", ("user", 1000, "מה עם הארנונה?"), ("tool", 1001, "ארנונה"))
+        self.add("injected", ("user", 2000, "# AGENTS.md instructions for /x\nארנונה"), ("user", 2001, "[tool_result: ארנונה]"))
+        self.add("review", ("user", 3000, "ארנונה"), title="Guardian review")
+        self.assertEqual(self.found("ארנונה"), ["real"])
+
+    def test_one_result_per_session_words_together_first(self):
+        self.add("apart", ("user", 9000, "ביטוח " + "x " * 20 + "רכב"))
+        self.add("together", ("user", 1000, "יש לי ביטוח רכב"), ("assistant", 1001, "ועוד ביטוח רכב"))
+        hits = self.sessions.search("ביטוח רכב")
+        self.assertEqual([h["id"] for h in hits], ["together", "apart"])
+        self.assertEqual(hits[0]["text"], "יש לי ביטוח רכב", "the person's own words")
+        self.add("fork", ("user", 2000, "יש לי ביטוח רכב"))
+        self.add("fork of fork", ("user", 3000, "יש לי ביטוח רכב"))
+        texts = [h["text"] for h in self.sessions.search("ביטוח רכב")]
+        self.assertEqual(texts.count("יש לי ביטוח רכב"), 1, "repeated history shows once")
+
+    def test_whole_words_dates_and_gershayim(self):
+        self.add("trust", ("user", 1000, "trust me"))
+        self.add("vat", ("user", 86_400_000 * 20_000, 'כולל מע"מ'))
+        self.assertEqual(self.found("rust"), [])
+        self.assertEqual(self.found('מע"מ'), ["vat"])
+        self.assertEqual(self.found('מע"מ', since="2024-01-01"), ["vat"])
+        self.assertEqual(self.found('מע"מ', since="2025-01-01"), [])
+        self.assertEqual(self.found("is trust"), ["trust"], "a word too short for the index is skipped")
+        for odd in ('"', '""', "(", "*", "a AND", "---", "NOT", 'x"y', "a:b", "^", "trust)"):
+            self.sessions.search(odd)
+
+    def test_reading_keeps_what_people_said(self):
+        self.add("s", ("user", 1, "<user_info>\nlong\n</user_info>\n<user_query>\nהשאלה\n</user_query>"),
+                 ("user", 2, "# AGENTS.md instructions for /x"), ("assistant", 3, "[Tool: Bash]"),
+                 ("assistant", 4, "התשובה"), ("user", 5, "<system-reminder>x</system-reminder>תודה"))
+        read = self.sessions.read("s")
+        self.assertEqual([m["text"] for m in read["messages"]], ["השאלה", "התשובה", "תודה"])
+        self.assertIsNone(self.sessions.read("missing"))
+
+    def test_titles(self):
+        self.assertEqual(title_of("<user_query>\nשאלה\n</user_query>"), "שאלה")
+        for empty in (None, "", "New Agent", "<model_switch>\nx", "Context handoff (x)"):
+            self.assertEqual(title_of(empty), "", empty)
+        self.assertEqual(readable('{"path": "x"}'), "")
+
+
+if __name__ == "__main__":
+    unittest.main()

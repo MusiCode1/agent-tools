@@ -1,0 +1,16 @@
+[Unit]
+Description=Private web page for searching with ask
+Documentation=https://github.com/MusiCode1/agent-tools/tree/main/ask-web
+After=network-online.target
+
+[Service]
+# The sessions database address and token. Remove when sessions are a local file.
+EnvironmentFile=%h/.config/agent-sessions/central/reader.env
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/python3 %h/Projects/agent-tools/ask-web/ask-web serve
+Restart=on-failure
+RestartSec=5
+MemoryMax=1G
+
+[Install]
+WantedBy=default.target
