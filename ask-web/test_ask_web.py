@@ -8,6 +8,7 @@ import sqlite3
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from urllib.error import HTTPError
@@ -113,6 +114,37 @@ class ServerTest(unittest.TestCase):
         self.pair()
         self.assertEqual(self.call("/api/search?src=docs&q=x", Host="evil.example")[0], 421)
         self.assertEqual(self.call("/pair", b"{}", Host="evil.example")[0], 421)
+
+    def test_cloudflare_sign_in(self):
+        try:
+            import jwt
+            from cryptography.hazmat.primitives.asymmetric import rsa
+        except ImportError:
+            self.skipTest("PyJWT and cryptography are not installed")
+        key, stranger = (rsa.generate_private_key(public_exponent=65537, key_size=2048) for _ in range(2))
+        access = self.web.Access({"host": "ask.example.com", "team": "team", "aud": "page", "emails": ["Me@example.com"]})
+        public = {**json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(key.public_key())), "kid": "k1", "use": "sig"}
+        access.keys.fetch_data = lambda: {"keys": [public]}
+        self.server.app.access = access
+        good = {"email": "me@example.com", "aud": ["page"], "iss": "https://team.cloudflareaccess.com",
+                "exp": time.time() + 60}
+
+        def status(claims, key=key, kid="k1", **kind):
+            token = claims if isinstance(claims, str) else jwt.encode(claims, key, headers={"kid": kid}, **kind)
+            return self.call("/api/search?src=docs&q=x", **{"Cf-Access-Jwt-Assertion": token})[0]
+
+        self.assertEqual(status(good, algorithm="RS256"), 200)
+        for name, change in (("another person", {"email": "you@example.com"}), ("no email", {"email": ""}),
+                             ("another page", {"aud": ["other"]}), ("another team", {"iss": "https://x.cloudflareaccess.com"}),
+                             ("expired", {"exp": time.time() - 60})):
+            self.assertEqual(status({**good, **change}, algorithm="RS256"), 401, name)
+        self.assertEqual(status({k: v for k, v in good.items() if k != "exp"}, algorithm="RS256"), 401, "never expires")
+        self.assertEqual(status(good, stranger, algorithm="RS256"), 401, "signed by someone else")
+        self.assertEqual(status(good, kid="k2", algorithm="RS256"), 401, "unknown key")
+        self.assertEqual(status(good, None, algorithm="none"), 401, "not signed")
+        self.assertEqual(status(good, "x" * 32, algorithm="HS256"), 401, "another algorithm")
+        for junk in ("junk", "a.b.c", "..", "\xe9.\xe9.\xe9"):
+            self.assertEqual(status(junk), 401, junk)
 
     def test_static_files_stay_inside_their_folder(self):
         self.assertEqual(self.call("/")[0], 200)

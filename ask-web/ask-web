@@ -35,6 +35,7 @@ DEFAULTS = {
     "ask": str(HERE.parent / "ask" / "ask"),
     "roots": ["~/Projects"],
     "obsidian": {},
+    "access": None,
 }
 PAIR_SECONDS = 24 * 3600
 DEVICE_SECONDS = 400 * 24 * 3600
@@ -107,6 +108,33 @@ def pair_code_valid(code):
         return False
     return (saved.get("expires", 0) > time.time()
             and hmac.compare_digest(saved.get("hash", ""), hashlib.sha256(code.encode()).hexdigest()))
+
+
+# Sign-in through Cloudflare Access ----------------------------------------------
+
+class Access:
+    """Cloudflare signs a token for each request of a signed-in person. The signature is checked here
+    and not only at the tunnel, because the private address can be reached without the tunnel."""
+
+    def __init__(self, config):
+        import jwt  # PyJWT with cryptography, needed only for this option.
+        self.jwt = jwt
+        self.host, self.audience = config["host"], config["aud"]
+        self.emails = {email.lower() for email in config["emails"]}
+        self.issuer = f"https://{config['team']}.cloudflareaccess.com"
+        self.keys = jwt.PyJWKClient(f"{self.issuer}/cdn-cgi/access/certs", lifespan=3600, timeout=10)
+
+    def allows(self, token):
+        if not token:
+            return False
+        try:
+            claims = self.jwt.decode(token, self.keys.get_signing_key_from_jwt(token).key, algorithms=["RS256"],
+                                     audience=self.audience, issuer=self.issuer,
+                                     options={"require": ["exp", "aud", "iss"]})
+        except self.jwt.PyJWTError:
+            return False
+        # A service token has no email, so it is refused.
+        return str(claims.get("email", "")).lower() in self.emails
 
 
 # Search -------------------------------------------------------------------------
@@ -209,6 +237,10 @@ class Handler(BaseHTTPRequestHandler):
         expires = value.partition(".")[0]
         return expires.isdigit() and int(expires) > time.time()
 
+    def signed_in(self):
+        access = self.server.app.access
+        return access is not None and access.allows(self.headers.get("Cf-Access-Jwt-Assertion", ""))
+
     def do_GET(self):
         if not self.host_allowed():
             return self.send(421, {"error": "host"})
@@ -217,7 +249,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.static("index.html")
         if not url.path.startswith("/api/"):
             return self.static(url.path.lstrip("/"))
-        if not self.device():
+        if not self.device() and not self.signed_in():
             return self.send(401, {"error": "device"})
         query = {k: v[0] for k, v in parse_qs(url.query).items()}
         try:
@@ -287,6 +319,9 @@ class App:
         self.key = signing_key()
         self.search = Search(config)
         self.hosts = set(config["listen"])
+        self.access = Access(config["access"]) if config["access"] else None
+        if self.access:
+            self.hosts.add(self.access.host)
 
 
 def make_servers(config):

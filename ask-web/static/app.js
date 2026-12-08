@@ -14,10 +14,15 @@ class ApiError extends Error {}
 async function api(name, params, signal) {
   let response;
   try {
-    response = await fetch(`/api/${name}?${new URLSearchParams(params)}`, { signal });
+    response = await fetch(`/api/${name}?${new URLSearchParams(params)}`, { signal, redirect: 'manual' });
   } catch (error) {
     if (error.name === 'AbortError') throw error;
     throw new ApiError('offline');
+  }
+  if (response.type === 'opaqueredirect') {
+    // The Cloudflare sign-in has expired; loading the page again leads to it.
+    location.reload();
+    throw new DOMException('', 'AbortError');
   }
   if (response.status === 401) {
     notice(t.unpaired.title, t.unpaired.text);
