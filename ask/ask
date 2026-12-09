@@ -52,6 +52,41 @@ def die(msg, code=2):
     sys.exit(code)
 
 
+def allowed(source):
+    """ASK_SOURCES, כשהשרת מגדיר אותו, מונה את המקורות שהלקוח רשאי לקרוא."""
+    raw = os.environ.get("ASK_SOURCES")
+    return raw is None or source in {s.strip() for s in raw.split(",")}
+
+
+def require(source):
+    if not allowed(source):
+        die(f"המקור {source} סגור ללקוח הזה")
+
+
+def remote(base, argv):
+    """לקוח דק: שולח את הארגומנטים לשרת ומדפיס את מה שחזר, כאילו ask רץ כאן."""
+    try:
+        with open(os.path.expanduser(os.environ.get("ASK_REMOTE_TOKEN_FILE", "")), encoding="utf-8") as f:
+            token = f.read().strip()
+    except OSError:
+        token = ""
+    if not token:
+        die("ASK_REMOTE מוגדר, אבל ASK_REMOTE_TOKEN_FILE אינו מפנה לקובץ טוקן קריא")
+    request = Request(base.rstrip("/") + "/api/cli", data=json.dumps({"argv": argv}).encode(),
+                      headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
+    try:
+        with build_opener(_NoRedirect).open(request, timeout=150) as reply:
+            result = json.loads(reply.read())
+    except HTTPError as e:
+        die(f"שרת ask החזיר HTTP {e.code} ({base})")
+    except (URLError, OSError, ValueError):
+        die(f"אין חיבור לשרת ask ({base})")
+    sys.stdout.write(result.get("stdout", ""))
+    sys.stderr.write(result.get("stderr", ""))
+    sys.stdout.flush()
+    sys.exit(int(result.get("code", 1)))
+
+
 def sessions_db():
     """נתיב ה-DB מהקונפיג ולא מנתיב קשיח — הסכמה שייכת לריפו אחר."""
     try:
@@ -1130,6 +1165,8 @@ def render(term, results, used, ctx, jsonout, warnings=()):
 
 
 def main():
+    if os.environ.get("ASK_REMOTE"):
+        return remote(os.environ["ASK_REMOTE"], sys.argv[1:])
     # ‏`ask session <id>` כתת-פקודה; -- מאפשר מזהה מלא שמתחיל במקף.
     # 🛑 המרכאות של ה-shell אינן מבדילות: `ask "session" -n 1` מגיע כ-
     # ['ask','session','-n','1'] בדיוק כמו בלעדיהן. לכן ההבחנה היא על
@@ -1142,6 +1179,7 @@ def main():
         sp.add_argument("id", help="מזהה סשן — מלא או קיצור מפלט החיפוש")
         sp.add_argument("--json", action="store_true")
         a = sp.parse_args(sys.argv[2:])
+        require("sessions")
         return show_session(a.id, a.json)
     if len(sys.argv) > 2 and sys.argv[1] == "msg" and (not sys.argv[2].startswith("-") or sys.argv[2] == "--"):
         sp = argparse.ArgumentParser(prog="ask msg", description="🔒 הודעה מהאינדקס, עם ההודעות שסביבה בשיחה")
@@ -1149,11 +1187,14 @@ def main():
         sp.add_argument("--around", type=int, default=8, metavar="N", help="הודעות לפני ואחרי (8)")
         sp.add_argument("--json", action="store_true")
         a = sp.parse_args(sys.argv[2:])
+        require("comms")
         return show_msg(a.ref, max(0, a.around), a.json)
     if len(sys.argv) > 2 and sys.argv[1] in ("chats", "contacts"):
         before_separator = sys.argv[2:sys.argv.index("--")] if "--" in sys.argv else sys.argv[2:]
         if ("--comms" in before_separator or sys.argv[2] in ("--", "-h", "--help")
                 or not sys.argv[2].startswith("-")):
+            if sys.argv[2] not in ("-h", "--help"):
+                require("comms")
             return comms_command(sys.argv[1], sys.argv[2:])
     if len(sys.argv) > 1 and sys.argv[1] == "--":
         sys.argv.pop(1)
@@ -1194,6 +1235,7 @@ def main():
     if args.term is None or args.sender is not None or args.until is not None or args.live:
         if not args.comms:
             p.error("קריאת הודעות והדגלים --from, --until ו־--live דורשים --comms מפורש")
+        require("comms")
         for field in ("chat", "sender"):
             value = getattr(args, field)
             if value is not None:
@@ -1231,8 +1273,12 @@ def main():
                 die(f"מקור לא מוכר: {s!r} (אפשריים: {', '.join(SOURCES)})")
             if s not in used:
                 used.append(s)
+    for s in used:
+        require(s)
     if not used:
-        used = ["knowledge", "sessions"]          # diary ו-comms לעולם לא כאן
+        used = [s for s in ("knowledge", "sessions") if allowed(s)]   # diary ו-comms לעולם לא כאן
+        if not used:
+            die("אין ללקוח הזה מקור ברירת מחדל פתוח. לבחור מקור במפורש")
 
     ctx = max(1, args.context)
     results = []

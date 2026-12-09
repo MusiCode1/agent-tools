@@ -3,6 +3,8 @@
 
     ask-web serve    run the server
     ask-web pair     print a link that connects a device (valid for 24 hours)
+    ask-web token F  write a new client token for `ask` with ASK_REMOTE to the new file F (0600),
+                     and print only its SHA-256 for the config
 
 Read-only. Queries and results are never logged.
 """
@@ -36,10 +38,14 @@ DEFAULTS = {
     "roots": ["~/Projects"],
     "obsidian": {},
     "access": None,
+    "clients": [],
 }
 PAIR_SECONDS = 24 * 3600
 DEVICE_SECONDS = 400 * 24 * 3600
 COOKIE = "ask_web"
+CLI_BODY = 64 * 1024
+CLI_SECONDS = 120
+SOURCES = ("knowledge", "sessions", "comms", "diary")
 IP_FREEBIND = 15
 DOCUMENT_TYPES = ("text/markdown", "text/html", "application/pdf", "application/msword",
                   "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -137,6 +143,35 @@ class Access:
         return str(claims.get("email", "")).lower() in self.emails
 
 
+# Clients of `ask` with ASK_REMOTE ------------------------------------------------
+
+class Clients:
+    """Each client sends a token. The config keeps only its SHA-256, a name, and the sources it may read."""
+
+    def __init__(self, entries):
+        self.entries = []
+        for entry in entries:
+            sources = entry.get("sources")
+            self.entries.append({"name": entry["name"], "sha256": entry["sha256"].lower(),
+                                 "sources": None if sources is None else [s for s in sources if s in SOURCES]})
+
+    def find(self, header):
+        scheme, _, token = header.partition(" ")
+        if scheme != "Bearer" or not token.strip():
+            return None
+        digest = hashlib.sha256(token.strip().encode()).hexdigest()
+        found = None
+        for entry in self.entries:
+            if hmac.compare_digest(entry["sha256"], digest):
+                found = entry
+        return found
+
+
+def valid_argv(argv):
+    return (isinstance(argv, list) and len(argv) <= 64
+            and all(isinstance(arg, str) and "\0" not in arg and len(arg) <= 4096 for arg in argv))
+
+
 # Search -------------------------------------------------------------------------
 
 class Search:
@@ -187,6 +222,20 @@ class Search:
         if result["results"][0].get("error"):
             raise SearchError("failed")
         return {"hits": hits, "stale": bool(result.get("warnings"))}
+
+    def cli(self, argv, sources):
+        """Runs ask as the client asked, without a shell. ASK_SOURCES limits what this client can read."""
+        env = {key: value for key, value in os.environ.items() if not key.startswith("ASK_")}
+        if sources is not None:
+            env["ASK_SOURCES"] = ",".join(sources)
+        with self.slots:
+            try:
+                done = subprocess.run([sys.executable, self.ask_path, *argv], capture_output=True,
+                                      encoding="utf-8", errors="replace", timeout=CLI_SECONDS,
+                                      stdin=subprocess.DEVNULL, env=env)
+            except subprocess.TimeoutExpired:
+                return {"stdout": "", "stderr": f"ask: no reply within {CLI_SECONDS} seconds\n", "code": 124}
+        return {"stdout": done.stdout, "stderr": done.stderr, "code": done.returncode}
 
     def message(self, ref, around):
         if not re.fullmatch(r"[0-9a-fA-F]{4,40}", ref):
@@ -285,9 +334,16 @@ class Handler(BaseHTTPRequestHandler):
         return None
 
     def do_POST(self):
-        body = self.rfile.read(min(int(self.headers.get("Content-Length") or 0), 4096))
+        limit = CLI_BODY if self.path == "/api/cli" else 4096
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        body = self.rfile.read(min(max(length, 0), limit))
         if not self.host_allowed():
             return self.send(421, {"error": "host"})
+        if self.path == "/api/cli":
+            return self.cli(body, length > limit)
         if self.path != "/pair":
             return self.send(404, {"error": "missing"})
         try:
@@ -300,6 +356,19 @@ class Handler(BaseHTTPRequestHandler):
         cookie = (f"{COOKIE}={value}.{sign(self.server.app.key, value)}; Path=/; Max-Age={DEVICE_SECONDS}; "
                   "HttpOnly; SameSite=Lax")
         self.send(200, {"ok": True}, extra=[("Set-Cookie", cookie)])
+
+
+    def cli(self, body, too_long):
+        client = self.server.app.clients.find(self.headers.get("Authorization", ""))
+        if client is None:
+            return self.send(401, {"error": "token"})
+        try:
+            argv = json.loads(body)["argv"]
+        except (ValueError, KeyError, TypeError):
+            argv = None
+        if too_long or not valid_argv(argv):
+            return self.send(400, {"error": "argv"})
+        self.send(200, self.server.app.search.cli(argv, client["sources"]))
 
 
 class Server(ThreadingHTTPServer):
@@ -320,6 +389,7 @@ class App:
         self.search = Search(config)
         self.hosts = set(config["listen"])
         self.access = Access(config["access"]) if config["access"] else None
+        self.clients = Clients(config["clients"])
         if self.access:
             self.hosts.add(self.access.host)
 
@@ -336,12 +406,18 @@ def make_servers(config):
 
 
 def main():
-    command = sys.argv[1] if len(sys.argv) == 2 else ""
+    command = sys.argv[1] if len(sys.argv) == 2 or sys.argv[1:2] == ["token"] else ""
     config = load_config()
     if command == "pair":
         code = new_pair_code()
         for address in config["listen"]:
             print(f"http://{address}/pair#{code}")
+    elif command == "token" and len(sys.argv) == 3:
+        # The token goes only to the file, so it never shows in a terminal or a transcript.
+        token = secrets.token_urlsafe(32)
+        with open(os.open(sys.argv[2], os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as file:
+            file.write(token + "\n")
+        print(hashlib.sha256(token.encode()).hexdigest())
     elif command == "serve":
         servers = make_servers(config)
         for server in servers[1:]:

@@ -22,8 +22,11 @@ from documents import Documents
 from sessions import Sessions, load_ask, readable, title_of
 
 FAKE_ASK = '''
-import json, sys
-if sys.argv[1] == "msg":
+import json, os, sys
+if sys.argv[1] == "env":
+    print(os.environ.get("ASK_SOURCES", "-"), os.environ.get("ASK_REMOTE", "-"), sys.argv[2:])
+    sys.exit(5)
+elif sys.argv[1] == "msg":
     print(json.dumps({"conversation": {"name": "Example"}, "messages": [{"ref": sys.argv[2], "text": "hi"}]}))
 elif "broken" in sys.argv[-1]:
     sys.exit(2)
@@ -114,6 +117,35 @@ class ServerTest(unittest.TestCase):
         self.pair()
         self.assertEqual(self.call("/api/search?src=docs&q=x", Host="evil.example")[0], 421)
         self.assertEqual(self.call("/pair", b"{}", Host="evil.example")[0], 421)
+
+    def test_cli_needs_a_known_token(self):
+        import hashlib
+        tokens = {"open": "t-open", "narrow": "t-narrow"}
+        self.server.app.clients = self.web.Clients([
+            {"name": "open", "sha256": hashlib.sha256(b"t-open").hexdigest()},
+            {"name": "narrow", "sha256": hashlib.sha256(b"t-narrow").hexdigest(), "sources": ["knowledge", "bogus"]}])
+
+        def cli(argv, token=None, **headers):
+            if token:
+                headers["Authorization"] = f"Bearer {token}"
+            body = argv if isinstance(argv, bytes) else json.dumps({"argv": argv}).encode()
+            status, reply, _ = self.call("/api/cli", body, **headers)
+            return status, json.loads(reply)
+
+        os.environ["ASK_REMOTE"] = "http://loop.example"
+        self.addCleanup(os.environ.pop, "ASK_REMOTE", None)
+        self.assertEqual(cli(["env"], tokens["open"]),
+                         (200, {"stdout": "- - []\n", "stderr": "", "code": 5}))
+        self.assertEqual(cli(["env", "--", "a b"], tokens["narrow"])[1]["stdout"], "knowledge - ['--', 'a b']\n")
+        for token in (None, "t-wrong", "t-open "[:-2]):
+            self.assertEqual(cli(["env"], token)[0], 401, token)
+        self.assertEqual(cli(["env"], Authorization="Basic t-open")[0], 401)
+        for argv in (b"", b"[]", b'{"argv": "env"}', json.dumps({"argv": ["a\0"]}).encode(),
+                     json.dumps({"argv": ["x"] * 65}).encode()):
+            self.assertEqual(cli(argv, tokens["open"])[0], 400, argv)
+        self.pair()
+        self.assertEqual(cli(["env"])[0], 401)
+        self.assertEqual(cli(["env"], tokens["open"], Host="evil.example")[0], 421)
 
     def test_cloudflare_sign_in(self):
         try:

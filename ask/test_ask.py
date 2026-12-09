@@ -407,5 +407,68 @@ class CommsReadTest(unittest.TestCase):
         self.assertIn('לא נמצאה שיחה', self.ask('--comms', '--chat', 'Unknown Chat', '--live').stderr)
 
 
+class RemoteAndSourcesTest(unittest.TestCase):
+    """The thin client forwards argv to ask-web, and ASK_SOURCES closes sources for one client."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix='ask-remote-test-')
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name)
+
+    def ask(self, *args, **env):
+        env = {**{k: v for k, v in os.environ.items() if not k.startswith('ASK_')}, 'HOME': str(self.home), **env}
+        return subprocess.run([sys.executable, str(ASK), *args], env=env, text=True, capture_output=True)
+
+    def test_closed_sources_are_refused(self):
+        for args in (('x', '--comms'), ('x', '--diary'), ('x', '--src', 'comms'), ('msg', 'abcd'),
+                     ('chats', '--comms'), ('contacts', '--comms', 'x'), ('--comms', '--chat', 'x')):
+            result = self.ask(*args, ASK_SOURCES='knowledge,sessions')
+            self.assertEqual(result.returncode, 2, args)
+            self.assertIn('סגור ללקוח הזה', result.stderr, args)
+        result = self.ask('session', 'abcd', ASK_SOURCES='knowledge')
+        self.assertIn('המקור sessions סגור', result.stderr)
+
+    def test_default_search_uses_only_open_sources(self):
+        result = self.ask('x', '--json', ASK_SOURCES='knowledge')
+        self.assertEqual(json.loads(result.stdout)['sources'], ['knowledge'])
+        self.assertEqual(self.ask('x', ASK_SOURCES='comms').returncode, 2)
+
+    def test_remote_client(self):
+        import http.server
+        import threading
+        seen = {}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                seen['path'] = self.path
+                seen['auth'] = self.headers['Authorization']
+                seen['argv'] = json.loads(self.rfile.read(int(self.headers['Content-Length'])))['argv']
+                body = json.dumps({'stdout': 'תוצאה\n', 'stderr': 'אזהרה\n', 'code': 3}).encode()
+                self.send_response(200)
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        token = self.home / 'token'
+        token.write_text('secret-token\n')
+        base = f'http://127.0.0.1:{server.server_port}'
+        result = self.ask('מונח', '--comms', '-n', '3', ASK_REMOTE=base, ASK_REMOTE_TOKEN_FILE=str(token))
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (3, 'תוצאה\n', 'אזהרה\n'))
+        self.assertEqual(seen, {'path': '/api/cli', 'auth': 'Bearer secret-token', 'argv': ['מונח', '--comms', '-n', '3']})
+        result = self.ask('x', ASK_REMOTE=base, ASK_REMOTE_TOKEN_FILE=str(self.home / 'missing'))
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('ASK_REMOTE_TOKEN_FILE', result.stderr)
+        result = self.ask('x', ASK_REMOTE='http://127.0.0.1:9', ASK_REMOTE_TOKEN_FILE=str(token))
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('אין חיבור לשרת ask', result.stderr)
+
+
 if __name__ == '__main__':
     unittest.main()
