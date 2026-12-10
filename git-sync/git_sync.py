@@ -508,14 +508,20 @@ class Sync:
     def relink_tree(self, path, moves, removed):
         """Rewrite, in the tree at `path`, every Markdown link to a moved note. Returns the files it
         changed and the links left pointing at a deleted note."""
-        files = names(self.private_git(path, "ls-files", "-z"))
+        modes = {}
+        for item in self.private_git(path, "ls-files", "-s", "-z").split(b"\0"):
+            if item:
+                info, name = item.split(b"\t", 1)
+                modes[name.decode("utf-8")] = info.split()[0].decode()
+        files = list(modes)
         result, origins, gone = Tree(files), {new: old for old, new in moves.items()}, frozenset(removed)
         changed, broken = set(), []
         for name in files:
-            if not name.endswith(".md") or generated_path(name):
+            # Regular files only: a tracked symlink (AGENTS.md → CLAUDE.md) is a link target, not a page.
+            if modes[name] != "100644" or not name.endswith(".md") or generated_path(name):
                 continue
             file = safe_file(path, name)
-            if file.is_symlink() or not file.is_file():
+            if not file.is_file():
                 continue
             data = file.read_bytes()
             new, lost = relink_bytes(name, data, moves, result, origins.get(name), gone)

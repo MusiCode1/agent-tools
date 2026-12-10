@@ -584,6 +584,19 @@ class SyncTest(unittest.TestCase):
         self.assertIn("הועבר: library/two.md → library/sub/two.md", text)
         self.assertIn("עודכנו קישורים ב־2 קבצים", text)
 
+    def test_tracked_symlink_to_a_page_is_not_relinked(self):
+        # A knowledge repository keeps symlinks such as AGENTS.md at its root. Found on a laptop on
+        # 2026-12-10: the link pass stopped on it with symlink_path.
+        (self.a / "AGENTS.md").symlink_to("home.md")
+        self.commit(self.a, ["AGENTS.md"])
+        self.g(self.a, "push", "origin", "main")
+        self.move(self.a, "library/two.md", "library/sub/two.md")
+        result = self.sync()
+        self.assertEqual(result["status"], "synced", result)
+        self.assertEqual(result["moved"], [{"from": "library/two.md", "to": "library/sub/two.md"}])
+        self.assertTrue((self.a / "AGENTS.md").is_symlink())
+        self.assertEqual(self.g(self.remote, "ls-tree", "main", "AGENTS.md").split()[0], b"120000")
+
     def test_hebrew_names_and_obsidian_shortest_link_outside_the_notes(self):
         name = "סיכום פגישה — Example ועוד.md"
         self.add_shared("library/פרויקטים/" + name)
