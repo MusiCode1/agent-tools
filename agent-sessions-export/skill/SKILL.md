@@ -36,7 +36,7 @@ Antigravity (ה־CLI והשיחות שלו ב־T3 Code).
 
 ## חיפוש סשנים ב־`ask`
 
-ה־DB מתעדכן ע"י `agent-sessions-export.timer` כל 20 דקות. `ask` מחפש בו
+ה־DB הוא מסד הסשנים המרכזי ב־netcup-01, ומתעדכן שם כל 20 דקות. `ask` מחפש בו
 ובאינדקס הידע; `--sessions` מצמצם לסשנים בלבד. הוא מציג קטע הקשר ומזהה
 קצר שאפשר להעביר ל־`ask session`.
 
@@ -53,21 +53,28 @@ ask 'שיבוץ' --sessions --json # פלט למכונה
 מחזיר גם את כל שדות רשומת הסשן מה־DB. מזהה מלא שמתחיל במקף מעבירים
 אחרי `--`: ‏`ask session --json -- "$SID"`.
 
-🛑 **אל תניח נתיב-מסד קבוע.** `ask` קורא את `db_path` מתוך
-`~/.config/agent-sessions/config.json`, ואם הקובץ חסר — משתמש ב־
-`~/.local/state/agent-sessions/sessions.db`. שרשרת הקדימות של **היצואן**
-ושל כלי התחזוקה הישן היא:
+🛑 **המסד הוא המסד המרכזי ב־netcup-01 מ־2.12.2026, לא קובץ מקומי.** ‏`sq` רץ
+דרך `~/.local/lib/agent-sessions/central-run` עם `~/.config/agent-sessions/central/reader.env`,
+ו־`ask` ב־violate9 שולח את הבקשה לשירות ask בקונטיינר `ask-stack` ב־netcup-01. ב־violate9 המסד
+המקומי `~/.local/state/agent-sessions/sessions.db` נמחק ב־3.12 אחרי גיבוי מאומת, ו־`~/.cache/agent-sessions/`
+אינו קיים. היעדרם אינו תקלה. ב־netcup-01 המסד המקומי עדיין קיים, קפוא, ואינו מקור.
+
+- **שאילתת SQL** (טווח זמן, ספירות, הצלבות): סקריפט Bun בסביבת הקריאה, לפי הסעיף
+  "שאילתת SQL מול המסד המרכזי" ב־`agents-config/wiki/software/basic-memory/runbooks/agent-sessions-archive.md`.
+  תשובה גדולה נכשלת ב־`RESPONSE_TOO_LARGE`, ולכן מחלקים לפרוסות זמן.
+- **תוויות המכונה:** ‏`srv1812097` הוא violate9, ‏`netcup-tzlev` הוא mission13, ו־`netcup-01`
+  כולל רק סשנים שרצו בתוך קונטיינר `agents`.
+- 🛑 **שאריות שאינן מקור:** ‏`agent-sessions-sync.service` במצב `failed`, ונקודת הייצוא
+  `sessions-sync@` ב־netcup-01, שעונה ממסד מקומי קפוא מ־24.11. אין להשתמש בהן.
+- 🛑 **אין להריץ `export.ts --apply` ב־violate9.** הכתיבה שמורה למחזור התחזוקה. בלי
+  `SESSIONS_DB_URL` היצואן חוזר לשרשרת שלהלן ויוצר מסד מקומי יתום.
+
+שרשרת הקדימות של היצואן (`connection.ts`, ‏`dbTarget`):
 
 ```
---db <path>  →  $AGENT_SESSIONS_DB  →  db_path ב-~/.config/agent-sessions/config.json
-             →  ברירת-מחדל: ~/.cache/agent-sessions/sessions.db
+--db <path>  →  $SESSIONS_DB_URL (שרת, או file:)  →  $AGENT_SESSIONS_DB
+             →  db_path ב-~/.config/agent-sessions/config.json  →  ~/.cache/agent-sessions/sessions.db
 ```
-
-לראות את הנתיב בפועל: `grep db_path ~/.config/agent-sessions/config.json`.
-
-**על violate9 (נמדד 01/11/2026):** הקונפיג מצביע על —
-`~/.local/state/agent-sessions/sessions.db` (2.9GB). התיקייה `~/.cache/agent-sessions/`
-**אינה קיימת** כאן; מי שיחפש אותה יסיק בטעות שאין מסד.
 
 ⚠️ **ואל תתבלבל עם** `~/.local/share/coding-agent-search/agent_search.db` —
 זה המסד של **`cass`**, כלי אחר. תוכנו קפוא מ-06/09/2026, אבל `export.ts`
@@ -136,13 +143,9 @@ ask session --json -- "$SID" | jq '.session'              # מטא-דאטה מל
 
 ## לרענן עכשיו
 
-```bash
-agent-sessions-refresh --quiet    # ~3 שניות
-```
-
-**מתי זה נחוץ:** כשהשיחה הנוכחית עוד לא מופיעה ב־`ask`, בלי קשר לפורמט
-המקור. הרענון מעדכן את ה־DB; הוא אינו מחכה לקליטה ב־Recoll.
-בלי טריגר, הטיימר רץ ממילא כל 20 דקות.
+אין רענון מיידי מ־violate9. מחזור התחזוקה ב־netcup-01 מושך את violate9 ואת mission13
+כל 20 דקות, ושיחה חדשה מופיעה ב־`ask` אחרי המחזור הבא. ‏`agent-sessions-refresh`
+רק מדפיס הודעה על כך. הפעלה ידנית של המחזור נעשית במארח netcup-01, באישור תפעולי.
 
 ## מה יש בארכיון שאין במקור
 
@@ -164,16 +167,17 @@ agent-sessions-refresh --quiet    # ~3 שניות
 
 ## תפעול
 
-| יחידה | מתי |
-|---|---|
-| `agent-sessions-export.timer` | כל 20 דק׳ |
-| `nightly-search-index.timer` | 04:00 — אינדקסי Recoll של הידע והיומן, ועדכון DB הסשנים |
-| `recoll-full-rebuild.timer` | 1 לחודש — `recollindex -z` |
+| יחידה | איפה | מתי |
+|---|---|---|
+| `sessions-db-maintain.timer` | מארח netcup-01 | כל 20 דק׳: ייצוא מ־`agents`, משיכה מ־mission13 ומ־violate9, גיבוי |
+| `agent-sessions-health.timer` | violate9 ו־netcup-01 | לילי — השוואת המקורות שעל הדיסק למסד |
+| `nightly-search-index.timer` | violate9 | 04:00 — אינדקסי Recoll של הידע והיומן |
+| `recoll-full-rebuild.timer` | violate9 | 1 לחודש — `recollindex -z` |
 
 ```bash
 systemctl --user list-timers | grep -E 'agent-sessions|recoll|nightly'
-journalctl --user -u agent-sessions-export.service -n 20
 ```
 
-**רנבוקים:** `agents-config/wiki/software/basic-memory/runbooks/agent-sessions-archive.md`
+**רנבוקים:** `agents-config/agents/infra/netcup-01/sessions-db/README.md` (המסד המרכזי),
+`agents-config/wiki/software/basic-memory/runbooks/agent-sessions-archive.md`
 ו־`agents-config/wiki/vendors/cursor/runbooks/cursor-store-db-format.md`.
