@@ -106,6 +106,11 @@ def problem_lines(problem):
     if mine is False:
         # Not this person's to fix here, so without the paste-in fix.
         return lines + ["  לא מהשינויים שלך: הקובץ כבר היה בריפו.", "  " + message.rstrip(":")]
+    if problem.get("header_added"):
+        # The sync wrote the template into the note: nothing to paste, only the title to fill in.
+        return lines + ["  פתק שלך. הוספתי בראשו תבנית כותרת. " + (
+            "נשאר למלא בה את title (ב־Obsidian: בחלונית Properties) ולהריץ שוב." if problem.get("code") == "missing_title"
+            else message)]
     lines.append("  " + ("פתק שלך. " if mine else "") + message)
     # Not indented: it is copied into the note, where a header must start at the first column.
     return lines + problem.get("fix", "").splitlines()
@@ -164,6 +169,8 @@ def moves_lines(result):
     lines = listed([f"הועבר: {m['from']} → {m['to']}" for m in result.get("moved", [])])
     lines += listed(["נמחק: " + path for path in result.get("deleted", [])])
     lines += ["  " + KEPT.get(k.get("why"), "נשמר: {path}").format_map(Fields(k)) for k in result.get("kept", [])]
+    lines += ["  נוספה כותרת: " + h["path"] + (f" (title: {h['title']})" if h.get("title") else "")
+              for h in result.get("headers", [])]
     relinked = result.get("relinked", [])
     if relinked:
         lines.append("  עודכנו קישורים בקובץ אחד: " + relinked[0] if len(relinked) == 1 else

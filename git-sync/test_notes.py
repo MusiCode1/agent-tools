@@ -740,15 +740,66 @@ class SyncTest(unittest.TestCase):
         self.initial = oid(self.a)
 
     def test_own_invalid_note_is_described_and_nothing_is_saved(self):
-        self.write(self.a, "library/רשימה חדשה.md", b"no header\n")
+        # A header that is there but incomplete: a template would add a second one, so it is described.
+        self.write(self.a, "library/רשימה חדשה.md", b"---\ntags: [x]\n---\nbody\n")
         result = self.stops("validation_failed")
         self.assertEqual([(p["code"], p["path"], p["mine"]) for p in result["problems"]],
                          [("missing_header", "library/רשימה חדשה.md", True)])
         self.assertFalse(result["saved_locally"])
+        self.assertNotIn("headers", result)
+        self.assertEqual((self.a / "library/רשימה חדשה.md").read_bytes(), b"---\ntags: [x]\n---\nbody\n")
         self.assertEqual(oid(self.a), self.initial)
         text = explain.failure(result)
         for part in ["קובץ אחד לא עבר בדיקה", "פתק שלך", 'title: "רשימה חדשה"', "audience: [human]", "לא נדחף כלום"]:
             self.assertIn(part, text)
+
+    def test_note_without_a_header_gets_the_template_and_waits_for_a_title(self):
+        """Decided 2026-12-10: the header is added for the person, who only fills in the title."""
+        name = "library/רשימה חדשה.md"
+        self.write(self.a, name, b"no header\n")
+        (self.a / name).chmod(0o644)
+        result = self.stops("validation_failed")
+        self.assertEqual([(p["code"], p["path"], p["mine"], p["header_added"]) for p in result["problems"]],
+                         [("missing_title", name, True, True)])
+        self.assertEqual(result["headers"], [{"path": name, "title": ""}])
+        self.assertEqual((self.a / name).read_bytes(), b'---\ntitle: ""\naudience: [human]\n---\nno header\n')
+        self.assertEqual((self.a / name).stat().st_mode & 0o777, 0o644)
+        self.assertEqual(oid(self.a), self.initial)
+        text = explain.failure(result)
+        for part in ["הוספתי בראשו תבנית כותרת", "נשאר למלא בה את title", "לא נדחף כלום"]:
+            self.assertIn(part, text)
+        self.assertNotIn("להדביק", text)
+        self.write(self.a, name, (self.a / name).read_bytes().replace(b'title: ""', "title: רשימה".encode()))
+        self.assertEqual(self.sync()["status"], "synced")
+        self.assertEqual(self.g(self.remote, "show", "main:" + name),
+                         "---\ntitle: רשימה\naudience: [human]\n---\nno header\n".encode())
+
+    def test_note_with_a_heading_gets_it_as_its_title_and_goes_out(self):
+        name = "library/מכתב.md"
+        body = "# המכתב השני\r\nגוף\r\n".encode()
+        self.write(self.a, name, body)
+        result = self.sync()
+        self.assertEqual(result["status"], "synced")
+        self.assertEqual(result["headers"], [{"path": name, "title": "המכתב השני"}])
+        expected = '---\r\ntitle: "המכתב השני"\r\naudience: [human]\r\n---\r\n'.encode() + body
+        self.assertEqual(self.g(self.remote, "show", "main:" + name), expected)
+        self.assertEqual((self.a / name).read_bytes(), expected)
+        self.assertEqual(self.g(self.a, "status", "--porcelain"), b"")
+        self.assertIn("נוספה כותרת: library/מכתב.md (title: המכתב השני)", explain.success(result))
+
+    def test_note_edited_while_its_template_is_added_keeps_the_edit(self):
+        name = "library/רשימה חדשה.md"
+        self.write(self.a, name, b"no header\n")
+        test = self
+
+        class Editing(Sync):
+            def run_validator(self, path, command, *args, **kwargs):
+                found = super().run_validator(path, command, *args, **kwargs)
+                test.write(test.a, name, b"no header, and a line typed meanwhile\n")
+                return found
+
+        self.assertNotIn("headers", self.stops("validation_failed", cls=Editing))
+        self.assertEqual((self.a / name).read_bytes(), b"no header, and a line typed meanwhile\n")
 
     def test_old_problem_fixed_on_remote_does_not_block_local_notes(self):
         """The base is broken and the fix is on the remote: it must be possible to reach it."""
@@ -829,7 +880,7 @@ class SyncTest(unittest.TestCase):
         self.assertIn("plain text complaint {x}", explain.failure(result))
 
     def test_cli_explains_to_a_person_and_keeps_json_for_scripts(self):
-        self.write(self.a, "library/one.md", b"no header\n")
+        self.write(self.a, "library/one.md", b"---\ntags: [x]\n---\nno title\n")
         cfg = self.base / "profile.json"
         cfg.write_text(json.dumps({k: (str(v) if isinstance(v, Path) else v)
                                    for k, v in dataclasses.asdict(self.config).items()}))

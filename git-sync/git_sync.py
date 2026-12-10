@@ -118,12 +118,12 @@ def safe_file(root, name):
     raise Stop("path_outside_repository", path=name)
 
 
-def atomic_write(path, data):
+def atomic_write(path, data, mode=0o600):
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     temporary = path.with_name(path.name + "." + uuid.uuid4().hex + ".tmp")
     try:
         with temporary.open("xb") as stream:
-            os.chmod(temporary, 0o600)
+            os.chmod(temporary, mode)
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
@@ -139,6 +139,31 @@ def atomic_write(path, data):
 
 def names(raw):
     return [x.decode("utf-8") for x in raw.split(b"\0") if x]
+
+
+def rewrite(path, data):
+    """Replace a file in the person's working tree, keeping its permissions."""
+    atomic_write(path, data, path.stat().st_mode & 0o777 if path.is_file() else 0o644)
+
+
+def with_header(data, template):
+    """`data` with the validator's `template` at its top, in the file's own line endings, after a
+    byte-order mark. None when the file already starts a header: a second one would only break it."""
+    bom = b"\xef\xbb\xbf" if data.startswith(b"\xef\xbb\xbf") else b""
+    body = data[len(bom):]
+    if body.lstrip().startswith(b"---"):
+        return None
+    head = template.encode("utf-8")
+    head += b"" if head.endswith(b"\n") else b"\n"
+    if body.split(b"\n", 1)[0].endswith(b"\r"):
+        head = head.replace(b"\n", b"\r\n")
+    return bom + head + body
+
+
+def header_title(data):
+    match = FRONTMATTER.match(data.removeprefix(b"\xef\xbb\xbf"))
+    meta = yaml.safe_load(match.group(1)) if match else None
+    return str(meta.get("title") or "") if isinstance(meta, dict) else ""
 
 
 def tree(root, ref):
@@ -259,6 +284,7 @@ class Sync:
         self.allow_deletions = False  # --allow-deletions: more than MAX_DELETIONS at once is intended
         # What this run did with local moves and deletions, for the result.
         self.moved, self.deleted, self.kept, self.relinked, self.broken = {}, [], [], set(), []
+        self.headers = []             # notes of yours that got the validator's header template
 
     def say(self, message):
         if self.progress is not None:
@@ -437,7 +463,7 @@ class Sync:
         problems = []
         for problem in found:
             name = problem.get("path") or ""
-            problems.append({**{k: str(problem.get(k) or "") for k in ("code", "path", "message", "fix")},
+            problems.append({**{k: str(problem.get(k) or "") for k in ("code", "path", "message", "fix", "template")},
                              "mine": name in self.mine if name else None})
         if result.returncode == 0:
             for name in sorted({p["path"] for p in problems} - self.deferred):
@@ -456,6 +482,41 @@ class Sync:
         result, problems = self.run_validator(path, command, defer=defer)
         if result.returncode:
             raise self.rejected("validation_failed", result, problems, "validation-error.txt", command=command)
+
+    def validate_notes(self, scratch, selected):
+        """The check of the local commit. A note of yours with no header at all gets the template the
+        validator offers at its top: audience by its folder, title from its first heading or empty.
+        With a title the sync goes on; with an empty one it stops, and the template is in your working
+        tree, ready to fill in. Decided 2026-12-10."""
+        result, problems = self.run_validator(scratch, "pre-commit", defer=True)
+        if not result.returncode:
+            return
+        added = {}
+        for problem in problems:
+            name = problem["path"]
+            if problem.get("template") and name in selected and name not in added:
+                before = safe_file(scratch, name).read_bytes()
+                after = with_header(before, problem["template"])
+                if after is not None:
+                    atomic_write(safe_file(scratch, name), after)
+                    added[name] = (before, after)
+        if added:
+            self.stage(scratch, set(added))
+            result, problems = self.run_validator(scratch, "pre-commit", defer=True)
+            self.headers = [{"path": name, "title": header_title(after)} for name, (_, after) in sorted(added.items())]
+        if not result.returncode:
+            return                    # the working tree gets the notes with their headers with the rest
+        written = []
+        for name, (before, after) in sorted(added.items()):
+            target = safe_file(self.root, name)
+            if target.is_file() and target.read_bytes() == before:   # not if you are editing it now
+                rewrite(target, after)
+                written.append(name)
+        for problem in problems:
+            problem["header_added"] = problem["path"] in written
+        self.headers = [h for h in self.headers if h["path"] in written]
+        raise self.rejected("validation_failed", result, problems, "validation-error.txt",
+                            command="pre-commit", **({"headers": self.headers} if self.headers else {}))
 
     def stage(self, path, paths):
         # A literal NUL-delimited enumeration, never a directory, glob or -A.
@@ -578,7 +639,7 @@ class Sync:
             raise Stop("unexpected_generated_change")
         self.stage(scratch, changed - set(deleted))   # deletions are staged already, and gone from the index
         self.say("בודק את תוכן הפתקים (pre-commit)…")
-        self.validate(scratch, defer=True)
+        self.validate_notes(scratch, selected)
         expected_tree = oid(scratch, self.private_git(scratch, "write-tree").decode().strip())
         self.checkpoint("before_stage", selected=selected, deleted=deleted, staged_paths=sorted(changed))
         self.guard(head, files, index)
@@ -588,7 +649,7 @@ class Sync:
         for name in sorted(changed - set(deleted)):
             data, target = safe_file(scratch, name).read_bytes(), safe_file(self.root, name)
             if not target.is_file() or target.read_bytes() != data:
-                atomic_write(target, data)
+                rewrite(target, data)
                 rewritten.add(name)
         expected_files = self.fingerprint()
         # Only those may have changed since the initial snapshot.
@@ -698,10 +759,10 @@ class Sync:
         return None, self.conflict_copy(name, left, left_blob, right_blob)
 
     def summary(self):
-        """What happened to local moves and deletions; only what there is."""
+        """What happened to local moves, deletions and headers; only what there is."""
         result = {"moved": [{"from": old, "to": new} for old, new in sorted(self.moved.items())],
                   "deleted": self.deleted, "kept": self.kept, "relinked": sorted(self.relinked),
-                  "broken_links": self.broken}
+                  "broken_links": self.broken, "headers": self.headers}
         return {key: value for key, value in result.items() if value}
 
     def merge_candidate(self, local, remote, attempt):
