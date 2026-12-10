@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 import unittest
+from urllib.parse import quote
 
 import yaml
 
@@ -262,18 +263,19 @@ class SyncTest(unittest.TestCase):
             self.assertEqual(path.read_bytes(), b"owned elsewhere")
             path.unlink()
 
-    def test_protected_dirty_file_and_local_delete_stop(self):
+    def test_protected_dirty_file_and_deleted_file_that_is_not_a_note_stop(self):
         self.write(self.a, "tool.py", b"another agent\n")
         self.stops("protected_local_change")
         self.write(self.a, "tool.py", self.files["tool.py"])
-        (self.a / "library/one.md").unlink()
-        self.stops("unsupported_local_change")
+        (self.a / "tool.py").unlink()
+        result = self.stops("unsupported_local_change")
+        self.assertIn("(נמחק): tool.py", explain.failure(result))
         self.assertEqual(oid(self.a), self.initial)
 
-    def test_committed_local_delete_and_modify_delete_conflict_stop(self):
-        (self.a / "library/two.md").unlink()
-        self.commit(self.a, ["library/two.md"])
-        self.stops("local_deletion_or_rename")
+    def test_deleted_file_that_is_not_a_note_in_a_commit_made_by_hand_stops(self):
+        (self.a / "tool.py").unlink()
+        self.commit(self.a, ["tool.py"])
+        self.assertEqual(self.stops("local_deletion_or_rename")["path"], "tool.py")
         self.assertEqual(oid(self.remote, "main"), self.initial)
 
     def test_modify_delete_conflict_stops_after_local_commit(self):
@@ -538,6 +540,177 @@ class SyncTest(unittest.TestCase):
         self.remote_move(("agents/rules/example.md", "agents/rules/moved/example.md"))
         self.assertEqual(self.sync()["status"], "synced")
         self.command_gate(self.a, "pre-commit")
+
+    # Local moves and deletions (decided 2026-12-10): a move goes in as a move and the links follow
+    # it; a deletion goes in, but never over an edit made elsewhere.
+
+    def move(self, repo, before, after):
+        """A move the way an editor makes it: the file system only, nothing staged."""
+        (repo / after).parent.mkdir(parents=True, exist_ok=True)
+        (repo / before).rename(repo / after)
+
+    def remote_delete(self, path):
+        self.g(self.b, "pull", "--ff-only")
+        self.g(self.b, "rm", "-q", "--", path)
+        self.g(self.b, "commit", "-m", "delete fixture")
+        self.g(self.b, "push", "origin", "main")
+
+    def linked_pages(self):
+        """A note and an agents/ page (not a note) that both link to library/two.md."""
+        self.add_shared("library/index.md")
+        self.write(self.a, "library/index.md", note("[Two](two.md) and [web](https://example.invalid/two.md)\n"))
+        self.write(self.a, "agents/tasks/log.md", note("- [the note](../../library/two.md)\n", audience=["agents"]))
+        self.commit(self.a, ["library/index.md", "agents/tasks/log.md"])
+        self.g(self.a, "push", "origin", "main")
+
+    def test_local_move_goes_in_as_a_move_and_links_follow(self):
+        self.linked_pages()
+        self.move(self.a, "library/two.md", "library/sub/two.md")
+        self.assertEqual(Sync(self.config).inspect()["moves"], [{"from": "library/two.md", "to": "library/sub/two.md"}])
+        result = self.sync()
+        self.assertEqual(result["status"], "synced")
+        self.assertEqual(result["moved"], [{"from": "library/two.md", "to": "library/sub/two.md"}])
+        self.assertEqual(result["relinked"], ["agents/tasks/log.md", "library/index.md"])
+        self.assertEqual(self.g(self.remote, "show", "main:library/sub/two.md"), self.files["library/two.md"])
+        self.assertIn(b"R100\tlibrary/two.md\tlibrary/sub/two.md",
+                      self.g(self.remote, "show", "--format=", "--name-status", "-M", "main"))
+        self.assertEqual(self.g(self.remote, "show", "main:library/index.md"),
+                         note("[Two](sub/two.md) and [web](https://example.invalid/two.md)\n"))
+        self.assertEqual(self.g(self.remote, "show", "main:agents/tasks/log.md"),
+                         note("- [the note](../../library/sub/two.md)\n", audience=["agents"]))
+        self.assertEqual((self.a / "agents/tasks/log.md").read_bytes(), self.g(self.remote, "show", "main:agents/tasks/log.md"))
+        self.assertEqual(self.g(self.a, "status", "--porcelain", "--untracked-files=no"), b"")
+        text = explain.success(result)
+        self.assertIn("הועבר: library/two.md → library/sub/two.md", text)
+        self.assertIn("עודכנו קישורים ב־2 קבצים", text)
+
+    def test_hebrew_names_and_obsidian_shortest_link_outside_the_notes(self):
+        name = "סיכום פגישה — Example ועוד.md"
+        self.add_shared("library/פרויקטים/" + name)
+        page = "agents/tasks/תחזוקה/walkthrough.md"
+        encoded = "../../../library/%D7%A4%D7%A8%D7%95%D7%99%D7%A7%D7%98%D7%99%D7%9D/" + quote(name)
+        self.write(self.a, page, note(f"- [הסיכום]({encoded}) נשמר\n", audience=["agents"]))
+        self.commit(self.a, [page])
+        self.g(self.a, "push", "origin", "main")
+        self.move(self.a, "library/פרויקטים/" + name, "library/פרויקטים/נושאים-שונים/" + name)
+        # Obsidian updated the link in its "shortest path" form, which only Obsidian resolves.
+        self.write(self.a, page, note(f"- [הסיכום]({name.replace(' ', '%20')}) נשמר\n", audience=["agents"]))
+        result = self.sync()
+        self.assertEqual(result["status"], "synced")
+        target = "../../../library/" + quote("פרויקטים/נושאים-שונים/" + name)
+        self.assertEqual(self.g(self.remote, "show", "main:" + page),
+                         note(f"- [הסיכום]({target}) נשמר\n", audience=["agents"]))
+
+    def test_other_edits_outside_the_notes_still_stop_next_to_a_move(self):
+        self.linked_pages()
+        self.move(self.a, "library/two.md", "library/sub/two.md")
+        self.write(self.a, "agents/tasks/log.md", note("- [the note](../../library/sub/two.md)\nmore\n", audience=["agents"]))
+        self.assertEqual(self.stops("protected_local_change")["path"], "agents/tasks/log.md")
+        self.assertEqual(oid(self.remote, "main"), oid(self.a))
+
+    def test_local_delete_goes_in_and_links_left_behind_are_reported(self):
+        self.linked_pages()
+        before = oid(self.a)
+        (self.a / "library/two.md").unlink()
+        result = self.sync()
+        self.assertEqual(result["deleted"], ["library/two.md"])
+        self.assertFalse(self.g(self.remote, "ls-tree", "--name-only", "main", "library/two.md"))
+        self.assertEqual(sorted(b["path"] for b in result["broken_links"]), ["agents/tasks/log.md", "library/index.md"])
+        self.assertIn("קישורים לפתק שנמחק", explain.success(result))
+        self.assertNotEqual(oid(self.remote, "main"), before)
+
+    def test_many_deletions_wait_for_confirmation_but_moves_do_not_count(self):
+        paths = [f"library/batch/{i}.md" for i in range(6)]
+        self.add_shared(*paths)
+        for path in paths:
+            self.move(self.a, path, path.replace("batch", "archive"))
+        self.assertEqual(len(self.sync()["moved"]), 6)
+        for path in paths:
+            (self.a / path.replace("batch", "archive")).unlink()
+        head = oid(self.a)
+        result = self.stops("many_deletions")
+        self.assertEqual((result["count"], oid(self.a), oid(self.remote, "main")), (6, head, head))
+        self.assertIn("--allow-deletions", explain.failure(result))
+        sync = Sync(self.config)
+        sync.allow_deletions = True
+        self.assertEqual(len(sync.sync(editor_paused=True)["deleted"]), 6)
+
+    def test_local_move_and_remote_edit_meet_at_the_new_place(self):
+        self.move(self.a, "library/one.md", "library/sub/one.md")
+        remote = self.files["library/one.md"].replace(b"ten\n", b"ten\nremote line\n")
+        self.remote_change("library/one.md", remote)
+        result = self.sync()
+        self.assertEqual((result["status"], result["copies"]), ("synced", []))
+        self.assertEqual(self.g(self.remote, "show", "main:library/sub/one.md"), remote)
+        self.assertFalse(self.g(self.remote, "ls-tree", "--name-only", "main", "library/one.md"))
+
+    def test_local_move_with_an_edit_that_conflicts_keeps_both_at_the_new_place(self):
+        local = self.files["library/one.md"].replace(b"five\n", b"FIVE here\n")
+        self.move(self.a, "library/one.md", "library/sub/one.md")
+        self.write(self.a, "library/sub/one.md", local)
+        remote = self.files["library/one.md"].replace(b"five\n", b"FIVE there\n")
+        self.remote_change("library/one.md", remote)
+        result = self.sync()
+        self.assertEqual(result["status"], "copies_created")
+        self.assertEqual((self.a / "library/sub/one.md").read_bytes(), remote)
+        self.assertTrue(result["copies"][0].startswith("library/sub/one (conflict phone-"))
+        self.assertIn(b"FIVE here", (self.a / result["copies"][0]).read_bytes())
+        self.assertFalse((self.a / "library/one.md").exists())
+
+    def test_local_delete_never_wins_over_a_remote_edit(self):
+        (self.a / "library/one.md").unlink()
+        remote = self.remote_change("library/one.md", note("edited there\n"))
+        result = self.sync()
+        self.assertEqual(result["kept"], [{"path": "library/one.md", "why": "edited_remotely"}])
+        self.assertEqual((self.a / "library/one.md").read_bytes(), note("edited there\n"))
+        self.assertEqual(self.g(self.remote, "show", "main:library/one.md"), note("edited there\n"))
+        self.assertIn("לא נמחק, כי בינתיים נערך בשרת", explain.success(result))
+        self.assertNotEqual(oid(self.remote, "main"), remote)
+
+    def test_local_delete_of_a_note_moved_remotely_keeps_it_there(self):
+        (self.a / "library/two.md").unlink()
+        self.remote_move(("library/two.md", "library/sub/two.md"))
+        result = self.sync()
+        self.assertEqual(result["kept"], [{"path": "library/sub/two.md", "why": "moved_remotely", "from": "library/two.md"}])
+        self.assertEqual((self.a / "library/sub/two.md").read_bytes(), self.files["library/two.md"])
+
+    def test_local_move_of_a_note_deleted_remotely_keeps_it(self):
+        self.move(self.a, "library/two.md", "library/sub/two.md")
+        self.remote_delete("library/two.md")
+        result = self.sync()
+        self.assertEqual(result["kept"], [{"path": "library/sub/two.md", "why": "deleted_remotely"}])
+        self.assertEqual(self.g(self.remote, "show", "main:library/sub/two.md"), self.files["library/two.md"])
+
+    def test_moves_to_two_places_stop_until_one_is_chosen(self):
+        self.move(self.a, "library/two.md", "library/here/two.md")
+        self.remote_move(("library/two.md", "library/there/two.md"))
+        result = self.stops("rename_conflict")
+        self.assertEqual((result["here"], result["there"]), ("library/here/two.md", "library/there/two.md"))
+        self.assertIn("להעביר אותו גם כאן ל־library/there/two.md", explain.failure(result))
+        self.move(self.a, "library/here/two.md", "library/there/two.md")
+        self.assertEqual(self.sync()["status"], "synced")
+
+    def test_move_onto_a_file_the_remote_created_stops(self):
+        self.move(self.a, "library/two.md", "library/sub/new.md")
+        self.remote_change("library/sub/new.md", note("a different note\n"))
+        self.assertEqual(self.stops("move_collision")["path"], "library/sub/new.md")
+        self.assertTrue((self.a / "library/sub/new.md").exists())
+
+    def test_move_committed_by_hand_next_to_a_remote_edit_of_a_linking_page(self):
+        """What happened on a laptop (2026-12-10): a move and its link fix were committed by hand,
+        and the agents/ page with the link changed on the remote too."""
+        self.linked_pages()
+        self.g(self.a, "mv", "--", "library/two.md", "library/two-moved.md")
+        self.write(self.a, "agents/tasks/log.md", note("- [the note](two-moved.md)\n", audience=["agents"]))
+        self.commit(self.a, ["agents/tasks/log.md"])
+        self.remote_change("agents/tasks/log.md", note("- [the note](../../library/two.md)\n- remote line\n",
+                                                       audience=["agents"]))
+        result = self.sync()
+        self.assertEqual(result["status"], "synced")
+        self.assertEqual(self.g(self.remote, "show", "main:agents/tasks/log.md"),
+                         note("- [the note](../../library/two-moved.md)\n- remote line\n", audience=["agents"]))
+        self.assertEqual(self.g(self.remote, "show", "main:library/index.md"),
+                         note("[Two](two-moved.md) and [web](https://example.invalid/two.md)\n"))
 
     def test_invalid_metadata_does_not_stage_or_commit(self):
         self.write(self.a, "library/one.md", b"missing metadata\n")

@@ -6,7 +6,7 @@
 #   git-sync install <profile.json> [--replace]   install a profile from its repository
 #
 # The profile is $GIT_SYNC_CONFIG, or --config PATH, or
-# ~/.config/knowledge-git-sync/profile.json. Extra flags pass through (--quiet, --json).
+# ~/.config/knowledge-git-sync/profile.json. Extra flags pass through (--quiet, --json, --allow-deletions).
 # notes mode: running `sync` by hand is the statement that no editor is writing.
 set -euo pipefail
 
@@ -15,8 +15,10 @@ config=${GIT_SYNC_CONFIG:-${KNOWLEDGE_SYNC_CONFIG:-$HOME/.config/knowledge-git-s
 python=$HOME/.local/share/knowledge-git-sync/venv/bin/python
 [[ -x "$python" ]] || python=python3
 
-command=${1:-sync}
-[[ $# -gt 0 ]] && shift
+case ${1:-} in
+  ""|-*) command=sync ;;   # only flags: sync with them (knowledge-sync --allow-deletions)
+  *) command=$1; shift ;;
+esac
 if [[ ${1:-} == --config ]]; then config=$2; shift 2; fi
 case "$command" in
   sync)

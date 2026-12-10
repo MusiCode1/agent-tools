@@ -7,7 +7,16 @@ from __future__ import annotations
 
 MANUAL = "צריך למזג ידנית."
 PROFILE = "הפרופיל אינו תקין ({reason})."
+NOTES_ONLY = "הסנכרון מעביר ומוחק רק פתקי md ב־library וב־wiki."
 MAX_PROBLEMS = 20
+MAX_LISTED = 10
+# git status codes, for the few that reach a person.
+CHANGES = {" D": "נמחק", " T": "סוג הקובץ השתנה", " A": "נוסף", "UU": "התנגשות"}
+KEPT = {
+    "edited_remotely": "לא נמחק, כי בינתיים נערך בשרת: {path}",
+    "moved_remotely": "לא נמחק, כי בינתיים הועבר בשרת: {path}",
+    "deleted_remotely": "נמחק בשרת, אבל נשמר כי העברת אותו: {path}",
+}
 
 REASONS = {
     # The state of the working copy.
@@ -22,7 +31,10 @@ REASONS = {
     "insecure_state_directory": "תיקיית המצב פתוחה למשתמשים אחרים. לתקן עם chmod 700.",
     "sync_already_running": "סנכרון אחר כבר רץ. לחכות שיסתיים.",
     # Local files.
-    "unsupported_local_change": "שינוי שהסנכרון לא מטפל בו ({change}): {path}\nמחיקה או שינוי שם מקמטים ידנית.",
+    "unsupported_local_change": "שינוי שהסנכרון לא מטפל בו ({change_text}): {path}\n" + NOTES_ONLY
+                                + "\nלהחזיר את הקובץ עם git restore, או לדחוף את השינוי הזה ב־git בעצמך.",
+    "many_deletions": "{count} פתקים נמחקו בבת אחת, וזה יותר מדי כדי להניח שזה מכוון.\n"
+                      "אם זה מכוון, להריץ שוב עם --allow-deletions. אם לא, להחזיר אותם עם git restore.",
     "protected_local_change": "השתנה קובץ שאינו פתק: {path}\nלקמט אותו ידנית או לבטל את השינוי.",
     "unsupported_file_type": "לא קובץ רגיל: {path}",
     "executable_note": "הפתק מסומן כקובץ הרצה: {path}\nלתקן עם chmod -x.",
@@ -44,7 +56,11 @@ REASONS = {
     # Merging.
     "parallel_rename": "קובץ ששינית כאן הועבר בשרת למקום אחר:\n{path}\n" + MANUAL,
     "parallel_folder_move": "התיקייה של פתק חדש שלך הועברה בשרת.\nהפתק: {note}\nההעברה: {path}\n" + MANUAL,
-    "local_deletion_or_rename": "קומיט מקומי מחק או העביר קובץ. " + MANUAL,
+    "local_deletion_or_rename": "קומיט מקומי מחק או העביר קובץ שאינו פתק: {path}\n" + NOTES_ONLY
+                                + "\nאת השינוי הזה צריך לדחוף ב־git בעצמך.",
+    "rename_conflict": "אותו פתק הועבר כאן ובשרת לשני מקומות שונים.\nהפתק: {path}\nכאן: {here}\nבשרת: {there}\n"
+                       "כדי להמשיך, להעביר אותו גם כאן ל־{there}, או להחליט אחרת ולהריץ שוב.",
+    "move_collision": "העברת פתק ל־{path}, ובשרת כבר יש שם קובץ אחר.\nלהעביר אותו כאן לשם אחר ולהריץ שוב.",
     "structural_conflict": "הקובץ השתנה גם כאן וגם בשרת, ואי אפשר לשלב לבד: {path}\n" + MANUAL,
     "protected_parallel_edit": "קובץ שאינו פתק השתנה גם כאן וגם בשרת: {path}\n" + MANUAL,
     "binary_conflict": "קובץ שאינו טקסט השתנה גם כאן וגם בשרת: {path}\n" + MANUAL,
@@ -123,7 +139,9 @@ def failure(result, detail=""):
         lines = validation_lines(result)
     else:
         if reason in REASONS:
-            text = REASONS[reason].format_map(Fields({**result, "paths": ", ".join(result.get("paths", []))}))
+            change = result.get("change", "")
+            text = REASONS[reason].format_map(Fields({**result, "paths": ", ".join(result.get("paths", [])),
+                                                      "change_text": CHANGES.get(change, change.strip())}))
         else:
             text = f"שגיאה לא צפויה: {detail or reason}"
         head, *rest = text.splitlines()
@@ -136,11 +154,35 @@ def failure(result, detail=""):
     return "\n".join(lines)
 
 
+def listed(paths):
+    shown = ["  " + path for path in paths[:MAX_LISTED]]
+    return shown + ([f"  ועוד {len(paths) - MAX_LISTED}."] if len(paths) > MAX_LISTED else [])
+
+
+def moves_lines(result):
+    """What a sync did with local moves and deletions."""
+    lines = listed([f"הועבר: {m['from']} → {m['to']}" for m in result.get("moved", [])])
+    lines += listed(["נמחק: " + path for path in result.get("deleted", [])])
+    lines += ["  " + KEPT.get(k.get("why"), "נשמר: {path}").format_map(Fields(k)) for k in result.get("kept", [])]
+    relinked = result.get("relinked", [])
+    if relinked:
+        lines.append("  עודכנו קישורים בקובץ אחד: " + relinked[0] if len(relinked) == 1 else
+                     f"  עודכנו קישורים ב־{len(relinked)} קבצים.")
+    broken = result.get("broken_links", [])
+    if broken:
+        lines += ["  ⚠ קישורים לפתק שנמחק:", *("  " + x for x in listed([f"{b['path']} → {b['target']}" for b in broken]))]
+    return lines
+
+
 def success(result):
     status, pushed = result.get("status"), result.get("pushed_commits", 0)
     if status == "copies_created":
         return "\n".join(["✓ מסונכרן. אותו פתק נערך גם כאן וגם בשרת, ולכן נשמר עותק נוסף:",
-                          *("  " + path for path in result["copies"])])
+                          *("  " + path for path in result["copies"]), *moves_lines(result)])
+    return "\n".join([first_line(result, status, pushed), *moves_lines(result)])
+
+
+def first_line(result, status, pushed):
     return {
         "synced": "✓ מסונכרן. " + ("לא היה מה לדחוף." if not pushed else
                                     "נדחף קומיט אחד." if pushed == 1 else f"נדחפו {pushed} קומיטים."),

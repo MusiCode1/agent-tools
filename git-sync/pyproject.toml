@@ -7,3 +7,8 @@ dependencies = ["PyYAML>=6.0.2,<7"]
 
 [tool.uv]
 package = false
+
+# Only for the model test (test_model.py): uv run --group test python -m unittest test_model
+# Not a default group, so installing the tool does not bring it.
+[dependency-groups]
+test = ["hypothesis>=6.100"]

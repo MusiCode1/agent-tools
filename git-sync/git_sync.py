@@ -34,6 +34,7 @@ import uuid
 import yaml
 
 import explain
+from links import Tree, relink_bytes
 
 
 # notes mode: the knowledge repository's own validator and layout contract.
@@ -48,6 +49,9 @@ OPERATIONS = ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "REBASE_HEAD",
               "rebase-merge", "rebase-apply", "sequencer", "BISECT_LOG", "index.lock")
 FRONTMATTER = re.compile(rb"\A---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|$)", re.S)
 PROTECTED_NAMES = {"AGENTS.md", "CLAUDE.md", "GEMINI.md"}
+# More notes than this deleted at once (moves do not count) is more likely a lost folder or a broken
+# mount than a decision; it waits for --allow-deletions. Decided 2026-12-10.
+MAX_DELETIONS = 5
 
 
 class Stop(Exception):
@@ -252,6 +256,9 @@ class Sync:
         self.deferred = set()
         self.progress = None          # a text stream for human progress lines (stderr), or None
         self.started = time.monotonic()
+        self.allow_deletions = False  # --allow-deletions: more than MAX_DELETIONS at once is intended
+        # What this run did with local moves and deletions, for the result.
+        self.moved, self.deleted, self.kept, self.relinked, self.broken = {}, [], [], set(), []
 
     def say(self, message):
         if self.progress is not None:
@@ -298,7 +305,7 @@ class Sync:
 
     def inspect(self):
         self.idle()
-        selected, settings = [], []
+        selected, deleted, linked, settings = [], [], [], []
         entries = tree(self.root, "HEAD")
         for item in self.g("status", "--porcelain=v1", "--no-renames", "-z", "--untracked-files=all").split(b"\0"):
             if not item:
@@ -307,9 +314,18 @@ class Sync:
             if name.startswith(".obsidian/"):
                 settings.append(name)
                 continue
+            note = self.c.allowed(name)
+            if code == " D" and note and entries.get(name, ("",))[0] == "100644":
+                # A deleted note; if a new note has its content, Git pairs the two as a move.
+                deleted.append(name)
+                continue
+            if code == " M" and not note and name.endswith(".md"):
+                # Allowed only as the link updates of a local move: local_commit() checks that.
+                linked.append(name)
+                continue
             if code not in {" M", "??"}:
                 raise Stop("unsupported_local_change", path=name, change=code)
-            if not self.c.allowed(name):
+            if not note:
                 raise Stop("protected_local_change", path=name)
             path = safe_file(self.root, name)
             if not path.is_file() or (name in entries and entries[name][0] != "100644"):
@@ -317,8 +333,19 @@ class Sync:
             if path.stat().st_mode & 0o111:
                 raise Stop("executable_note", path=name)
             selected.append(name)
-        return {"status": "ready", "head": oid(self.root), "files": sorted(selected),
-                "device_settings": sorted(settings), "network_checked": False}
+        if linked and not deleted:
+            raise Stop("protected_local_change", path=linked[0])
+        # For the read-only plan: moves that kept the content as it was. A sync also pairs a moved
+        # note that was edited on the way, by similarity.
+        moves, blobs = [], {entries[name][2]: name for name in deleted}
+        for name in selected:
+            if deleted and name not in entries:
+                blob = self.g("hash-object", "--", name).decode().strip()
+                if blob in blobs:
+                    moves.append({"from": blobs.pop(blob), "to": name})
+        return {"status": "ready", "head": oid(self.root), "files": sorted(selected), "deleted": sorted(deleted),
+                "moves": moves, "link_updates": sorted(linked), "device_settings": sorted(settings),
+                "network_checked": False}
 
     def fingerprint(self):
         # Ignored caches and external symlink targets are never traversed.
@@ -464,12 +491,46 @@ class Sync:
                 outputs.append(str((folder / "AGENTS.md").relative_to(path)))
         return outputs
 
+    def renames(self, run, *spec):
+        """Moves ({old: new}) and deletions between two trees, paired by Git's rename detection."""
+        records = iter(names(run("diff", "--name-status", "-z", "--find-renames", "--no-ext-diff", *spec)))
+        moves, removed = {}, []
+        for change in records:
+            before = next(records)
+            if change[0] in "RC":
+                after = next(records)
+                if change[0] == "R":
+                    moves[before] = after
+            elif change[0] == "D":
+                removed.append(before)
+        return moves, sorted(removed)
+
+    def relink_tree(self, path, moves, removed):
+        """Rewrite, in the tree at `path`, every Markdown link to a moved note. Returns the files it
+        changed and the links left pointing at a deleted note."""
+        files = names(self.private_git(path, "ls-files", "-z"))
+        result, origins, gone = Tree(files), {new: old for old, new in moves.items()}, frozenset(removed)
+        changed, broken = set(), []
+        for name in files:
+            if not name.endswith(".md") or generated_path(name):
+                continue
+            file = safe_file(path, name)
+            if file.is_symlink() or not file.is_file():
+                continue
+            data = file.read_bytes()
+            new, lost = relink_bytes(name, data, moves, result, origins.get(name), gone)
+            broken += [{"path": name, "target": target} for target in lost]
+            if new != data:
+                atomic_write(file, new)
+                changed.add(name)
+        return changed, broken
+
     def local_commit(self, inspection, files, index):
-        selected = inspection["files"]
+        selected, deleted, linked = inspection["files"], inspection["deleted"], inspection["link_updates"]
         head = inspection["head"]
-        if not selected:
+        if not selected and not deleted:
             return head
-        self.mine = set(selected)
+        self.mine = set(selected) | set(deleted) | set(linked)
         scratch = self.worktree("prepare", head)
         for name in selected:
             source = safe_file(self.root, name)
@@ -481,28 +542,57 @@ class Sync:
             data.decode("utf-8")
             atomic_write(self.run_dir / "originals" / hashlib.sha256(name.encode()).hexdigest(), data)
             atomic_write(safe_file(scratch, name), data)
+        for name in deleted:
+            safe_file(scratch, name).unlink()
+        relinked = set()
+        if deleted:
+            self.stage(scratch, set(selected) | set(deleted))
+            moves, removed = self.renames(lambda *a: self.private_git(scratch, *a), "--cached", head)
+            if len(removed) > MAX_DELETIONS and not self.allow_deletions:
+                raise Stop("many_deletions", count=len(removed), changes=[{"path": p} for p in removed])
+            relinked, self.broken = self.relink_tree(scratch, moves, removed)
+            self.mine |= relinked
+            self.relinked = set(relinked)
+            # Obsidian may have updated the links in a file that is not a note, such as an agents/
+            # page. Such a file goes in only as the same link updates, never with other edits.
+            tree_now = Tree(names(self.private_git(scratch, "ls-files", "-z")))
+            for name in linked:
+                theirs, _ = relink_bytes(name, safe_file(self.root, name).read_bytes(), moves, tree_now)
+                if theirs != safe_file(scratch, name).read_bytes():
+                    raise Stop("protected_local_change", path=name)
         outputs = self.generated(scratch, defer=True)
-        changed = set(names(self.private_git(scratch, "diff", "--name-only", "-z"))) | set(selected)
+        # --no-renames: a move must list its old path too, or the deletion half stays behind.
+        changed = (set(names(self.private_git(scratch, "diff", "--no-renames", "--name-only", "-z")))
+                   | set(names(self.private_git(scratch, "diff", "--no-renames", "--cached", "--name-only", "-z", head)))
+                   | set(selected) | set(deleted))
         # A generated file that the base lacks altogether is untracked, so diff does not list it.
         changed |= set(outputs) & set(names(self.private_git(scratch, "ls-files", "--others",
                                                              "--exclude-standard", "-z")))
-        if changed - set(outputs) - set(selected):
+        if changed - set(outputs) - set(selected) - set(deleted) - relinked:
             raise Stop("unexpected_generated_change")
-        self.stage(scratch, changed)
+        self.stage(scratch, changed - set(deleted))   # deletions are staged already, and gone from the index
         self.say("בודק את תוכן הפתקים (pre-commit)…")
         self.validate(scratch, defer=True)
         expected_tree = oid(scratch, self.private_git(scratch, "write-tree").decode().strip())
-        self.checkpoint("before_stage", selected=selected, staged_paths=sorted(changed))
+        self.checkpoint("before_stage", selected=selected, deleted=deleted, staged_paths=sorted(changed))
         self.guard(head, files, index)
-        for name in sorted(changed - set(selected)):
-            atomic_write(safe_file(self.root, name), safe_file(scratch, name).read_bytes())
+        # Generated files and rewritten links go back into the working tree; the notes themselves
+        # are already there as they are.
+        rewritten = set()
+        for name in sorted(changed - set(deleted)):
+            data, target = safe_file(scratch, name).read_bytes(), safe_file(self.root, name)
+            if not target.is_file() or target.read_bytes() != data:
+                atomic_write(target, data)
+                rewritten.add(name)
         expected_files = self.fingerprint()
-        # Only generated files may have changed since the initial snapshot.
+        # Only those may have changed since the initial snapshot.
         for name in set(files) | set(expected_files):
-            if name not in changed - set(selected) and files.get(name) != expected_files.get(name):
+            if name not in rewritten and files.get(name) != expected_files.get(name):
                 raise Stop("worktree_changed")
         self.idle()
         self.stage(self.root, changed)
+        for name in deleted:          # staged as deleted, so no longer listed at all
+            expected_files.pop(name, None)
         self.guard(head, expected_files)
         if self.g("write-tree").decode().strip() != expected_tree:
             raise Stop("unexpected_staging")
@@ -544,11 +634,14 @@ class Sync:
         rendered = yaml.safe_dump(header, allow_unicode=True, sort_keys=False).encode().replace(b"\n", eol)
         return target, b"---" + eol + rendered + b"---" + eol + original[match.end():]
 
-    def check_renames(self, base, remote, local_changed, base_tree, remote_tree):
+    def check_renames(self, base, remote, local_changed, base_tree, remote_tree, local_moves=None, local_removed=()):
         """Stop when the remote moved a file that changed here, or the whole folder of a note added here.
 
         Where such a note belongs now is a person's decision. A move elsewhere is none of its business.
+        A note moved on both sides to the same place is one move; to two places, a question. A note
+        deleted here and moved there stays where the remote put it (merge_candidate()).
         """
+        local_moves = local_moves or {}
         def folders(paths):
             return {str(parent) for path in paths for parent in PurePosixPath(path).parents if parent.name}
 
@@ -563,6 +656,14 @@ class Sync:
                 continue
             after = next(records)
             move = f"{before} → {after}"
+            if before in local_moves:
+                if local_moves[before] != after:
+                    raise Stop("rename_conflict", path=before, here=local_moves[before], there=after)
+                continue
+            if after in local_moves.values():
+                raise Stop("move_collision", path=after)
+            if before in local_removed:
+                continue
             if before in local_changed or after in local_changed:
                 raise Stop("parallel_rename", path=move)
             moved = folders([before]) & vanished
@@ -570,47 +671,113 @@ class Sync:
                 if folders([note]) & moved:
                     raise Stop("parallel_folder_move", path=move, note=note)
 
+    def three_way(self, name, before, left, right, left_blob, right_blob):
+        """Merge two edits of one note by lines: (merged, None) when every line of both survives
+        in order; otherwise (None, (copy path, copy content)) with the local version as the copy."""
+        for data in (before, left, right):
+            if b"\0" in data:
+                raise Stop("binary_conflict", path=name)
+            data.decode("utf-8")
+        buffers = []
+        for label, data in (("left", left), ("base", before), ("right", right)):
+            buffer = self.run_dir / ("merge-" + label)
+            atomic_write(buffer, data)
+            buffers.append(str(buffer))
+        merge = self.g("merge-file", "-p", *buffers, check=False)
+        if merge.returncode not in range(0, 128):
+            raise Stop("text_merge_failed", path=name)
+        if (merge.returncode == 0 and subsequence(before, left) and subsequence(before, right)
+                and subsequence(left, merge.stdout) and subsequence(right, merge.stdout)):
+            return merge.stdout, None
+        return None, self.conflict_copy(name, left, left_blob, right_blob)
+
+    def summary(self):
+        """What happened to local moves and deletions; only what there is."""
+        result = {"moved": [{"from": old, "to": new} for old, new in sorted(self.moved.items())],
+                  "deleted": self.deleted, "kept": self.kept, "relinked": sorted(self.relinked),
+                  "broken_links": self.broken}
+        return {key: value for key, value in result.items() if value}
+
     def merge_candidate(self, local, remote, attempt):
         bases = self.g("merge-base", "--all", local, remote).decode().splitlines()
         if len(bases) != 1:
             raise Stop("ambiguous_merge_base")
         base = bases[0]
         b, l, r = (tree(self.root, x) for x in (base, local, remote))
+        blob = lambda t, name: self.g("cat-file", "blob", t[name][2])
         local_changed = {p for p in set(b) | set(l) if b.get(p) != l.get(p)}
         remote_changed = {p for p in set(b) | set(r) if b.get(p) != r.get(p)}
-        self.mine = local_changed
-        if any(p not in l for p in local_changed):
-            raise Stop("local_deletion_or_rename")
-        self.check_renames(base, remote, local_changed, b, r)
+        self.mine = set(local_changed)
+        # Local moves and deletions, also from commits made by hand since the last sync.
+        local_moves, local_removed = self.renames(self.g, base, local)
+        local_moves = {old: new for old, new in local_moves.items() if not generated_path(old)}
+        local_removed = [p for p in local_removed if not generated_path(p)]
+        for old, new in local_moves.items():
+            if not (self.c.allowed(old) and self.c.allowed(new)):
+                raise Stop("local_deletion_or_rename", path=f"{old} → {new}")
+        for old in local_removed:
+            if not self.c.allowed(old):
+                raise Stop("local_deletion_or_rename", path=old)
+        remote_moves, _ = self.renames(self.g, base, remote)
+        self.check_renames(base, remote, local_changed, b, r, local_moves, local_removed)
+        # The decision for each local move or deletion that the remote also touched. Nothing that
+        # either side wrote is lost: a deletion never wins over an edit made elsewhere.
+        take, drop, kept, handled = {}, set(), [], set()
         copies, must_preserve = {}, {}
-        for name in sorted(local_changed & remote_changed):
+        for old, new in local_moves.items():
+            if old in remote_moves:
+                continue              # the same move on both sides (check_renames)
+            if new in r and new not in b and r[new] != l[new]:
+                raise Stop("move_collision", path=new)
+            if old not in r:          # deleted there, moved here: the move keeps it
+                take[new] = blob(l, new)
+                kept.append({"path": new, "why": "deleted_remotely"})
+            elif r[old] != b[old]:    # edited there, moved here: the edit goes to the new place
+                left, right = blob(l, new), blob(r, old)
+                merged, copy = self.three_way(new, blob(b, old), left, right, l[new][2], r[old][2])
+                if copy:
+                    copies[new] = (*copy, right)
+                else:
+                    take[new] = merged
+                    must_preserve[new] = (left, right)
+            else:
+                continue
+            drop.add(old)
+            handled |= {old, new}
+        for old in local_removed:
+            if old in remote_moves:   # moved there: it stays where the remote put it
+                after = remote_moves[old]
+                take[after] = blob(r, after)
+                kept.append({"path": after, "why": "moved_remotely", "from": old})
+                drop.add(old)
+                handled |= {old, after}
+            elif old in r and r[old] != b[old]:
+                take[old] = blob(r, old)
+                kept.append({"path": old, "why": "edited_remotely"})
+                handled.add(old)
+        approximate = Tree((set(l) | set(r)) - set(local_moves) - drop)
+        for name in sorted((local_changed & remote_changed) - handled):
             if l.get(name) == r.get(name):
                 continue
             if generated_path(name):
                 continue  # Rebuilt from checked sources, never textually resolved.
+            if local_moves and all(name in t and t[name][0] == "100644" for t in (b, l, r)):
+                # Only the link updates of a local move, such as an agents/ page that links to a
+                # moved note: the remote version goes in, and the pass below updates its links.
+                ours, theirs = (relink_bytes(name, blob(t, name), local_moves, approximate)[0] for t in (b, l))
+                if ours == theirs:
+                    take[name] = blob(r, name)
+                    continue
             if (name not in l or name not in r
                     or any(t.get(name, ("100644",))[0] != "100644" for t in (b, l, r))):
                 raise Stop("structural_conflict", path=name)
             if not self.c.allowed(name):
                 raise Stop("protected_parallel_edit", path=name)
-            left, right = (self.g("cat-file", "blob", t[name][2]) for t in (l, r))
-            before = self.g("cat-file", "blob", b[name][2]) if name in b else b""
-            for data in (before, left, right):
-                if b"\0" in data:
-                    raise Stop("binary_conflict", path=name)
-                data.decode("utf-8")
-            buffers = []
-            for label, data in (("left", left), ("base", before), ("right", right)):
-                buffer = self.run_dir / ("merge-" + label)
-                atomic_write(buffer, data)
-                buffers.append(str(buffer))
-            merge = self.g("merge-file", "-p", *buffers, check=False)
-            if merge.returncode not in range(0, 128):
-                raise Stop("text_merge_failed", path=name)
-            if not (merge.returncode == 0 and subsequence(before, left) and subsequence(before, right)
-                    and subsequence(left, merge.stdout) and subsequence(right, merge.stdout)):
-                target, data = self.conflict_copy(name, left, l[name][2], r[name][2])
-                copies[name] = (target, data, right)
+            left, right = blob(l, name), blob(r, name)
+            merged, copy = self.three_way(name, blob(b, name) if name in b else b"", left, right,
+                                          l[name][2], r[name][2])
+            if copy:
+                copies[name] = (*copy, right)
             else:
                 must_preserve[name] = (left, right)
         scratch = self.worktree(f"merge-{attempt}", remote if base == local else local)
@@ -621,10 +788,13 @@ class Sync:
             if merge.returncode not in {0, 1}:
                 raise Stop("merge_failed")
         unresolved = set(names(self.private_git(scratch, "diff", "--name-only", "--diff-filter=U", "-z")))
-        unsupported = {p for p in unresolved - set(copies) if not generated_path(p)}
+        unsupported = {p for p in unresolved - set(copies) - set(take) - drop if not generated_path(p)}
         if unsupported:
             raise Stop("unhandled_conflict", paths=sorted(unsupported))
         staged = set()
+        for name, data in take.items():
+            atomic_write(safe_file(scratch, name), data)
+            staged.add(name)
         for name, (target, data, right) in copies.items():
             destination = safe_file(scratch, target)
             if destination.exists() and destination.read_bytes() != data:
@@ -634,14 +804,32 @@ class Sync:
             staged.update((name, target))
             self.copies.add(target)
         self.stage(scratch, staged)
+        if drop:
+            self.private_git(scratch, "rm", "-q", "--cached", "--ignore-unmatch", "--pathspec-from-file=-",
+                             "--pathspec-file-nul", data=b"\0".join(x.encode() for x in sorted(drop)) + b"\0")
+            for name in drop:
+                safe_file(scratch, name).unlink(missing_ok=True)
         for name, versions in must_preserve.items():
             actual = safe_file(scratch, name).read_bytes()
             if not all(subsequence(version, actual) for version in versions):
                 raise Stop("merge_did_not_preserve_content", path=name)
-        # Incoming history must already satisfy the contract. Regeneration is
-        # limited to a true merge, whose combined index can legitimately differ.
+        relinked = set()
+        if local_moves or local_removed:
+            # Links to a moved note, wherever they are, also in what the remote just added.
+            # A note deleted here and moved there is still reached at its new place.
+            moves = {**local_moves, **{k["from"]: k["path"] for k in kept if k["why"] == "moved_remotely"}}
+            files = set(names(self.private_git(scratch, "ls-files", "-z")))
+            gone = [p for p in local_removed if p not in files and p not in moves]
+            relinked, self.broken = self.relink_tree(scratch, moves, gone)
+            self.stage(scratch, relinked)
+            self.mine |= relinked
+            self.moved = {old: new for old, new in local_moves.items() if new in files}
+            self.deleted, self.kept = gone, kept
+            self.relinked |= relinked
+        # Incoming history must already satisfy the contract. Regeneration is limited to a true
+        # merge, whose combined index can legitimately differ, and to links this run rewrote.
         merge_head = self.private_git(scratch, "rev-parse", "-q", "--verify", "MERGE_HEAD", check=False)
-        if merge_head.returncode == 0:
+        if merge_head.returncode == 0 or relinked:
             outputs = self.generated(scratch)
             self.stage(scratch, outputs)
         if self.private_git(scratch, "ls-files", "-u", "-z"):
@@ -649,6 +837,9 @@ class Sync:
         self.validate(scratch)
         if merge_head.returncode == 0:
             self.private_git(scratch, "commit", "-m", self.c.merge_message)
+        elif self.private_git(scratch, "diff", "--cached", "--quiet", check=False).returncode:
+            # A move committed by hand, whose links were not updated yet.
+            self.private_git(scratch, "commit", "-m", self.c.commit_message)
         candidate = oid(scratch)
         self.save_ref("candidate-" + str(attempt), candidate)
         self.checkpoint("candidate_ready", candidate=candidate, copies=sorted(self.copies))
@@ -712,7 +903,7 @@ class Sync:
                     # A new edit is left for the next explicit invocation; a
                     # background writer may not turn this run into its commit.
                     current = self.inspect()
-                    if current["files"] or current["head"] != candidate:
+                    if current["files"] or current["deleted"] or current["head"] != candidate:
                         raise Stop("worktree_changed")
                     log = self.g("log", "--format=%H %s", remote + ".." + candidate).decode().splitlines()
                     push_files, push_index = self.fingerprint(), self.index_bytes()
@@ -730,7 +921,7 @@ class Sync:
                         return {"status": "local_changes_pending" if pending else
                                 ("copies_created" if self.copies else "synced"),
                                 "head": candidate, "copies": sorted(self.copies),
-                                "pushed_commits": len(log), "recovery": str(self.run_dir)}
+                                "pushed_commits": len(log), **self.summary(), "recovery": str(self.run_dir)}
                     self.checkpoint("push_pending", returncode=result.returncode)
                     self.say(f"השרת לא קיבל את הדחיפה (ניסיון {attempt + 1}/{self.c.max_attempts}); מנסה שוב…")
                 raise Stop("push_not_accepted", status="waiting_remote")
@@ -903,6 +1094,8 @@ def main(argv=None):
     parser.add_argument("--editor-paused", action="store_true", help="notes mode: you state that no editor is writing")
     parser.add_argument("--quiet", action="store_true", help="JSON only, nothing on stderr")
     parser.add_argument("--json", action="store_true", help="print the JSON line in a terminal as well")
+    parser.add_argument("--allow-deletions", action="store_true",
+                        help=f"notes mode: more than {MAX_DELETIONS} notes deleted at once is intended")
     args = parser.parse_args(argv)
     # A person at a terminal reads the explanation; the JSON line is for scripts.
     terminal = args.command == "sync" and not args.quiet and sys.stdout.isatty()
@@ -921,6 +1114,7 @@ def main(argv=None):
         runner = {"notes": Sync, "mirror": Mirror, "append": Append}.get(config.mode, Sync)(config)
         if args.command == "sync" and not args.quiet:
             runner.progress = sys.stderr
+        runner.allow_deletions = args.allow_deletions
         if config.mode == "notes":
             result = runner.sync(args.editor_paused) if args.command == "sync" else runner.inspect()
             actions = ["commit_selected_notes", "fetch", "merge_in_private_worktree", "fast_forward", "push"]
