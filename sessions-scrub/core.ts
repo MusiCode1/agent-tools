@@ -99,3 +99,26 @@ export function planMessage(row: MessageRow, s: SessionInfo | undefined, stats?:
   }
   return plan;
 }
+
+/**
+ * פענוח WTF-8: UTF-8 שמתיר surrogates בודדים (ED A0–BF xx), כמו שנכתבו ממחרוזת JS
+ * פגומה. הלקוח המקומי של libsql קורס על ערך כזה, ולכן במסד מקומי קוראים BLOB.
+ * בתים שאינם תקינים גם כ-WTF-8 הופכים ל-U+FFFD.
+ */
+export function decodeWtf8(bytes: Uint8Array): { text: string; loneSurrogates: boolean } {
+  const fatal = new TextDecoder("utf-8", { fatal: true });
+  try { return { text: fatal.decode(bytes), loneSurrogates: false }; } catch { /* נמשיך ידנית */ }
+  const lenient = new TextDecoder("utf-8");
+  let out = "", start = 0, lone = false;
+  for (let i = 0; i + 2 < bytes.length; i++) {
+    const b0 = bytes[i], b1 = bytes[i + 1], b2 = bytes[i + 2];
+    if (b0 === 0xed && b1 >= 0xa0 && b1 <= 0xbf && (b2 & 0xc0) === 0x80) {
+      out += lenient.decode(bytes.subarray(start, i));
+      out += String.fromCharCode(0xd000 | ((b1 & 0x3f) << 6) | (b2 & 0x3f));
+      lone = true;
+      i += 2; start = i + 1;
+    }
+  }
+  out += lenient.decode(bytes.subarray(start));
+  return { text: out, loneSurrogates: lone };
+}
