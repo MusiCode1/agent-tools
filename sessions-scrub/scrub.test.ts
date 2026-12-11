@@ -93,6 +93,12 @@ describe("sessions-scrub on a local database", () => {
     expect(Number(hit.rows[0].n)).toBe(0);
     const clean = await db.execute({ sql: "SELECT count(*) AS n FROM messages_fts WHERE messages_fts MATCH ?", args: ['"please run"'] });
     expect(Number(clean.rows[0].n)).toBe(1);
+    // אינדקס המילים: עקבי, בלי הטוקן, והטקסט הנקי נמצא
+    await db.execute("INSERT INTO messages_words_fts(messages_words_fts) VALUES('integrity-check')");
+    const wordHit = await db.execute({ sql: "SELECT count(*) AS n FROM messages_words_fts WHERE messages_words_fts MATCH ?", args: [`"${tokenValue}"`] });
+    expect(Number(wordHit.rows[0].n)).toBe(0);
+    const wordClean = await db.execute({ sql: "SELECT count(*) AS n FROM messages_words_fts WHERE messages_words_fts MATCH ?", args: ['"please run"'] });
+    expect(Number(wordClean.rows[0].n)).toBe(1);
     db.close();
     expect(run("apply", "--apply").rows_affected).toBe(0);
   });

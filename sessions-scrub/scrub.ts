@@ -120,7 +120,7 @@ await pages<string>(async (after, limit) => {
 type FpEntry = { rule: string; count: number; sessions: Set<string>; machines: Set<string>; labels: Set<string>; first: number | null; last: number | null };
 const report = {
   db: dbLabel, command, write, started: new Date().toISOString(),
-  rows_scanned: 0, rows_affected: 0, skipped_lone_surrogate: 0, skipped_rows: [] as number[], heavy_scanned: 0, heavy_affected: 0, heavy_unreadable: 0,
+  rows_scanned: 0, rows_affected: 0, skipped_lone_surrogate: 0, skipped_rows: [] as number[], heavy_scanned: 0, heavy_parts: 0, heavy_affected: 0, heavy_unreadable: 0,
   sessions_affected: 0, id_changes: 0, id_unresolved: 0, duplicates_removed: 0, fts_skipped_not_indexed: 0,
   by_rule: {} as Record<string, number>,
   by_field: {} as Record<string, number>,
@@ -221,6 +221,11 @@ function loadIdMoves(): Map<string, { new: string; dup: boolean }> {
 // ── שלב 0: תנאים לכתיבה ───────────────────────────────────────────────────
 const hasHeavyColumn = (await index.execute("SELECT * FROM messages LIMIT 0")).columns.includes("heavy");
 const hasDocsize = (await index.execute("SELECT name FROM sqlite_master WHERE name = 'messages_fts_docsize'")).rows.length > 0;
+// אינדקס מילים (unicode61) לצד ה-trigram; גם הוא external content על messages
+const hasWords = (await index.execute("SELECT name FROM sqlite_master WHERE name = 'messages_words_fts_docsize'")).rows.length > 0;
+// heavy גדול נשמר בחלקים: הורה ריק ב-message_heavy ושורות ב-message_heavy_parts
+const hasParts = heavyClient
+  ? (await heavyClient.execute("SELECT name FROM sqlite_master WHERE name = 'message_heavy_parts'")).rows.length > 0 : false;
 if (write) {
   const pending = await index.execute("SELECT count(*) AS n FROM export_state WHERE key LIKE 'sessions:pending_heavy:%'");
   if (Number(pending.rows[0]?.n ?? 0) > 0) {
@@ -245,12 +250,20 @@ const cols = `rowid AS rid, id, content_hash, session_id, seq, role, ts,
   ${textCol("text")}, ${textCol("extra")}
   ${hasHeavyColumn ? `, length(heavy) AS heavy_n, CASE WHEN length(heavy) > ${BIG} THEN NULL ELSE heavy END AS heavy` : ""}`;
 
+async function inIndex(table: string, rid: number): Promise<boolean> {
+  return (await index.execute({ sql: `SELECT 1 FROM ${table}_docsize WHERE id = ?`, args: [rid] })).rows.length > 0;
+}
+
 async function applyMessage(row: MessageRow, plan: MessagePlan): Promise<void> {
   const statements: InStatement[] = [];
-  const indexed = INDEXED_ROLES.has(row.role) && hasDocsize && plan.text !== undefined
-    ? (await index.execute({ sql: "SELECT 1 FROM messages_fts_docsize WHERE id = ?", args: [row.rid] })).rows.length > 0
-    : false;
+  // החברות באינדקס נבדקת בפועל: מחיקה מ-external content עם טקסט שלא אונדקס משבשת אותו
+  const indexed = hasDocsize && plan.text !== undefined && await inIndex("messages_fts", row.rid);
+  const indexedWords = hasWords && plan.text !== undefined && await inIndex("messages_words_fts", row.rid);
   if (plan.text !== undefined && INDEXED_ROLES.has(row.role) && !indexed) report.fts_skipped_not_indexed++;
+  const unindex = () => {
+    if (indexed) statements.push({ sql: "INSERT INTO messages_fts(messages_fts, rowid, text) VALUES('delete', ?, ?)", args: [row.rid, row.text] });
+    if (indexedWords) statements.push({ sql: "INSERT INTO messages_words_fts(messages_words_fts, rowid, text) VALUES('delete', ?, ?)", args: [row.rid, row.text] });
+  };
 
   let targetId = plan.newId ?? row.id;
   if (plan.newId && plan.newId !== row.id) {
@@ -258,7 +271,7 @@ async function applyMessage(row: MessageRow, plan: MessagePlan): Promise<void> {
     if (clash.rows.length) {
       // ייצוא חוזר עם הכללים החדשים כבר הכניס את הגרסה הנקייה: מוחקים את הישנה
       journal({ old: row.id, new: plan.newId, dup: true });
-      if (indexed) statements.push({ sql: "INSERT INTO messages_fts(messages_fts, rowid, text) VALUES('delete', ?, ?)", args: [row.rid, row.text] });
+      unindex();
       statements.push({ sql: "DELETE FROM messages WHERE rowid = ? AND id = ?", args: [row.rid, row.id] });
       await writeBatch(index, undefined, statements, [], true);
       report.duplicates_removed++;
@@ -270,7 +283,7 @@ async function applyMessage(row: MessageRow, plan: MessagePlan): Promise<void> {
     targetId = row.id;
   }
 
-  if (indexed) statements.push({ sql: "INSERT INTO messages_fts(messages_fts, rowid, text) VALUES('delete', ?, ?)", args: [row.rid, row.text] });
+  unindex();
   const sets = ["id = ?", `updated_at = ${REMOTE_TIMESTAMP}`];
   const args: InValue[] = [targetId];
   if (plan.text !== undefined) { sets.push("text = ?", "content_hash = ?"); args.push(plan.text, plan.contentHash!); }
@@ -278,6 +291,7 @@ async function applyMessage(row: MessageRow, plan: MessagePlan): Promise<void> {
   if (plan.heavy !== undefined && hasHeavyColumn) { sets.push("heavy = ?"); args.push(plan.heavy); }
   statements.push({ sql: `UPDATE messages SET ${sets.join(", ")} WHERE rowid = ? AND id = ?`, args: [...args, row.rid, row.id] });
   if (indexed) statements.push({ sql: "INSERT INTO messages_fts(rowid, text) VALUES(?, ?)", args: [row.rid, plan.text!] });
+  if (indexedWords) statements.push({ sql: "INSERT INTO messages_words_fts(rowid, text) VALUES(?, ?)", args: [row.rid, plan.text!] });
   await writeBatch(index, undefined, statements, [], true);
 }
 
@@ -342,17 +356,54 @@ await pages<string>(async (after, limit) => {
 }, 500);
 
 // ── שלב 3: heavy בשרת (namespace נפרד) ───────────────────────────────────
+/** קורא heavy שנשמר בחלקים, חלק אחד בכל תשובה, ומאמת רצף וגודל כמו dump.ts. */
+async function readHeavyParts(id: string): Promise<Buffer | undefined> {
+  const chunks: Buffer[] = [];
+  let total = 0, bytes = 0;
+  for (let part = 0; ; part++) {
+    const { rows: [row] } = await heavyClient!.execute({
+      sql: "SELECT part, total_bytes, data FROM message_heavy_parts WHERE message_id = ? AND part >= ? ORDER BY part LIMIT 1",
+      args: [id, part],
+    });
+    if (!row) break;
+    const size = Number(row.total_bytes);
+    const data = Buffer.from(row.data as ArrayBuffer);
+    if (Number(row.part) !== part || (part > 0 && size !== total) || !data.byteLength || bytes + data.byteLength > size) {
+      throw new Error(`invalid heavy parts for message ${id}`);
+    }
+    total = size; bytes += data.byteLength; chunks.push(data);
+  }
+  if (!chunks.length) return undefined;
+  if (bytes !== total) throw new Error(`incomplete heavy parts for message ${id}`);
+  return Buffer.concat(chunks, total);
+}
+
+/** כותב heavy כמו write-batch.ts: עד WRITE_BATCH_BYTES בשורה, ומעליו הורה ריק וחלקים. */
 async function writeHeavy(id: string, blob: Uint8Array) {
   if (!heavyClient) return;
   const tx = await heavyClient.transaction("write");
   try {
-    await tx.execute({ sql: "INSERT OR REPLACE INTO message_heavy(message_id, heavy) VALUES (?, X'')", args: [id] });
-    for (let off = 0; off < blob.byteLength; off += WRITE_BATCH_BYTES) {
-      await tx.execute({ sql: "UPDATE message_heavy SET heavy = CAST(heavy || ? AS BLOB) WHERE message_id = ?",
-        args: [blob.subarray(off, off + WRITE_BATCH_BYTES), id] });
+    if (hasParts) await tx.execute({ sql: "DELETE FROM message_heavy_parts WHERE message_id = ?", args: [id] });
+    if (blob.byteLength <= WRITE_BATCH_BYTES) {
+      await tx.execute({ sql: "INSERT OR REPLACE INTO message_heavy(message_id, heavy) VALUES (?, ?)", args: [id, blob] });
+    } else {
+      await tx.execute({ sql: "INSERT OR REPLACE INTO message_heavy(message_id, heavy) VALUES (?, X'')", args: [id] });
+      for (let off = 0, part = 0; off < blob.byteLength; off += WRITE_BATCH_BYTES, part++) {
+        const data = blob.subarray(off, off + WRITE_BATCH_BYTES);
+        await tx.execute(hasParts
+          ? { sql: "INSERT INTO message_heavy_parts(message_id, part, total_bytes, data) VALUES (?, ?, ?, ?)", args: [id, part, blob.byteLength, data] }
+          : { sql: "UPDATE message_heavy SET heavy = CAST(heavy || ? AS BLOB) WHERE message_id = ?", args: [data, id] });
+      }
     }
     await tx.commit();
   } finally { tx.close(); }
+}
+
+async function deleteHeavy(id: string) {
+  await heavyClient!.batch([
+    ...(hasParts ? [{ sql: "DELETE FROM message_heavy_parts WHERE message_id = ?", args: [id] }] : []),
+    { sql: "DELETE FROM message_heavy WHERE message_id = ?", args: [id] },
+  ], "write");
 }
 
 if (heavyClient) {
@@ -369,9 +420,11 @@ if (heavyClient) {
     for (const r of rows) {
       const id = String(r.message_id);
       report.heavy_scanned++;
-      const blob = r.heavy != null ? Buffer.from(r.heavy as Uint8Array)
+      const blob = r.heavy != null && Number(r.n) > 0 ? Buffer.from(r.heavy as Uint8Array)
         : Number(r.n) > 0 ? await readChunked(heavyClient, "message_heavy", "heavy", "message_id", id, false) as Uint8Array
+        : hasParts ? await readHeavyParts(id) ?? Buffer.alloc(0)
         : Buffer.alloc(0);
+      if (Number(r.n) === 0 && blob.byteLength) report.heavy_parts++;
       const findings: FieldFinding[] = [];
       const out = redactHeavyBlob(blob, undefined, findings);
       if (out.unreadable) report.heavy_unreadable++;
@@ -379,10 +432,10 @@ if (heavyClient) {
       if (out.changed) { report.heavy_affected++; heavyFindings.set(id, findings); }
       if (!write) continue;
       if (move?.dup) {
-        await heavyClient.execute({ sql: "DELETE FROM message_heavy WHERE message_id = ?", args: [id] });
+        await deleteHeavy(id);
       } else if (move) {
         await writeHeavy(move.new, out.blob);
-        await heavyClient.execute({ sql: "DELETE FROM message_heavy WHERE message_id = ?", args: [id] });
+        await deleteHeavy(id);
       } else if (out.changed) {
         await writeHeavy(id, out.blob);
       }
@@ -407,7 +460,10 @@ if (gitleaksOn) {
   gitleaksFlush();
   report.gitleaks = { by_rule: gitleaksByRule, sessions: gitleaksSessions.size };
 }
-if (write && flag("--optimize-fts")) await index.execute("INSERT INTO messages_fts(messages_fts) VALUES('optimize')");
+if (write && flag("--optimize-fts")) {
+  await index.execute("INSERT INTO messages_fts(messages_fts) VALUES('optimize')");
+  if (hasWords) await index.execute("INSERT INTO messages_words_fts(messages_words_fts) VALUES('optimize')");
+}
 if (write && target.path) {
   await index.execute("PRAGMA wal_checkpoint(TRUNCATE)");
   if (flag("--vacuum")) await index.execute("VACUUM");
@@ -444,6 +500,7 @@ line("messages scanned", report.rows_scanned);
 line("messages affected", report.rows_affected);
 line("skipped (lone surrogate)", report.skipped_lone_surrogate);
 line("heavy scanned", heavyClient ? report.heavy_scanned : hasHeavyColumn ? "(in messages)" : "skipped");
+line("heavy in parts", report.heavy_parts);
 line("heavy affected", report.heavy_affected);
 line("sessions affected", affectedSessions.size);
 line("id changes", report.id_changes);
