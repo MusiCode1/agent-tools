@@ -53,6 +53,10 @@ const newSamples: [string, string][] = [
   [`mytool --password='${rnd(12)}' run`, "cli-password"],
   [`CLOUDFLARE_API_TOKEN=${rnd(40)}`, "env"],
   [`DB_PASSWORD="${rnd(14)}"`, "env"],
+  [`aws_access_key_id=ASIA${rnd(16, "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567")}`, "aws-temp"],
+  [`curl -H 'X-Api-Key: ${rnd(32)}' https://api.x`, "http-header"],
+  [`curl -H "Authorization: Token ${rnd(30)}" https://api.x`, "http-header"],
+  [`curl -H "Authorization: Basic ${rnd(24)}==" https://api.x`, "http-header"],
 ];
 
 describe("redact", () => {
@@ -82,6 +86,10 @@ describe("redact", () => {
     expect(redact(token)).toBe(`CLOUDFLARE_API_TOKEN=[REDACTED:env:${fingerprint(rnd(40))}]`);
     expect(redact(`DB_PASSWORD=${rnd(14)}`)).toBe("DB_PASSWORD=[REDACTED:env]");
     expect(redact(`https://u:${rnd(10)}@h/x`)).toBe("https://u:[REDACTED:url-password]@h/x");
+    expect(redact(`Authorization: Basic ${rnd(24)}`)).toBe("Authorization: Basic [REDACTED:http-header]");
+    const f: Finding[] = [];
+    redact(`X-Api-Key: ${rnd(32)}`, undefined, f);
+    expect(f).toEqual([{ rule: "http-header", fingerprint: fingerprint(rnd(32)), label: "X-Api-Key" }]);
   });
 
   test("references and placeholders are left alone", () => {
@@ -96,6 +104,11 @@ describe("redact", () => {
       "--password $PASS",
       "https://user@host/path",
       "see https://example.com:8080/x@y",
+      'GH_TOKEN=os.environ.get("GH_TOKEN")',
+      "CLIENT_PASSWORD=self.CLIENT_SECRET;",
+      'GEMINI_API_KEY=\\$(cat ~/.k)',
+      "HETZNER_API_KEY=HETZNER_API_KEY_FROM_VAULT",
+      "Authorization: Bearer $TOKEN",
     ]) expect(redact(s)).toBe(s);
   });
 });
