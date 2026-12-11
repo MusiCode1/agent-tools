@@ -220,11 +220,9 @@ if (write) {
 
 // ── שלב 1: הודעות ─────────────────────────────────────────────────────────
 const BIG = 1024 * 1024;
-// במסד מקומי קוראים טקסט כ-BLOB: הלקוח המקומי קורס על surrogate בודד (ר' decodeWtf8)
-const local = target.path !== undefined;
-const textCol = (c: string) => local
-  ? `NULL AS ${c}_n, CAST(${c} AS BLOB) AS ${c}`
-  : `length(${c}) AS ${c}_n, CASE WHEN length(${c}) > ${BIG} THEN NULL ELSE ${c} END AS ${c}`;
+// טקסט נקרא כ-BLOB: ערך שאינו UTF-8 תקין (surrogate בודד) מפיל את הלקוח המקומי ומחזיר 500 מ-sqld
+const textCol = (c: string) =>
+  `length(CAST(${c} AS BLOB)) AS ${c}_n, CASE WHEN length(CAST(${c} AS BLOB)) > ${BIG} THEN NULL ELSE CAST(${c} AS BLOB) END AS ${c}`;
 function asText(v: unknown, onLone?: () => void): string | null {
   if (v == null) return null;
   if (typeof v === "string") return v;
@@ -279,8 +277,8 @@ await pages<number>(async (after, limit) => {
   for (const r0 of rows) {
     const raw: Record<string, unknown> = { ...r0 };
     // ערך גדול מדי לתשובה אחת נקרא בחלקים
-    if (raw.text == null && Number(raw.text_n) > 0) raw.text = await readChunked(index, "messages", "text", "rowid", Number(raw.rid), true);
-    if (raw.extra == null && Number(raw.extra_n) > 0) raw.extra = await readChunked(index, "messages", "extra", "rowid", Number(raw.rid), true);
+    if (raw.text == null && Number(raw.text_n) > 0) raw.text = await readChunked(index, "messages", "CAST(text AS BLOB)", "rowid", Number(raw.rid), false);
+    if (raw.extra == null && Number(raw.extra_n) > 0) raw.extra = await readChunked(index, "messages", "CAST(extra AS BLOB)", "rowid", Number(raw.rid), false);
     if (hasHeavyColumn && raw.heavy == null && Number(raw.heavy_n) > 0) raw.heavy = await readChunked(index, "messages", "heavy", "rowid", Number(raw.rid), false);
     let lone = false;
     const text = asText(raw.text, () => { lone = true; }) ?? "";
@@ -311,7 +309,7 @@ await pages<number>(async (after, limit) => {
 // ── שלב 2: סשנים (כותרת ו-meta) ───────────────────────────────────────────
 await pages<string>(async (after, limit) => {
   const r = await index.execute({
-    sql: `SELECT session_id, ${local ? "CAST(title AS BLOB) AS title, CAST(meta AS BLOB) AS meta" : "title, meta"} FROM sessions ${after === null ? "" : "WHERE session_id > ?"} ORDER BY session_id LIMIT ?`,
+    sql: `SELECT session_id, CAST(title AS BLOB) AS title, CAST(meta AS BLOB) AS meta FROM sessions ${after === null ? "" : "WHERE session_id > ?"} ORDER BY session_id LIMIT ?`,
     args: after === null ? [limit] : [after, limit],
   });
   return { rows: r.rows as Record<string, unknown>[], last: r.rows.length ? String(r.rows[r.rows.length - 1].session_id) : null };
