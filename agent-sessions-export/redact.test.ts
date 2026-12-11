@@ -123,6 +123,15 @@ describe("redact", () => {
       "const ACCESS_TOKEN_REFRESH_BUFFER_MS = 60_000_000;",
       "AGENT_KEY_SECRET_PREFIX = 'ocli_agent_'",
       "ARG_NO_ASK_PASSWORD = 0x100,",
+      "const H = Schema.Struct({ authorization: Schema.String, dpop: x });",
+      '"quota-exhausted": TriangleAlertIcon, authorization: TriangleAlertIcon, }',
+      "usage: tail.py [-h] [--password PASSWORD] [--interval INTERVAL]",
+      "-p, --password string   password for the Apple ID (required)",
+      "-p PASSWORD, --password=PASSWORD  use password to access server",
     ]) expect(redact(s)).toBe(s);
+    // ועדיין נתפסים: סיסמה אמיתית בשורת פקודה, וכותרת עם טוקן
+    expect(redact("tool --password hunter2xyz --once")).not.toContain("hunter2xyz");
+    expect(redact("Authorization: Basic dXNlcjpwYXNzd29yZDE=")).not.toContain("dXNlcjpwYXNzd29yZDE");
+    expect(redact("X-Api-Key: ab12cd34ef56gh78")).not.toContain("ab12cd34ef56gh78");
   });
 });
