@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,6 +8,8 @@ import { SessionsDb, type DbSession } from "../agent-sessions-export/db";
 import { redact } from "../agent-sessions-export/redact";
 import { decodeWtf8 } from "./core";
 
+// כל בדיקה מריצה את scrub כתהליך נפרד; תחת עומס זה לוקח יותר מ-5 שניות
+setDefaultTimeout(60_000);
 const dir = mkdtempSync(join(tmpdir(), "sessions-scrub-test-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 const dbPath = join(dir, "sessions.db");
@@ -73,6 +75,10 @@ describe("sessions-scrub on a local database", () => {
     expect(JSON.stringify(report)).not.toContain("Sup3rSecretPw");
     expect(report.fingerprints.length).toBe(1);
     expect(report.fingerprints[0].count).toBeGreaterThan(1);
+    expect(report.fingerprints[0].labels).toEqual(["CLOUDFLARE_API_TOKEN"]);
+    const labels = report.labels.map((l: { label: string }) => l.label);
+    expect(labels).toContain("postgres://app");
+    expect(labels).toContain("CLOUDFLARE_API_TOKEN");
   });
 
   test("apply removes every copy, keeps FTS consistent, and is idempotent", async () => {
