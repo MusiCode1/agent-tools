@@ -20,6 +20,7 @@ import type { Client, InStatement, InValue } from "@libsql/client";
 import { dbTarget, openHeavy, openIndex, type DbTarget } from "./connection";
 import { CLOCK_KEY, REMOTE_TIMESTAMP, WRITE_BATCH_BYTES, WRITE_BATCH_ROWS, writeBatch, type HeavyRecord } from "./write-batch";
 import { createHash } from "node:crypto";
+import { messageId } from "./message-id";
 import { deflateSync } from "node:zlib";
 import { spawnSync } from "node:child_process";
 import { closeSync, lstatSync, mkdirSync, openSync, readlinkSync, realpathSync, statfsSync } from "node:fs";
@@ -482,7 +483,7 @@ export class SessionsDb {
       const text = m.lean ?? m.content ?? "";
       if (!text && !m.heavy?.length) continue;
       const ch = sha(text);
-      const id = sha(`${s.machine}\0${s.agent}\0${sid}\0${position}\0${ch}`).slice(0, 32);
+      const id = messageId(s.machine, s.agent, sid, position, ch);
       const extra: Record<string, unknown> = { ...(m.extra ?? {}) };
       if (m.author) extra.author = m.author;
       if (m.created_at) extra.created_at_raw = m.created_at;
