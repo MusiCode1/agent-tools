@@ -6,6 +6,7 @@ import { inflateSync } from "node:zlib";
 import { dbTarget, openIndex } from "../agent-sessions-export/connection";
 import { SessionsDb, type DbSession } from "../agent-sessions-export/db";
 import { redact } from "../agent-sessions-export/redact";
+import { decodeWtf8 } from "./core";
 
 const dir = mkdtempSync(join(tmpdir(), "sessions-scrub-test-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
@@ -102,4 +103,26 @@ describe("sessions-scrub on a local database", () => {
     expect(Number((await db2.execute("SELECT count(*) AS n FROM messages")).rows[0].n)).toBe(before);
     db2.close();
   });
+  test("a lone surrogate in stored text is read without crashing and left for manual handling", async () => {
+    const enc = new TextEncoder();
+    // "hi " + ED A0 80 (surrogate בודד) + " " + השורה הסודית
+    const bytes = new Uint8Array([...enc.encode("hi "), 0xed, 0xa0, 0x80, ...enc.encode(` ${secretLine}`)]);
+    const db = openIndex(dbTarget(dbPath));
+    await db.execute({ sql: `INSERT INTO messages(id, content_hash, session_id, seq, role, ts, text)
+      SELECT 'lone-1', 'h', session_id, 99, 'user', 0, CAST(? AS TEXT) FROM sessions LIMIT 1`, args: [bytes] });
+    db.close();
+    const report = run("apply", "--apply");
+    expect(report.skipped_lone_surrogate).toBe(1);
+    const db2 = openIndex(dbTarget(dbPath));
+    const r = await db2.execute("SELECT hex(text) AS h FROM messages WHERE id = 'lone-1'");
+    db2.close();
+    expect(r.rows[0].h).toBe(Buffer.from(bytes).toString("hex").toUpperCase());
+  });
+});
+
+test("decodeWtf8 keeps valid text and maps lone surrogates", () => {
+  expect(decodeWtf8(new TextEncoder().encode("שלום abc"))).toEqual({ text: "שלום abc", loneSurrogates: false });
+  const d = decodeWtf8(new Uint8Array([0x61, 0xed, 0xa0, 0x80, 0x62]));
+  expect(d.loneSurrogates).toBe(true);
+  expect(d.text).toBe("a\ud800b");
 });

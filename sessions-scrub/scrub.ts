@@ -20,7 +20,7 @@ import { dbTarget, openHeavy, openIndex, openReadIndex, type DbTarget } from "..
 import { INDEXED_ROLES, acquireWriterLock } from "../agent-sessions-export/db";
 import { REMOTE_TIMESTAMP, WRITE_BATCH_BYTES, writeBatch } from "../agent-sessions-export/write-batch";
 import { redact, redactJsonText, type Finding } from "../agent-sessions-export/redact";
-import { planMessage, redactHeavyBlob, type FieldFinding, type MessagePlan, type MessageRow, type SessionInfo } from "./core";
+import { decodeWtf8, planMessage, redactHeavyBlob, type FieldFinding, type MessagePlan, type MessageRow, type SessionInfo } from "./core";
 
 // ── ארגומנטים ────────────────────────────────────────────────────────────
 const argv = process.argv.slice(2);
@@ -110,7 +110,7 @@ await pages<string>(async (after, limit) => {
 type FpEntry = { rule: string; count: number; sessions: Set<string>; machines: Set<string>; first: number | null; last: number | null };
 const report = {
   db: dbLabel, command, write, started: new Date().toISOString(),
-  rows_scanned: 0, rows_affected: 0, heavy_scanned: 0, heavy_affected: 0, heavy_unreadable: 0,
+  rows_scanned: 0, rows_affected: 0, skipped_lone_surrogate: 0, skipped_rows: [] as number[], heavy_scanned: 0, heavy_affected: 0, heavy_unreadable: 0,
   sessions_affected: 0, id_changes: 0, id_unresolved: 0, duplicates_removed: 0, fts_skipped_not_indexed: 0,
   by_rule: {} as Record<string, number>,
   by_field: {} as Record<string, number>,
@@ -210,9 +210,20 @@ if (write) {
 
 // ── שלב 1: הודעות ─────────────────────────────────────────────────────────
 const BIG = 1024 * 1024;
+// במסד מקומי קוראים טקסט כ-BLOB: הלקוח המקומי קורס על surrogate בודד (ר' decodeWtf8)
+const local = target.path !== undefined;
+const textCol = (c: string) => local
+  ? `NULL AS ${c}_n, CAST(${c} AS BLOB) AS ${c}`
+  : `length(${c}) AS ${c}_n, CASE WHEN length(${c}) > ${BIG} THEN NULL ELSE ${c} END AS ${c}`;
+function asText(v: unknown, onLone?: () => void): string | null {
+  if (v == null) return null;
+  if (typeof v === "string") return v;
+  const d = decodeWtf8(v instanceof Uint8Array ? v : new Uint8Array(v as ArrayBuffer));
+  if (d.loneSurrogates) onLone?.();
+  return d.text;
+}
 const cols = `rowid AS rid, id, content_hash, session_id, seq, role, ts,
-  length(text) AS text_n, CASE WHEN length(text) > ${BIG} THEN NULL ELSE text END AS text,
-  length(extra) AS extra_n, CASE WHEN length(extra) > ${BIG} THEN NULL ELSE extra END AS extra
+  ${textCol("text")}, ${textCol("extra")}
   ${hasHeavyColumn ? `, length(heavy) AS heavy_n, CASE WHEN length(heavy) > ${BIG} THEN NULL ELSE heavy END AS heavy` : ""}`;
 
 async function applyMessage(row: MessageRow, plan: MessagePlan): Promise<void> {
@@ -261,10 +272,13 @@ await pages<number>(async (after, limit) => {
     if (raw.text == null && Number(raw.text_n) > 0) raw.text = await readChunked(index, "messages", "text", "rowid", Number(raw.rid), true);
     if (raw.extra == null && Number(raw.extra_n) > 0) raw.extra = await readChunked(index, "messages", "extra", "rowid", Number(raw.rid), true);
     if (hasHeavyColumn && raw.heavy == null && Number(raw.heavy_n) > 0) raw.heavy = await readChunked(index, "messages", "heavy", "rowid", Number(raw.rid), false);
+    let lone = false;
+    const text = asText(raw.text, () => { lone = true; }) ?? "";
+    const extra = asText(raw.extra, () => { lone = true; });
     const row: MessageRow = {
       rid: Number(raw.rid), id: String(raw.id), content_hash: String(raw.content_hash),
       session_id: String(raw.session_id ?? ""), seq: Number(raw.seq ?? 0), role: String(raw.role ?? ""),
-      text: String(raw.text ?? ""), extra: raw.extra == null ? null : String(raw.extra),
+      text, extra,
       heavy: hasHeavyColumn && raw.heavy != null ? Buffer.from(raw.heavy as Uint8Array) : null,
     };
     report.rows_scanned++;
@@ -274,7 +288,9 @@ await pages<number>(async (after, limit) => {
       report.rows_affected++;
       if (plan.idUnresolved) report.id_unresolved++;
       record(plan.findings, row.session_id, raw.ts != null ? Number(raw.ts) : s?.started_at ?? null);
-      if (write) await applyMessage(row, plan);
+      // surrogate בודד: כתיבה חוזרת עלולה לשנות בתים ולשבור את מחיקת ה-FTS. נשאר לטיפול ידני
+      if (lone) { report.skipped_lone_surrogate++; report.skipped_rows.push(row.rid); }
+      else if (write) await applyMessage(row, plan);
       else if (plan.newId && plan.newId !== row.id) report.id_changes++;
     }
     gitleaksFeed(plan.text ?? row.text, row.session_id);
@@ -285,7 +301,7 @@ await pages<number>(async (after, limit) => {
 // ── שלב 2: סשנים (כותרת ו-meta) ───────────────────────────────────────────
 await pages<string>(async (after, limit) => {
   const r = await index.execute({
-    sql: `SELECT session_id, title, meta FROM sessions ${after === null ? "" : "WHERE session_id > ?"} ORDER BY session_id LIMIT ?`,
+    sql: `SELECT session_id, ${local ? "CAST(title AS BLOB) AS title, CAST(meta AS BLOB) AS meta" : "title, meta"} FROM sessions ${after === null ? "" : "WHERE session_id > ?"} ORDER BY session_id LIMIT ?`,
     args: after === null ? [limit] : [after, limit],
   });
   return { rows: r.rows as Record<string, unknown>[], last: r.rows.length ? String(r.rows[r.rows.length - 1].session_id) : null };
@@ -294,11 +310,14 @@ await pages<string>(async (after, limit) => {
     const sid = String(r.session_id);
     const found: FieldFinding[] = [];
     const t: Finding[] = [], m: Finding[] = [];
-    const title = r.title == null ? null : redact(String(r.title), undefined, t);
-    const meta = r.meta == null ? null : redactJsonText(String(r.meta), undefined, m) ?? redact(String(r.meta), undefined, m);
+    let lone = false;
+    const rawTitle = asText(r.title, () => { lone = true; }), rawMeta = asText(r.meta, () => { lone = true; });
+    const title = rawTitle == null ? null : redact(rawTitle, undefined, t);
+    const meta = rawMeta == null ? null : redactJsonText(rawMeta, undefined, m) ?? redact(rawMeta, undefined, m);
     found.push(...t.map((f) => ({ ...f, field: "title" as const })), ...m.map((f) => ({ ...f, field: "meta" as const })));
     if (!found.length) continue;
     record(found, sid, sessions.get(sid)?.started_at ?? null);
+    if (lone) { report.skipped_lone_surrogate++; continue; }
     if (write) await index.execute({ sql: "UPDATE sessions SET title = ?, meta = ? WHERE session_id = ?", args: [title, meta, sid] });
   }
 }, 500);
@@ -401,6 +420,7 @@ line("db", dbLabel);
 line("mode", write ? "apply" : command === "apply" ? "apply (dry run)" : "scan");
 line("messages scanned", report.rows_scanned);
 line("messages affected", report.rows_affected);
+line("skipped (lone surrogate)", report.skipped_lone_surrogate);
 line("heavy scanned", heavyClient ? report.heavy_scanned : hasHeavyColumn ? "(in messages)" : "skipped");
 line("heavy affected", report.heavy_affected);
 line("sessions affected", affectedSessions.size);
