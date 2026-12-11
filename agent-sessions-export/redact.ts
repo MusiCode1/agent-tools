@@ -113,7 +113,10 @@ function rulesPass(text: string, stats?: RedactStats, findings?: Finding[]): str
         const host = (whole.slice(offset + match.length).match(/^[^\s\/:?#'"`]+/) ?? [""])[0];
         if (/(?:^|\.)(?:example(?:\.(?:com|org|net))?|test|invalid)$/i.test(host)) return match;
       }
-      if (r.name === "http-header" && /^bearer$/i.test(secret)) return match;
+      // כותרת שערכה מזהה בקוד (Schema.String, TriangleAlertIcon): לטוקן אמיתי יש ספרות
+      if (r.name === "http-header" && (/^bearer$/i.test(secret) || !/\d/.test(secret))) return match;
+      // metavar או סוג בטקסט עזרה: --password PASSWORD], -p, --password string
+      if (r.name === "cli-password" && /^(?:[A-Z][A-Z_]*\]?|string|str|text|value|pwd|<\w+>)$/.test(secret)) return match;
       const name = r.nameGroup ? groups[0] ?? "" : "";
       const isPassword = (r.name === "env" && /PASSWORD|PASSWD/.test(name))
         || (r.name === "http-header" && /:\s*Basic\s/i.test(match));
