@@ -57,16 +57,16 @@ ask 'שיבוץ' --sessions --json # פלט למכונה
 דרך `~/.local/lib/agent-sessions/central-run` עם `~/.config/agent-sessions/central/reader.env`,
 ו־`ask` ב־violate9 שולח את הבקשה לשירות ask בקונטיינר `ask-stack` ב־netcup-01. ב־violate9 המסד
 המקומי `~/.local/state/agent-sessions/sessions.db` נמחק ב־3.12 אחרי גיבוי מאומת, ו־`~/.cache/agent-sessions/`
-אינו קיים. היעדרם אינו תקלה. ב־netcup-01 המסד המקומי עדיין קיים, קפוא, ואינו מקור.
+אינו קיים. היעדרם אינו תקלה. גם המסד המקומי הישן בקונטיינר `agents` ב־netcup-01 נמחק, ב־11.12.
 
 - **שאילתת SQL** (טווח זמן, ספירות, הצלבות): סקריפט Bun בסביבת הקריאה, לפי הסעיף
   "שאילתת SQL מול המסד המרכזי" ב־`agents-config/wiki/software/basic-memory/runbooks/agent-sessions-archive.md`.
   תשובה גדולה נכשלת ב־`RESPONSE_TOO_LARGE`, ולכן מחלקים לפרוסות זמן.
 - **תוויות המכונה:** ‏`srv1812097` הוא violate9, ‏`netcup-tzlev` הוא mission13, ו־`netcup-01`
   כולל רק סשנים שרצו בתוך קונטיינר `agents`.
-- 🛑 **שאריות שאינן מקור:** ‏`agent-sessions-sync.service` במצב `failed`, ונקודת הייצוא
-  `sessions-sync@` ב־netcup-01, שעונה ממסד מקומי קפוא מ־24.11. אין להשתמש בהן.
-- 🛑 **אין להריץ `export.ts --apply` ב־violate9.** הכתיבה שמורה למחזור התחזוקה. בלי
+- 🛑 **שאריות שאינן מקור:** נקודת הייצוא הישנה `sessions-sync@` ב־netcup-01 פרשה ב־11.12
+  ומחזירה הודעת פרישה בקוד 69. יחידת `agent-sessions-sync` הועברה לתיקיית החזרה.
+- 🛑 **אין להריץ `export.ts --apply` ב־violate9 או בקונטיינר `agents`.** הכתיבה שמורה למחזור התחזוקה. בלי
   `SESSIONS_DB_URL` היצואן חוזר לשרשרת שלהלן ויוצר מסד מקומי יתום.
 
 שרשרת הקדימות של היצואן (`connection.ts`, ‏`dbTarget`):
