@@ -57,6 +57,9 @@ const RULES: Rule[] = [
   { name: "private-key",  re: /(-----BEGIN (?:DSA |ENCRYPTED |PGP )PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END (?:DSA |ENCRYPTED |PGP )PRIVATE KEY(?: BLOCK)?-----)/g, fingerprint: true },
   { name: "bw-session",   re: /\bBW_SESSION\s*=\s*["']?([A-Za-z0-9+/=]{40,})/g, fingerprint: true },
   { name: "aws-secret",   re: /\baws_secret_access_key\s*[=:]\s*["']?([A-Za-z0-9/+]{40})(?![A-Za-z0-9/+])/gi, fingerprint: true },
+  { name: "aws-temp",     re: /\b((?:ASIA|ABIA|ACCA|A3T[A-Z0-9])[A-Z0-9]{16})\b/g, fingerprint: true },
+  // כותרת אימות בשם מפורש. השם נשמר; Basic הוא סיסמה ולכן בלי טביעה
+  { name: "http-header",  re: /\b((?:Proxy-)?Authorization|X-Api-Key|X-Auth-Token|X-Access-Token|X-Goog-Api-Key|xi-api-key|PRIVATE-TOKEN|Api-Key)\s*:\s*(?:(?:Basic|Token|Bot|ApiKey)\s+)?["']?([A-Za-z0-9+\/=._~-]{12,})/gi, fingerprint: true, nameGroup: true },
   // סיסמה בכתובת: scheme://user:PASSWORD@host
   { name: "url-password", re: /\b[a-z][a-z0-9+.-]*:\/\/[^\s\/:@'"`\[\]]+:([^\s\/@'"`\[\]]{3,})@/g, fingerprint: false },
   // סיסמה בשורת פקודה
@@ -98,8 +101,12 @@ function rulesPass(text: string, stats?: RedactStats, findings?: Finding[]): str
       const secret = groups[groups.length - 1];
       if (!secret || secret.startsWith("[REDACTED") || PLACEHOLDER.test(secret)) return match;
       if (r.nameGroup && /_(?:FILE|PATH|DIR|URL|ENV|NAME|ID)$/.test(groups[0] ?? "")) return match;
+      // ערך של משתנה שהוא קוד (קריאה, ;, $ מוברח) או שם של משתנה אחר אינו סוד
+      if (r.name === "env" && /[();]|^\\|^[A-Z][A-Z0-9_]*$/.test(secret)) return match;
+      if (r.name === "http-header" && /^bearer$/i.test(secret)) return match;
       const name = r.nameGroup ? groups[0] ?? "" : "";
-      const isPassword = r.name === "env" && /PASSWORD|PASSWD/.test(name);
+      const isPassword = (r.name === "env" && /PASSWORD|PASSWD/.test(name))
+        || (r.name === "http-header" && /:\s*Basic\s/i.test(match));
       const fp = r.fingerprint && !isPassword ? fingerprint(secret) : undefined;
       if (stats) stats[r.name] = (stats[r.name] ?? 0) + 1;
       const label = r.nameGroup ? name
