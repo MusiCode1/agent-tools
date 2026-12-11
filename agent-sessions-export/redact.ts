@@ -45,7 +45,7 @@ const LEGACY_RULES: LegacyRule[] = [
 type Rule = { name: string; re: RegExp; fingerprint: boolean; nameGroup?: boolean };
 
 // ערך שהוא הפניה או מציין מקום, לא סוד
-const PLACEHOLDER = /^(?:\$|%|<|\{\{|\[|op:\/\/|\/|~\/|\.\/|\d+$|x{3,}$|\*{3,}$|\.{3,}$|(?:changeme|example|placeholder|redacted|dummy|test|null|none|true|false|undefined)$|your[_-])/i;
+const PLACEHOLDER = /^(?:\$|%|<|\{\{|\[|op:\/\/|\/|~\/|\.\/|\d+$|x{3,}$|\*{3,}$|\.{3,}$|(?:changeme|example|placeholder|redacted|dummy|test|null|none|true|false|undefined|password|passwd|pass|secret|s3cret|token)$|your[_-])/i;
 
 const RULES: Rule[] = [
   { name: "github-pat",   re: /\b(github_pat_[A-Za-z0-9_]{40,})/g, fingerprint: true },
@@ -98,11 +98,21 @@ function rulesPass(text: string, stats?: RedactStats, findings?: Finding[]): str
     out = out.replace(r.re, (...args: unknown[]) => {
       const match = args[0] as string;
       const groups = args.slice(1, -2) as (string | undefined)[];
+      const offset = args[args.length - 2] as number;
+      const whole = args[args.length - 1] as string;
       const secret = groups[groups.length - 1];
       if (!secret || secret.startsWith("[REDACTED") || PLACEHOLDER.test(secret)) return match;
-      if (r.nameGroup && /_(?:FILE|PATH|DIR|URL|ENV|NAME|ID)$/.test(groups[0] ?? "")) return match;
+      // שם שמתאר הגדרה ולא סוד: נתיב, משך, קידומת, דגל
+      if (r.nameGroup && /_(?:FILE|PATH|DIR|URL|ENV|NAME|ID|MS|SECONDS|TTL|ENDPOINT|PREFIX|LENGTH)$|^(?:ARG|DISALLOW|DISABLE|ENABLE|HAS|IS|USE)_/.test(groups[0] ?? "")) return match;
       // ערך של משתנה שהוא קוד (קריאה, ;, $ מוברח) או שם של משתנה אחר אינו סוד
-      if (r.name === "env" && /[();]|^\\|^[A-Z][A-Z0-9_]*$/.test(secret)) return match;
+      if (r.name === "env" && /[();]|^\\|^[A-Z][A-Z0-9_]*$|^0x[0-9a-fA-F]+$/.test(secret)) return match;
+      if (r.name === "url-password") {
+        // host:port שנראה כמו user:password, ביטוי רגולרי או תבנית, וכתובות של דוגמאות
+        const user = match.slice(match.indexOf("://") + 3, match.lastIndexOf(":", match.length - secret.length - 1));
+        if (/^(?:\d{1,3}\.){3}\d{1,3}$|^\d{1,3}(?:\\+\.\d{1,3}){3}$|^localhost$|[{}$]/i.test(user)) return match;
+        const host = (whole.slice(offset + match.length).match(/^[^\s\/:?#'"`]+/) ?? [""])[0];
+        if (/(?:^|\.)(?:example(?:\.(?:com|org|net))?|test|invalid)$/i.test(host)) return match;
+      }
       if (r.name === "http-header" && /^bearer$/i.test(secret)) return match;
       const name = r.nameGroup ? groups[0] ?? "" : "";
       const isPassword = (r.name === "env" && /PASSWORD|PASSWD/.test(name))

@@ -49,6 +49,8 @@ const newSamples: [string, string][] = [
   [`export BW_SESSION="${rnd(88, "abcdefABCDEF0123456789+/")}=="`, "bw-session"],
   [`aws_secret_access_key = ${rnd(40, "abcdefABCDEF0123456789/+")}`, "aws-secret"],
   [`postgres://app:${rnd(16)}@db.internal:5432/x`, "url-password"],
+  [`curl -x http://x:${rnd(32)}@onecli.incus:10255 https://a`, "url-password"],
+  [`rdp+ntlm-password://Studio-Computer\\RDP-User:${rnd(12)}@127.0.0.1:13389`, "url-password"],
   [`sshpass -p ${rnd(12)} ssh host`, "cli-password"],
   [`mytool --password='${rnd(12)}' run`, "cli-password"],
   [`CLOUDFLARE_API_TOKEN=${rnd(40)}`, "env"],
@@ -109,6 +111,18 @@ describe("redact", () => {
       'GEMINI_API_KEY=\\$(cat ~/.k)',
       "HETZNER_API_KEY=HETZNER_API_KEY_FROM_VAULT",
       "Authorization: Bearer $TOKEN",
+      "Ready on http://127.0.0.1:4003:7@@@DONE@@@",
+      "reverse:http://{LOOPBACK}:8080@9000",
+      String.raw`re.fullmatch(r'reverse:http://127\.0\.0\.1:(\d+)@(\d+)', arg)`,
+      "DATABASE_URL: postgresql://${POSTGRES_USER:-onecli}:x@postgres:5432/db",
+      "ftp://alice:s3cr3tpw@files.example/?x",
+      "wss://fixture-user:abcdef123@gateway.example:443",
+      "https://user:pw12345@host.test/file",
+      "export HTTPS_PROXY=http://username:password@proxy.example.com:8080",
+      "METHOD_TOKEN=0x0600009B TYPE_TOKEN=0x02000011",
+      "const ACCESS_TOKEN_REFRESH_BUFFER_MS = 60_000_000;",
+      "AGENT_KEY_SECRET_PREFIX = 'ocli_agent_'",
+      "ARG_NO_ASK_PASSWORD = 0x100,",
     ]) expect(redact(s)).toBe(s);
   });
 });
