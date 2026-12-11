@@ -56,16 +56,26 @@ if (target.path && write) await index.execute("PRAGMA secure_delete=ON");
 
 // ── קריאה במנות, עם הקטנה כשהתשובה גדולה מדי ─────────────────────────────
 const TOO_LARGE = /RESPONSE_TOO_LARGE|too large|exceeds/i;
+const TRANSIENT = /SERVER_ERROR|HTTP status 5\d\d|fetch failed|ECONNRESET|ETIMEDOUT|socket/i;
 
 async function pages<T>(fetch: (after: T | null, limit: number) => Promise<{ rows: Record<string, unknown>[]; last: T | null }>,
                         onRows: (rows: Record<string, unknown>[]) => Promise<void>, start = 500): Promise<void> {
   let after: T | null = null;
   let limit = start;
+  let failures = 0;
   for (;;) {
     let page;
-    try { page = await fetch(after, limit); }
+    try { page = await fetch(after, limit); failures = 0; }
     catch (error) {
-      if (limit > 1 && TOO_LARGE.test(String(error))) { limit = Math.max(1, limit >> 1); continue; }
+      const msg = String(error);
+      if (limit > 1 && TOO_LARGE.test(msg)) { limit = Math.max(1, limit >> 1); continue; }
+      // שגיאת שרת או רשת: מקטינים את המנה ומנסים שוב, עד 6 פעמים ברצף
+      if (TRANSIENT.test(msg) && ++failures <= 6) {
+        console.error(`retry ${failures} after error (limit ${limit}): ${msg.slice(0, 120)}`);
+        limit = Math.max(1, limit >> 1);
+        await Bun.sleep(1000 * 2 ** (failures - 1));
+        continue;
+      }
       throw error;
     }
     if (!page.rows.length) return;
