@@ -117,7 +117,7 @@ await pages<string>(async (after, limit) => {
 }, 2000);
 
 // ── דוח ───────────────────────────────────────────────────────────────────
-type FpEntry = { rule: string; count: number; sessions: Set<string>; machines: Set<string>; first: number | null; last: number | null };
+type FpEntry = { rule: string; count: number; sessions: Set<string>; machines: Set<string>; labels: Set<string>; first: number | null; last: number | null };
 const report = {
   db: dbLabel, command, write, started: new Date().toISOString(),
   rows_scanned: 0, rows_affected: 0, skipped_lone_surrogate: 0, skipped_rows: [] as number[], heavy_scanned: 0, heavy_affected: 0, heavy_unreadable: 0,
@@ -128,6 +128,8 @@ const report = {
   gitleaks: null as null | { by_rule: Record<string, number>; sessions: number },
 };
 const fps = new Map<string, FpEntry>();
+// לכל תווית (שם משתנה, scheme://user): כמה פעמים ובכמה סשנים. כולל סיסמאות, שאין להן טביעה
+const labels = new Map<string, { rule: string; count: number; sessions: Set<string>; machines: Set<string> }>();
 const affectedSessions = new Map<string, { rules: Set<string>; count: number }>();
 
 function record(findings: FieldFinding[], sessionId: string | null, ts: number | null) {
@@ -142,9 +144,18 @@ function record(findings: FieldFinding[], sessionId: string | null, ts: number |
       a.rules.add(f.rule); a.count++;
       affectedSessions.set(sessionId, a);
     }
+    if (f.label) {
+      const key = `${f.rule}\t${f.label}`;
+      const l = labels.get(key) ?? { rule: f.rule, count: 0, sessions: new Set(), machines: new Set() };
+      l.count++;
+      if (sessionId) l.sessions.add(sessionId);
+      if (s) l.machines.add(s.machine);
+      labels.set(key, l);
+    }
     if (f.fingerprint) {
-      const e = fps.get(f.fingerprint) ?? { rule: f.rule, count: 0, sessions: new Set(), machines: new Set(), first: null, last: null };
+      const e = fps.get(f.fingerprint) ?? { rule: f.rule, count: 0, sessions: new Set(), machines: new Set(), labels: new Set(), first: null, last: null };
       e.count++;
+      if (f.label) e.labels.add(f.label);
       if (sessionId) e.sessions.add(sessionId);
       if (s) e.machines.add(s.machine);
       if (ts != null) { e.first = e.first == null ? ts : Math.min(e.first, ts); e.last = e.last == null ? ts : Math.max(e.last, ts); }
@@ -411,9 +422,12 @@ const out = {
   finished: new Date().toISOString(),
   // אותו מפתח בכמה סשנים או מכונות: מועמד ראשון להחלפה
   fingerprints: [...fps.entries()].map(([fp, e]) => ({
-    fingerprint: fp, rule: e.rule, count: e.count, sessions: e.sessions.size, machines: [...e.machines].sort(),
+    fingerprint: fp, rule: e.rule, labels: [...e.labels].sort(), count: e.count, sessions: e.sessions.size, machines: [...e.machines].sort(),
     first: e.first == null ? null : new Date(e.first).toISOString(), last: e.last == null ? null : new Date(e.last).toISOString(),
   })).sort((a, b) => (b.last ?? "").localeCompare(a.last ?? "") || b.count - a.count),
+  labels: [...labels.entries()].map(([key, l]) => ({
+    rule: l.rule, label: key.split("\t")[1], count: l.count, sessions: l.sessions.size, machines: [...l.machines].sort(),
+  })).sort((a, b) => b.sessions - a.sessions || b.count - a.count),
   sessions: [...affectedSessions.entries()].map(([sid, a]) => {
     const s = sessions.get(sid);
     return { session_id: sid, machine: s?.machine ?? null, cli: s?.cli ?? null, project: s?.project ?? null,

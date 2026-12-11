@@ -67,8 +67,8 @@ const RULES: Rule[] = [
 
 export type RedactStats = Record<string, number>;
 
-/** ממצא בלי הערך עצמו. */
-export type Finding = { rule: string; fingerprint?: string };
+/** ממצא בלי הערך עצמו. label: מה הסוד שייך אליו (שם המשתנה, או scheme://user), בלי הערך. */
+export type Finding = { rule: string; fingerprint?: string; label?: string };
 
 export function fingerprint(secret: string): string {
   return createHash("sha256").update(secret).digest("hex").slice(0, 8);
@@ -102,7 +102,10 @@ function rulesPass(text: string, stats?: RedactStats, findings?: Finding[]): str
       const isPassword = r.name === "env" && /PASSWORD|PASSWD/.test(name);
       const fp = r.fingerprint && !isPassword ? fingerprint(secret) : undefined;
       if (stats) stats[r.name] = (stats[r.name] ?? 0) + 1;
-      findings?.push(fp ? { rule: r.name, fingerprint: fp } : { rule: r.name });
+      const label = r.nameGroup ? name
+        : r.name === "url-password" ? match.slice(0, match.indexOf(":", match.indexOf("://") + 3)) // רק scheme://user; הסיסמה עשויה להכיל ":"
+        : r.name === "cli-password" ? (/sshpass/.test(match) ? "sshpass" : "--password") : undefined;
+      findings?.push({ rule: r.name, ...(fp ? { fingerprint: fp } : {}), ...(label ? { label } : {}) });
       const marker = fp ? `[REDACTED:${r.name}:${fp}]` : `[REDACTED:${r.name}]`;
       // הסוד הוא המופע האחרון של הקבוצה האחרונה בהתאמה
       const at = match.lastIndexOf(secret);
