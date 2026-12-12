@@ -1,10 +1,12 @@
 """Exercise the client with real Git, replacing only the SSH transport and test tools."""
 
+import fcntl
 import os
 from pathlib import Path
 import shlex
 import subprocess
 import tempfile
+import time
 import unittest
 
 HERE = Path(__file__).resolve().parent
@@ -33,6 +35,7 @@ class RemoteTest(unittest.TestCase):
         self.env.pop("GIT_SSH_COMMAND", None)
         self.env.pop("GIT_SSH", None)
         self.mirror = self.root / ".cache/heavy-run/remote-test/drive-coding.git"
+        self.jobs = self.mirror.parent / "jobs"
         self.mirror.parent.mkdir(parents=True)
         self.git("init", "-q", "--bare", str(self.mirror))
         self.git("init", "-q")
@@ -69,6 +72,7 @@ test "$1" = install
 test "$2" = --frozen-lockfile
 mkdir -p node_modules
 echo install >> "$HOME/installs"
+[ -z "${FAIL_INSTALL:-}" ]
 """,
         }
         for name, script in tools.items():
@@ -131,15 +135,88 @@ echo install >> "$HOME/installs"
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse((self.root / "pre-push-ran").exists())
 
-    def test_lockfile_controls_install(self):
+    def assert_no_job_directories(self):
+        self.assertEqual(list(self.jobs.glob("job-*")), [])
+
+    def test_job_files_are_removed_after_success_failure_and_setup_failure(self):
         self.commit("bun.lock", "first")
-        self.commit(".gitignore", "node_modules\n")
-        for expected, commit in ((1, None), (1, ("tracked", "new")), (2, ("bun.lock", "second"))):
-            if commit:
-                self.commit(*commit)
+        for count, rc in enumerate((0, 37, 255), 1):
+            script = 'test -d node_modules && touch output "$TMPDIR/temp"; exit "$1"'
+            result = self.run_cli("--", "sh", "-ec", script, "sh", str(rc))
+            self.assertEqual(result.returncode, rc, result.stderr)
+            self.assert_no_job_directories()
+            self.assertEqual((self.root / "installs").read_text().splitlines(), ["install"] * count)
+
+        result = self.run_cli("--", "touch", str(self.root / "ran"), FAIL_INSTALL="1")
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertIn("returned non-zero exit status", result.stderr)
+        self.assertFalse((self.root / "ran").exists())
+        self.assert_no_job_directories()
+
+    def test_concurrent_jobs_get_independent_checkouts_and_keep_active_lease(self):
+        ready = self.root / "ready"
+        release = self.root / "release"
+        command = 'pwd > "$HOME/ready"; while [ ! -e "$HOME/release" ]; do sleep 0.02; done'
+        first = subprocess.Popen(
+            [str(HERE / "remote-test"), "--", "sh", "-ec", command],
+            env=self.env, cwd=self.repo, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        try:
+            until = time.monotonic() + 8
+            while not ready.exists() and first.poll() is None and time.monotonic() < until:
+                time.sleep(0.02)
+            self.assertTrue(ready.is_file(), "the first remote job did not start")
+            first_checkout = Path(ready.read_text().strip())
+            result = self.run_cli("--", "pwd")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotEqual(Path(result.stdout.strip()), first_checkout)
+            self.assertTrue(first_checkout.is_dir(), "the second job deleted the first checkout")
+        finally:
+            release.touch()
+            _, error = first.communicate(timeout=10)
+        self.assertEqual(first.returncode, 0, error)
+        self.assert_no_job_directories()
+
+    def test_orphan_collector_preserves_locked_jobs_and_removes_unlocked_jobs(self):
+        job = self.jobs / "job-orphan"
+        job.mkdir(parents=True)
+        (job / "partial-build").touch()
+        with (job / "lease").open("xb") as lease:
+            fcntl.flock(lease, fcntl.LOCK_EX)
             result = self.run_cli("--", "true")
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual((self.root / "installs").read_text().splitlines(), ["install"] * expected)
+            self.assertTrue(job.exists())
+        result = self.run_cli("--", "true")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_no_job_directories()
+
+    def test_v2_reports_pending_cleanup_separately_from_test_status(self):
+        script = """import os, time
+import sys
+if os.fork() == 0:
+    for fd in (0, 1, 2):
+        os.close(fd)
+    for _ in range(500):
+        if os.path.exists(os.path.expanduser("~/release")):
+            break
+        time.sleep(0.02)
+    os._exit(0)
+sys.exit(int(sys.argv[1]))
+"""
+        try:
+            for status, expected in ((0, 3), (37, 37)):
+                result = self.run_cli("--", "python3", "-c", script, str(status))
+                self.assertEqual(result.returncode, expected, result.stderr)
+                self.assertIn(f"runner cleanup incomplete (test exit {status})", result.stderr)
+            self.assertEqual(len(list(self.jobs.glob("job-*"))), 2)
+        finally:
+            (self.root / "release").touch()
+        until = time.monotonic() + 8
+        while list(self.jobs.glob("job-*")) and time.monotonic() < until:
+            result = self.run_cli("--", "true")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            time.sleep(0.02)
+        self.assert_no_job_directories()
 
     def test_status_does_not_require_clean_worktree(self):
         (self.repo / "dirty").touch()
