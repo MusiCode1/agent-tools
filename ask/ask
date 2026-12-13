@@ -78,9 +78,9 @@ def remote(base, argv):
         with build_opener(_NoRedirect).open(request, timeout=150) as reply:
             result = json.loads(reply.read())
     except HTTPError as e:
-        die(f"שרת ask החזיר HTTP {e.code} ({base})")
+        die(f"שרת ask החזיר HTTP {e.code}")
     except (URLError, OSError, ValueError):
-        die(f"אין חיבור לשרת ask ({base})")
+        die("אין חיבור לשרת ask")
     sys.stdout.write(result.get("stdout", ""))
     sys.stderr.write(result.get("stderr", ""))
     sys.stdout.flush()
@@ -97,11 +97,15 @@ def sessions_db():
     except FileNotFoundError:
         pass
     except Exception as e:
-        die(f"קונפיג agent-sessions פגום ({CFG}): {e}")
+        raise SessionsConnectionError("קונפיג agent-sessions פגום") from e
     return DB_DEFAULT
 
 
 class SessionsConnectionError(Exception):
+    pass
+
+
+class SessionsPermissionError(SessionsConnectionError):
     pass
 
 
@@ -191,6 +195,8 @@ class _RemoteSessions:
             return [_RemoteRows(item["response"]["result"]) for item in results[:-1]]
         except HTTPError as exc:
             exc.close()
+            if exc.code in (401, 403):
+                raise SessionsPermissionError("הגישה למסד הסשנים נדחתה") from exc
             raise SessionsConnectionError(f"libSQL HTTP {exc.code}") from exc
         except (URLError, OSError) as exc:
             raise SessionsConnectionError("cannot reach sessions database over HTTP") from exc
@@ -318,9 +324,9 @@ def search_recoll(confdir, term, limit, ctx, label, stem=False):
     try:
         from recoll import recoll
     except ImportError:
-        die("מודול recoll חסר — apt install python3-recoll")
+        return failure(label, "MISSING_DEPENDENCY", "מודול python3-recoll חסר")
     if not os.path.isdir(confdir):
-        return {"source": label, "total": 0, "hits": [], "error": f"אין אינדקס ב-{confdir}"}
+        return failure(label, "INDEX_UNAVAILABLE", "אינדקס Recoll חסר")
     with _Quiet():
         db = recoll.connect(confdir=confdir)
     q = db.query()
@@ -354,6 +360,39 @@ def search_recoll(confdir, term, limit, ctx, label, stem=False):
     return {"source": label, "total": total, "hits": hits, "scanned": scanned}
 
 
+def failure(source, code, message):
+    return {"source": source, "status": "error", "total": 0, "hits": [],
+            "error_code": code, "error": message}
+
+
+def recoll_worker():
+    # The parent selects the index. The request travels on stdin, outside CLI argv.
+    source, term, limit, ctx, stem = json.load(sys.stdin)
+    confdir = {"knowledge": CONF_KNOW, "diary": CONF_DIARY}[source]
+    require(source)
+    try:
+        result = search_recoll(confdir, term, limit, ctx, source, stem)
+    except PermissionError:
+        result = failure(source, "PERMISSION_DENIED", "הגישה למקור נדחתה")
+    except Exception:
+        result = failure(source, "INDEX_UNAVAILABLE", "שאילתת Recoll נכשלה")
+    print(json.dumps(result))
+
+
+def isolated_recoll(source, term, limit, ctx, stem, timeout=8):
+    command = [sys.executable, "-c",
+               "import runpy,sys; runpy.run_path(sys.argv[1])['recoll_worker']()", __file__]
+    try:
+        done = subprocess.run(command, input=json.dumps([source, term, limit, ctx, stem]),
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              encoding="utf-8", timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return failure(source, "TIMEOUT", "שאילתת Recoll חרגה ממגבלת הזמן")
+    if done.returncode:
+        return failure(source, "WORKER_FAILED", "תהליך Recoll הופסק")
+    return json.loads(done.stdout)
+
+
 def fts_query(term):
     """מונח → שאילתת FTS5. מילה עם מקף, נקודה, נתיב או נקודתיים נעטפת במרכאות.
 
@@ -378,8 +417,10 @@ def search_sessions(term, limit, ctx, filters, whole_word):
     try:
         with _sessions_connection() as con:
             return _search_sessions(con, term, limit, ctx, filters, whole_word)
-    except SessionsConnectionError as exc:
-        return {"source": "sessions", "total": 0, "hits": [], "error": str(exc)}
+    except SessionsPermissionError:
+        raise
+    except SessionsConnectionError:
+        return failure("sessions", "DATABASE_UNAVAILABLE", "מסד הסשנים אינו זמין")
 
 
 def _search_sessions(con, term, limit, ctx, filters, whole_word):
@@ -436,6 +477,10 @@ def short_sid(sid):
 
 # ── comms: הודעות אישיות (comms-index) ──────────────────────────────────────
 
+class CommsConfigError(ValueError):
+    pass
+
+
 def comms_config():
     try:
         with open(CFG_COMMS, encoding="utf-8") as f:
@@ -443,7 +488,7 @@ def comms_config():
     except FileNotFoundError:
         return {}
     except Exception as e:
-        die(f"קונפיג comms-index פגום ({CFG_COMMS}): {e}")
+        raise CommsConfigError("קונפיג comms-index פגום") from e
 
 
 def comms_db():
@@ -485,9 +530,12 @@ def print_media_download(download, indent):
 def search_comms(term, limit, ctx, filters, whole_word):
     db = comms_db()
     if not os.path.exists(db):
-        return {"source": "comms", "total": 0, "hits": [],
-                "error": f"אין אינדקס הודעות ב-{db} — להריץ comms-index update"}
-    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        return failure("comms", "INDEX_UNAVAILABLE", "אין אינדקס הודעות — להריץ comms-index update")
+    with closing(comms_connection(db)) as con:
+        return _search_comms(con, term, limit, ctx, filters, whole_word)
+
+
+def _search_comms(con, term, limit, ctx, filters, whole_word):
     parts = term_parts(term)
     if not parts:
         die("מונח ריק")
@@ -523,8 +571,8 @@ def search_comms(term, limit, ctx, filters, whole_word):
     try:
         total = con.execute(f"select count(*) from (select 1 from messages m where {cond} limit {CAP_COUNT})",
                             params).fetchone()[0]
-    except sqlite3.OperationalError as e:
-        return {"source": "comms", "total": 0, "hits": [], "error": f"שאילתה לא תקינה: {e}"}
+    except sqlite3.OperationalError:
+        return failure("comms", "QUERY_FAILED", "שאילתת ההודעות נכשלה")
     ok = word_filter(term, need_all=True) if whole_word else None
     regs = [r for r in (part_re(p, whole_word) for p in parts) if r]
     sql = ("select m.ref, m.source, m.account, m.conv_name, m.sender, m.from_me, m.ts, m.text, "
@@ -1121,12 +1169,119 @@ def fmt_dt(sec):
     return time.strftime("%d/%m/%y %H:%M", time.localtime(sec)) if sec else "?"
 
 
-def render(term, results, used, ctx, jsonout, warnings=()):
+def recoll_service_status(confdir):
+    """Report only units with an identifiable recollindex invocation for this index."""
+    monitor = completed = None
+    fields = "ExecStart,ActiveState,Type,Result,ExecMainCode,ExecMainStatus,ExecMainExitTimestamp"
+    for scope in ("--user", "--system"):
+        try:
+            done = subprocess.run(["systemctl", scope, "show", "recoll*.service", "--property=" + fields,
+                                   "--timestamp=unix"], capture_output=True, text=True, timeout=1,
+                                  env={**os.environ, "LC_ALL": "C"})
+        except (OSError, subprocess.SubprocessError, UnicodeError):
+            continue
+        if done.returncode:
+            continue
+        for block in done.stdout.strip().split("\n\n"):
+            unit = dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
+            argv = re.search(r"argv\[\]=([^;]+?) ;", unit.get("ExecStart", ""))
+            if not argv:
+                continue
+            command = argv[1].split()
+            if not command or os.path.basename(command[0]) != "recollindex":
+                continue
+            if "-c" in command:
+                index = command.index("-c") + 1
+                if index >= len(command) or os.path.realpath(command[index]) != os.path.realpath(confdir):
+                    continue
+            else:
+                continue
+            if "-m" in command:
+                monitor = unit.get("ActiveState")
+            elif (unit.get("Type") == "oneshot" and unit.get("Result") == "success"
+                  and unit.get("ExecMainCode") == "1" and unit.get("ExecMainStatus") == "0"):
+                timestamp = unit.get("ExecMainExitTimestamp", "").removeprefix("@")
+                if re.fullmatch(r"[0-9]{1,10}(?:\.[0-9]+)?", timestamp):
+                    run = datetime.fromtimestamp(float(timestamp), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    completed = max(completed or run, run)
+    return {"monitor": monitor, "last_index_success": completed}
+
+
+def session_status():
+    with _sessions_connection() as con:
+        # Exercise the actual FTS index and joins. Discard all content.
+        _search_sessions(con, "askstatusprobe", 1, 1, {}, False)
+        machines = {name: None for name, in con.execute(
+            "select distinct machine from sessions where machine is not null", ()).fetchall()}
+        has_state = con.execute(
+            "select 1 from sqlite_master where type='table' and name='export_state'", ()).fetchone()
+        if has_state:
+            prefix = "sync:completed:"
+            for key, value in con.execute(
+                    "select key, value from export_state where key glob 'sync:completed:*' "
+                    "or key glob 'sync:pulled:*'", ()).fetchall():
+                name = key.split(":", 2)[2]
+                machines.setdefault(name, None)
+                if key.startswith(prefix) and isinstance(value, str):
+                    try:
+                        completed = datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
+                    except ValueError:
+                        continue
+                    if completed <= datetime.now(timezone.utc).replace(tzinfo=None):
+                        machines[name] = value
+        latest = con.execute("select max(ts) from messages", ()).fetchone()[0]
+        return {"source": "sessions", "last_sync": dict(sorted(machines.items())),
+                "latest_message_ms": latest}
+
+
+def run_source(source, args, ctx, bounds):
+    term = "askstatusprobe" if args.status else args.term
+    try:
+        if source in ("knowledge", "diary"):
+            result = isolated_recoll(source, term, args.limit, ctx, args.stem)
+        elif source == "sessions":
+            if args.status:
+                result = session_status()
+            else:
+                result = search_sessions(term, args.limit, ctx, vars(args), not args.no_word)
+        else:
+            filters = {**vars(args), "until": bounds[1]}
+            result = search_comms(term, args.limit, ctx, filters, not args.no_word)
+    except (PermissionError, SessionsPermissionError):
+        result = failure(source, "PERMISSION_DENIED", "הגישה למקור נדחתה")
+    except Exception:
+        result = failure(source, "QUERY_FAILED", "הבדיקה נכשלה במקור הנתונים")
+    if args.status:
+        result = {k: v for k, v in result.items() if k in
+                  ("source", "error", "error_code", "last_sync", "latest_message_ms")}
+        if source in ("knowledge", "diary"):
+            result["backend"] = "recoll"
+            result.update(recoll_service_status(CONF_KNOW if source == "knowledge" else CONF_DIARY))
+        elif source == "sessions" and not os.getenv("SESSIONS_DB_URL", "file:").startswith("file:"):
+            result["backend"] = "libsql"
+        else:
+            result["backend"] = "sqlite"
+    result["status"] = "error" if "error" in result else "ok"
+    return result
+
+
+def render(term, results, used, ctx, jsonout, warnings=(), status="ok", diagnostic=False):
     if jsonout:
-        print(json.dumps({"term": term, "sources": used, "context": ctx,
+        print(json.dumps({"term": term, "status": status, "sources": used, "context": ctx,
                           "results": results, "warnings": list(warnings)}, ensure_ascii=False))
         return
-    counts = " · ".join(f"{r['source']} {r['total']:,}{'+' if r.get('capped') else ''}"
+    if diagnostic:
+        for r in results:
+            print(f"{r['source']} · {r.get('backend', 'unknown')} · {r['status']}")
+            if r.get("error"):
+                print(f"  {r['error']}")
+            for key in ("monitor", "last_index_success", "latest_message_ms"):
+                if key in r:
+                    print(f"  {key}: {r[key] if r[key] is not None else 'unknown'}")
+            for machine, completed in r.get("last_sync", {}).items():
+                print(f"  {machine} · last sync: {completed or 'unknown'}")
+        return
+    counts = " · ".join(f"{r['source']} unavailable" if r.get("error") else f"{r['source']} {r['total']:,}{'+' if r.get('capped') else ''}"
                         for r in results)
     marks = " · ".join(("🔒 " if s in PRIVATE else "") + s for s in used)
     print(f"{term} · {counts}    [מקורות: {marks} · ctx={ctx}]")
@@ -1134,7 +1289,6 @@ def render(term, results, used, ctx, jsonout, warnings=()):
         print(f"⚠️  {w}")
     for r in results:
         if r.get("error"):
-            print(f"\n⚠️  {r['source']}: {r['error']}")
             continue
         if not r["hits"]:
             print(f"\n— {r['source']}: אין תוצאות" +
@@ -1230,9 +1384,13 @@ def main():
     p.add_argument("--stem", action="store_true",
                    help="הרחבת גזירה (inotify→notify/notifier). כבוי — recoll הוא צורה מדויקת")
     p.add_argument("--json", action="store_true")
+    p.add_argument("--status", action="store_true", help="בדיקת זמינות המקורות שנבחרו ומועד סנכרון הסשנים")
     args = p.parse_args()          # 🛑 argparse נכשל על דגל לא-מוכר — ולא בולע אותו בשקט
     bounds = (None, None)
-    if args.term is None or args.sender is not None or args.until is not None or args.live:
+    if args.status and any((args.term is not None, args.sender, args.chat, args.until, args.live, args.since,
+                            args.project, args.cli, args.role, args.channel)):
+        p.error("--status מיועד לבדיקת מקור ואינו מקבל מונח או מסננים")
+    if (args.term is None and not args.status) or args.sender is not None or args.until is not None or args.live:
         if not args.comms:
             p.error("קריאת הודעות והדגלים --from, --until ו־--live דורשים --comms מפורש")
         require("comms")
@@ -1243,7 +1401,7 @@ def main():
                     p.error("--chat ו־--from דורשים ערך")
                 setattr(args, field, value.strip())
         bounds = timestamp_limits(args.since, args.until)
-    if args.term is None:
+    if args.term is None and not args.status:
         if not (args.chat or args.sender):
             p.error("קריאת הודעות בלי מונח דורשת --chat או --from")
         if args.limit is None:
@@ -1280,33 +1438,34 @@ def main():
         if not used:
             die("אין ללקוח הזה מקור ברירת מחדל פתוח. לבחור מקור במפורש")
 
+    if args.limit < 1:
+        p.error("-n חייב להיות חיובי")
     ctx = max(1, args.context)
-    results = []
-    for s in used:
-        if s == "knowledge":
-            results.append(search_recoll(CONF_KNOW, args.term, args.limit, ctx, "knowledge", args.stem))
-        elif s == "diary":
-            results.append(search_recoll(CONF_DIARY, args.term, args.limit, ctx, "diary", args.stem))
-        elif s == "comms":
-            results.append(search_comms(args.term, args.limit, ctx,
-                                        {"channel": args.channel, "chat": args.chat, "since": args.since,
-                                         "until": bounds[1], "sender": args.sender},
-                                        not args.no_word))
-        else:
-            results.append(search_sessions(args.term, args.limit, ctx,
-                                           {"project": args.project, "cli": args.cli,
-                                            "role": args.role, "since": args.since},
-                                           not args.no_word))
+    if args.since:
+        timestamp_limits(args.since, args.until)
+    results = [run_source(s, args, ctx, bounds) for s in used]
+    healthy = [r["source"] for r in results if r["status"] == "ok"]
+    status = "ok" if len(healthy) == len(results) else ("partial" if healthy else "error")
     warnings = []
     for s_name, conf in (("knowledge", CONF_KNOW), ("diary", CONF_DIARY)):
-        if s_name in used:
+        if s_name in healthy and not args.status:
             h = index_lag(conf)
             if h:
-                warnings.append(f"אינדקס {s_name} לא עודכן {h:.0f} שעות — אחרי שינוי מבנה נדרש recollindex מלא")
-    if "comms" in used:
-        warnings += [f"comms: {w}" for w in comms_lags(comms_db())]
-    render(args.term, results, used, ctx, args.json, warnings)
+                warnings.append(f"תיקיית האינדקס {s_name} לא השתנתה {h:.0f} שעות")
+    if "comms" in healthy and not args.status:
+        try:
+            warnings += [f"comms: {w}" for w in comms_lags(comms_db())]
+        except (ValueError, OSError, TypeError):
+            warnings.append("comms: אין מידע על עדכניות")
+    warnings += [f"{r['source']}: {r['error']}" for r in results if r.get("error")]
+    render(args.term, results, used, ctx, args.json, warnings, status, args.status)
+    if any(r.get("error_code") == "PERMISSION_DENIED" for r in results):
+        return 2
+    return 0 if healthy else 1
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        sys.exit(main())
+    except CommsConfigError as exc:
+        die(str(exc))

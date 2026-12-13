@@ -17,6 +17,44 @@ import unittest
 ASK = Path(__file__).with_name('ask')
 
 
+def fixture_env(home):
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith(("ASK_", "SESSIONS_DB_", "AGENT_SESSIONS_"))}
+    return {**env, "HOME": str(home), "PYTHONPATH": str(home)}
+
+
+def fake_recoll(home):
+    (home / ".recoll").mkdir(exist_ok=True)
+    (home / "recoll.py").write_text(textwrap.dedent("""
+        import os, sys, time
+        mode = os.getenv("FIXTURE_RECOLL")
+        if mode == "missing":
+            raise ImportError("fixture")
+        recoll = sys.modules[__name__]
+        def connect(confdir):
+            if mode == "denied":
+                raise PermissionError("private diagnostic")
+            if mode == "open":
+                raise OSError("private diagnostic")
+            if mode == "crash":
+                os._exit(73)
+            if mode == "hang":
+                time.sleep(60)
+            return Query()
+        class Query:
+            def query(self):
+                return self
+            def execute(self, term, stemming):
+                if mode == "query":
+                    raise RuntimeError("private diagnostic")
+                return 0
+            def __iter__(self):
+                if mode == "iterate":
+                    raise RuntimeError("private diagnostic")
+                return iter([])
+    """))
+
+
 class SessionLookupTest(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix='ask-session-test-')
@@ -39,8 +77,66 @@ class SessionLookupTest(unittest.TestCase):
             con.execute("insert into messages_fts(messages_fts) values('rebuild')")
 
     def ask(self, *args):
-        env = {**os.environ, 'HOME':str(self.home)}
+        env = fixture_env(self.home)
         return subprocess.run([sys.executable,str(ASK),*args],env=env,text=True,capture_output=True)
+
+    def test_partial_search_survives_recoll_failures_in_both_orders(self):
+        fake_recoll(self.home)
+        for mode, code in (("open", "INDEX_UNAVAILABLE"), ("query", "INDEX_UNAVAILABLE"),
+                           ("iterate", "INDEX_UNAVAILABLE"), ("missing", "MISSING_DEPENDENCY"),
+                           ("crash", "WORKER_FAILED")):
+            for sources in ("sessions,knowledge", "knowledge,sessions"):
+                with self.subTest(mode=mode, sources=sources):
+                    result = subprocess.run([sys.executable, ASK, "hello", "--json", "--src", sources],
+                                            env={**fixture_env(self.home), "FIXTURE_RECOLL": mode},
+                                            capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    payload = json.loads(result.stdout)
+                    self.assertEqual(payload["status"], "partial")
+                    self.assertEqual(payload["sources"], sources.split(","))
+                    self.assertNotIn("private diagnostic", result.stdout + result.stderr)
+                    data = {r["source"]: r for r in payload["results"]}
+                    self.assertEqual(data["knowledge"]["error_code"], code)
+                    self.assertEqual(data["sessions"]["total"], 2)
+
+    def test_recoll_permission_denied(self):
+        fake_recoll(self.home)
+        for sources in ("knowledge", "sessions,knowledge"):
+            with self.subTest(sources=sources):
+                result = subprocess.run([sys.executable, ASK, "hello", "--json", "--src", sources],
+                                        env={**fixture_env(self.home), "FIXTURE_RECOLL": "denied"},
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                knowledge = next(r for r in json.loads(result.stdout)["results"] if r["source"] == "knowledge")
+                self.assertEqual(knowledge["error_code"], "PERMISSION_DENIED")
+                self.assertNotIn("private diagnostic", result.stdout + result.stderr)
+
+    def test_sync_receipts_and_old_database(self):
+        def status():
+            result = self.ask("--status", "--sessions", "--json")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return json.loads(result.stdout)["results"][0]
+        self.assertEqual(status()["last_sync"], {"test-machine": None})
+        with sqlite3.connect(self.home / "sessions.db") as con:
+            con.execute("create table export_state(key text primary key, value text)")
+            con.executemany("insert into export_state values (?,?)", [
+                ("sync:pulled:peer", "1780000000000"),
+                ("sync:completed:test-machine", "2020-05-03T02:01:00Z"),
+                ("sync:completed:bad", "yesterday")])
+        self.assertEqual(status()["last_sync"], {"test-machine": "2020-05-03T02:01:00Z",
+                                                "bad": None, "peer": None})
+
+    def test_corrupt_database_preserves_healthy_knowledge(self):
+        fake_recoll(self.home)
+        (self.home / "sessions.db").write_bytes(b"synthetic unreadable database")
+        result = self.ask("example", "--json")
+        self.assertEqual(result.returncode, 0)
+        data = json.loads(result.stdout)
+        self.assertEqual(data["status"], "partial")
+        knowledge, sessions = data["results"]
+        self.assertEqual((knowledge["status"], knowledge["total"]), ("ok", 0))
+        self.assertEqual(sessions["status"], "error")
+        self.assertIn("sessions", data["warnings"][0])
 
     def test_short_id_ignores_parent_directory_matches(self):
         result = self.ask('session','d3bf0b65','--json')
@@ -175,16 +271,17 @@ class CommsSearchTest(unittest.TestCase):
         con.close()
 
     def ask(self, *args):
-        env = {**os.environ, 'HOME': str(self.home)}
+        env = fixture_env(self.home)
         return subprocess.run([sys.executable, str(ASK), *args], env=env, text=True, capture_output=True)
 
-    def search(self, *args):
+    def search(self, *args, code=0):
         result = self.ask(*args, '--json')
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.returncode, code, result.stderr)
         out = json.loads(result.stdout)
         return out, next((r for r in out['results'] if r['source'] == 'comms'), None)
 
     def test_comms_is_never_a_default_source(self):
+        fake_recoll(self.home)
         out, comms = self.search('פגישה')
         self.assertEqual(out['sources'], ['knowledge', 'sessions'])
         self.assertIsNone(comms)
@@ -242,7 +339,7 @@ class CommsSearchTest(unittest.TestCase):
         out, _ = self.search('פגישה', '--comms')
         self.assertTrue(any('wa/personal' in w for w in out['warnings']), out['warnings'])
         self.db.unlink()
-        _, comms = self.search('פגישה', '--comms')
+        _, comms = self.search('פגישה', '--comms', code=1)
         self.assertIn('comms-index update', comms['error'])
 
 
@@ -304,7 +401,9 @@ class CommsReadTest(unittest.TestCase):
             self.assertIn('--comms', result.stderr)
         self.assertEqual(self.ask('contacts', '--comms').returncode, 2)
         for term in ('chats', 'contacts'):
-            self.assertEqual(self.data(term, '--sessions')['sources'], ['sessions'])
+            result = self.ask(term, '--sessions', '--json')
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(json.loads(result.stdout)['sources'], ['sessions'])
             search = self.data('--', term, '--comms')['results'][0]
             self.assertEqual(search['total'], 1)
 
@@ -416,7 +515,7 @@ class RemoteAndSourcesTest(unittest.TestCase):
         self.home = Path(temp.name)
 
     def ask(self, *args, **env):
-        env = {**{k: v for k, v in os.environ.items() if not k.startswith('ASK_')}, 'HOME': str(self.home), **env}
+        env = {**fixture_env(self.home), **env}
         return subprocess.run([sys.executable, str(ASK), *args], env=env, text=True, capture_output=True)
 
     def test_closed_sources_are_refused(self):
@@ -429,9 +528,63 @@ class RemoteAndSourcesTest(unittest.TestCase):
         self.assertIn('המקור sessions סגור', result.stderr)
 
     def test_default_search_uses_only_open_sources(self):
+        fake_recoll(self.home)
         result = self.ask('x', '--json', ASK_SOURCES='knowledge')
+        self.assertEqual(result.returncode, 0)
         self.assertEqual(json.loads(result.stdout)['sources'], ['knowledge'])
         self.assertEqual(self.ask('x', ASK_SOURCES='comms').returncode, 2)
+
+    def test_total_failure_zero_hits_and_status_permissions(self):
+        fake_recoll(self.home)
+        for args in (("--status",), ("missingterm",)):
+            result = self.ask(*args, "--json", ASK_SOURCES="knowledge")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout)["status"], "ok")
+            result = self.ask(*args, "--json", FIXTURE_RECOLL="open", ASK_SOURCES="knowledge")
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertEqual(json.loads(result.stdout)["status"], "error")
+            self.assertNotIn("sessions", result.stdout)
+            self.assertEqual(self.ask(*args, "--sessions", ASK_SOURCES="knowledge").returncode, 2)
+
+    def test_knowledge_uses_index_symlink_under_temporary_home(self):
+        fake_recoll(self.home)
+        index = self.home / ".recoll"
+        candidate = index.rename(self.home / "candidate")
+        index.symlink_to(candidate, target_is_directory=True)
+        result = self.ask("example", "--knowledge", "--json")
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(json.loads(result.stdout)["results"][0]["status"], "ok")
+
+    def test_worker_timeout(self):
+        from unittest.mock import patch
+        fake_recoll(self.home)
+        env = {**fixture_env(self.home), "FIXTURE_RECOLL": "hang"}
+        with patch.dict(os.environ, env, clear=True):
+            result = ask_mod.isolated_recoll("knowledge", "hello", 1, 1, False, timeout=0.25)
+        self.assertEqual(result["error_code"], "TIMEOUT")
+
+    def test_status_matches_only_services_for_selected_index(self):
+        fake_recoll(self.home)
+        ctl = self.home / "systemctl"
+        ctl.write_text("#!/bin/sh\ncat <<'EOF'\n" + textwrap.dedent(f"""
+            ExecStart={{ path=/usr/bin/recollindex ; argv[]=/usr/bin/recollindex -c {self.home}/.recoll -m ; }}
+            ActiveState=active
+
+            ExecStart={{ path=/usr/bin/recollindex ; argv[]=/usr/bin/recollindex -c {self.home}/.recoll ; }}
+            Type=oneshot
+            Result=success
+            ExecMainCode=1
+            ExecMainStatus=0
+            ExecMainExitTimestamp=@1609459200
+
+            ExecStart={{ path=/usr/bin/recollindex ; argv[]=/usr/bin/recollindex -c /elsewhere -m ; }}
+            ActiveState=failed
+        """).strip() + "\nEOF\n")
+        ctl.chmod(0o700)
+        result = self.ask("--status", "--knowledge", "--json", PATH=f"{self.home}:{os.environ['PATH']}")
+        status = json.loads(result.stdout)["results"][0]
+        self.assertEqual(status["monitor"], "active")
+        self.assertEqual(status["last_index_success"], "2021-01-01T00:00:00Z")
 
     def test_remote_client(self):
         import http.server
