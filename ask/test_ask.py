@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -26,7 +27,7 @@ def fixture_env(home):
 def fake_recoll(home):
     (home / ".recoll").mkdir(exist_ok=True)
     (home / "recoll.py").write_text(textwrap.dedent("""
-        import os, sys, time
+        import json, os, sys, time
         mode = os.getenv("FIXTURE_RECOLL")
         if mode == "missing":
             raise ImportError("fixture")
@@ -42,16 +43,20 @@ def fake_recoll(home):
                 time.sleep(60)
             return Query()
         class Query:
+            docs = json.loads(os.getenv("FIXTURE_DOCS", "[]"))
             def query(self):
                 return self
             def execute(self, term, stemming):
                 if mode == "query":
                     raise RuntimeError("private diagnostic")
-                return 0
+                self.matches = self.docs if term == "widget" else []
+                return len(self.matches)
             def __iter__(self):
                 if mode == "iterate":
                     raise RuntimeError("private diagnostic")
-                return iter([])
+                return iter(self.matches)
+            def getsnippets(self, doc, **kwargs):
+                return [(0, "", "widget match")]
     """))
 
 
@@ -137,6 +142,59 @@ class SessionLookupTest(unittest.TestCase):
         self.assertEqual((knowledge["status"], knowledge["total"]), ("ok", 0))
         self.assertEqual(sessions["status"], "error")
         self.assertIn("sessions", data["warnings"][0])
+
+    def test_mixed_filter_applies_to_sessions_only(self):
+        fake_recoll(self.home)
+        done = self.ask("hello", "--project", "missing", "--json")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        found = json.loads(done.stdout)
+        self.assertEqual(found["results"][0]["unfiltered"], ["--project"])
+        self.assertEqual(found["results"][1]["hits"], [])
+
+    def test_troubleshoot_preserves_sessions_when_required_metadata_fails(self):
+        fake_recoll(self.home)
+        done = self.ask("hello", "--troubleshoot", "--kind", "runbook", "--json")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        found = json.loads(done.stdout)
+        self.assertEqual(found["status"], "partial")
+        knowledge, sessions = found["results"]
+        self.assertEqual(knowledge["error_code"], "METADATA_UNAVAILABLE")
+        self.assertEqual(sessions["status"], "ok")
+        self.assertEqual(sessions["unfiltered"], ["--kind"])
+        self.assertEqual(len(sessions["hits"]), 2)
+
+    def test_field_expressions_never_reach_fts(self):
+        fake_recoll(self.home)
+        done = self.ask("filename:README.md widget", "--src", "sessions,knowledge", "--json")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        found = json.loads(done.stdout)
+        self.assertEqual(found["sources"], ["knowledge"])
+        self.assertTrue(any(row["code"] == "QUERY_NOT_APPLIED" for row in found["warning_details"]))
+        self.assertEqual(self.ask("filename:README.md widget", "--sessions").returncode, 2)
+        self.assertEqual(self.ask("customfield:widget", "--sessions").returncode, 2)
+        self.assertEqual(self.ask('"filename:README.md"', "--sessions").returncode, 0)
+
+    def test_sessions_keep_message_hits_and_group_requested_text(self):
+        with sqlite3.connect(self.home / "sessions.db") as con:
+            con.executemany("insert into messages values (?, ?, 'test', ?, ?, ?)", [
+                (self.target, "user", 2, "<t3_code_instructions>widget hidden</t3_code_instructions>", 2),
+                (self.target, "user", 3, "<t3_code_instructions>hidden</t3_code_instructions>"
+                 "<user_request>widget fix</user_request>", 3),
+                (self.target, "assistant", 4, "widget diagnosis", 4),
+                (self.target, "tool", 5, "widget trace", 5),
+            ])
+            con.execute("insert into messages_fts(messages_fts) values('rebuild')")
+        result = self.ask("widget", "--sessions", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        found = json.loads(result.stdout)["results"][0]
+        self.assertEqual({row["text"] for row in found["hits"]}, {"widget fix", "widget diagnosis"})
+        self.assertEqual([row["session"] for row in found["groups"]], [self.target])
+        self.assertEqual(found["groups"][0]["matched_messages"], 2)
+        self.assertEqual(found["hits"][found["groups"][0]["hit_index"]]["session"], self.target)
+        shown = self.ask("widget", "--sessions", "--include-tools", "--all-matches")
+        self.assertIn("widget trace", shown.stdout)
+        self.assertEqual(shown.stdout.count("ask session "), 3)
+        self.assertEqual(self.ask("widget", "--sessions").stdout.count("ask session "), 1)
 
     def test_short_id_ignores_parent_directory_matches(self):
         result = self.ask('session','d3bf0b65','--json')
@@ -518,6 +576,62 @@ class RemoteAndSourcesTest(unittest.TestCase):
         env = {**fixture_env(self.home), **env}
         return subprocess.run([sys.executable, str(ASK), *args], env=env, text=True, capture_output=True)
 
+    def test_same_basename_keeps_distinct_documents(self):
+        fake_recoll(self.home)
+        paths = ["/fixtures/repo-a/README.md", "/fixtures/repo-b/README.md"]
+        docs = [{"url": "file://" + path, "mtype": "text/markdown"} for path in paths]
+        result = self.ask("widget", "--knowledge", "--json", FIXTURE_DOCS=json.dumps(docs))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([hit["path"] for hit in json.loads(result.stdout)["results"][0]["hits"]], paths)
+
+    def test_linked_worktree_duplicates_require_equal_content_and_lifecycle(self):
+        fake_recoll(self.home)
+        repo, fork, changed, other = (self.home / name for name in ("repo", "fork", "changed", "other"))
+        for root in (repo, fork, changed, other):
+            root.mkdir()
+            (root / "README.md").write_text("changed" if root == changed else "same")
+        (repo / ".git/worktrees").mkdir(parents=True)
+        (other / ".git").mkdir()
+        for branch in (fork, changed):
+            gitdir = repo / ".git/worktrees" / branch.name
+            gitdir.mkdir()
+            (gitdir / "gitdir").write_text(str(branch / ".git"))
+            (gitdir / "commondir").write_text("../..")
+            (branch / ".git").write_text("gitdir: " + str(gitdir))
+        docs = [{"url": (root / "README.md").as_uri(), "mtype": "text/markdown"}
+                for root in (repo, fork, changed, other)]
+
+        def hits():
+            result = self.ask("widget", "--knowledge", "--json", FIXTURE_DOCS=json.dumps(docs))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return json.loads(result.stdout)["results"][0]["hits"]
+
+        matched = hits()
+        self.assertEqual([row["path"] for row in matched], ["repo/README.md", "changed/README.md", "other/README.md"])
+        self.assertEqual((matched[0]["dupes"], matched[0]["copies"]), (1, ["fork/README.md"]))
+        docs[1]["lifecycle"] = "current"
+        self.assertEqual(len(hits()), 4)
+
+    def test_filters_never_silently_ignored_by_knowledge_only(self):
+        fake_recoll(self.home)
+        for flag, value in (("--project", "unmatched"), ("--cli", "codex"), ("--role", "user"),
+                            ("--since", "2099-01-01")):
+            with self.subTest(flag=flag):
+                result = self.ask("widget", "--knowledge", flag, value, "--json")
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn(flag, result.stderr)
+
+    def test_missing_metadata_is_a_failed_field_search_but_text_is_available(self):
+        fake_recoll(self.home)
+        docs = [{"url": "file:///fixtures/guide.md", "mtype": "text/markdown"}]
+        env = {"FIXTURE_DOCS": json.dumps(docs)}
+        plain = self.ask("widget", "--knowledge", "--json", **env)
+        self.assertEqual(plain.returncode, 0, plain.stderr)
+        self.assertEqual(len(json.loads(plain.stdout)["results"][0]["hits"]), 1)
+        fields = self.ask("kind:runbook widget", "--knowledge", "--json", **env)
+        self.assertEqual(fields.returncode, 1, fields.stderr)
+        self.assertEqual(json.loads(fields.stdout)["results"][0]["error_code"], "METADATA_UNAVAILABLE")
+
     def test_closed_sources_are_refused(self):
         for args in (('x', '--comms'), ('x', '--diary'), ('x', '--src', 'comms'), ('msg', 'abcd'),
                      ('chats', '--comms'), ('contacts', '--comms', 'x'), ('--comms', '--chat', 'x')):
@@ -526,6 +640,45 @@ class RemoteAndSourcesTest(unittest.TestCase):
             self.assertIn('סגור ללקוח הזה', result.stderr, args)
         result = self.ask('session', 'abcd', ASK_SOURCES='knowledge')
         self.assertIn('המקור sessions סגור', result.stderr)
+
+    def test_intent_and_src_never_expand_source_scope(self):
+        fake_recoll(self.home)
+        for args in (("--howto", "--src", "sessions"), ("--knowledge", "--src", "sessions"),
+                     ("--history", "--lifecycle", "current"), ("--howto", "--history")):
+            self.assertEqual(self.ask("widget", *args, FIXTURE_RECOLL="crash").returncode, 2, args)
+        result = self.ask("widget", "--howto", "--json", ASK_SOURCES="sessions")
+        self.assertEqual(result.returncode, 2)
+        self.assertNotIn("metadata", result.stdout)
+        result = self.ask("widget", "--troubleshoot", "--src", "knowledge", "--json")
+        self.assertEqual(json.loads(result.stdout)["sources"], ["knowledge"])
+
+    def test_metadata_failure_and_text_availability_are_reported_separately(self):
+        fake_recoll(self.home)
+        (self.home / ".recoll/ask-index-status.json").write_text(json.dumps({
+            "schema": 1, "metadata": "error", "last_index_success": "2021-01-01T00:00:00Z",
+        }))
+        result = self.ask("--status", "--knowledge", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        payload = json.loads(result.stdout)
+        report = payload["results"][0]
+        self.assertEqual((report["text_status"], report["metadata"]), ("ok", "error"))
+        self.assertEqual(report["last_index_success"], "2021-01-01T00:00:00Z")
+        self.assertEqual(payload["warning_details"][0]["code"], "METADATA_UNAVAILABLE")
+
+    def test_output_budget_counts_utf8_bytes_and_preserves_a_path(self):
+        fake_recoll(self.home)
+        paths = [f"/fixtures/example-{i}/README.md" for i in range(20)]
+        docs = [{"url": "file://" + path, "mtype": "text/markdown", "title": "עברית" * 25} for path in paths]
+        for flag in ((), ("--json",)):
+            result = self.ask("widget", "--knowledge", "-n", "20", "--max-output", "2000", *flag,
+                              FIXTURE_DOCS=json.dumps(docs))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertLessEqual(len(result.stdout.encode("utf-8")), 2000)
+            self.assertIn(paths[0], result.stdout)
+            if flag:
+                report = json.loads(result.stdout)
+                self.assertTrue(report["output_truncated"])
+                self.assertTrue(report["results"][0]["hits"][0]["snippets"])
 
     def test_default_search_uses_only_open_sources(self):
         fake_recoll(self.home)
@@ -621,6 +774,137 @@ class RemoteAndSourcesTest(unittest.TestCase):
         result = self.ask('x', ASK_REMOTE='http://127.0.0.1:9', ASK_REMOTE_TOKEN_FILE=str(token))
         self.assertEqual(result.returncode, 2)
         self.assertIn('אין חיבור לשרת ask', result.stderr)
+
+
+@unittest.skipUnless(shutil.which("recollindex") and importlib.util.find_spec("recoll"),
+                     "native Recoll and its Python bindings are required")
+class NativeKnowledgeTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="ask-native-test-")
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name)
+        self.conf = self.home / ".recoll"
+        self.data = self.home / "fixture"
+        for folder in (self.conf, self.data, self.home / "config", self.home / "runtime"):
+            folder.mkdir(mode=0o700)
+        self.env = {**fixture_env(self.home), "XDG_CONFIG_HOME": str(self.home / "config"),
+                    "XDG_RUNTIME_DIR": str(self.home / "runtime"), "XDG_DATA_HOME": str(self.home / "data"),
+                    "XDG_CACHE_HOME": str(self.home / "cache")}
+        self.metadata = {}
+        self.extractor = self.home / "extract"
+        self.extractor.write_text(
+            f"#!{sys.executable}\nimport json, sys\n"
+            "from pathlib import Path\n"
+            "meta = json.loads(Path(__file__).with_name('metadata.json').read_text())\n"
+            "for key, value in meta.get(sys.argv[1], {}).items():\n"
+            "    print(f'{key} = {value}')\n")
+        self.extractor.chmod(0o700)
+        keys = [*ask_mod.CLASSIFIER_FIELDS, *ask_mod.DECISION_FIELDS]
+        self.fields = ("[prefixes]\n" + "".join(f"{key} = XY{key.upper()}\n" for key in keys)
+                       + "[stored]\n" + "".join(f"{key} =\n" for key in keys))
+
+    def note(self, name, body="widget failure", **meta):
+        path = self.data / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(body)
+        self.metadata[str(path)] = meta
+
+    def index(self, fields=True, extract=True):
+        base = f'topdirs = "{self.data}"\nindexallfilenames = 1\n'
+        if extract:
+            base += f'metadatacmds = ; rclmulti1 = "{self.extractor}" %f\n'
+        (self.conf / "recoll.conf").write_text(base)
+        (self.conf / "fields").write_text(self.fields if fields else "")
+        (self.home / "metadata.json").write_text(json.dumps(self.metadata))
+        done = subprocess.run(["recollindex", "-c", str(self.conf), "-z"],
+                              env=self.env, text=True, capture_output=True, timeout=30)
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+    def ask(self, *args, code=0):
+        done = subprocess.run([sys.executable, ASK, "--knowledge", "--json", *args],
+                              env=self.env, text=True, capture_output=True, timeout=12)
+        self.assertEqual(done.returncode, code, done.stderr + done.stdout)
+        return json.loads(done.stdout)
+
+    def test_native_intents_filters_and_field_projection(self):
+        full = dict(kind="runbook", space="wiki", lifecycle="current", audience="human agents",
+                    rbdesc="Recovery overview", kbtitle="Widget recovery", kbdescription="Reset the widget",
+                    verified_on="2025-02-01", tags="operations sample", entities="widget-core widget",
+                    tool="checker tracer", domain="testing", env="example")
+        self.note("wiki/runbook.md", **full)
+        self.note("agents/human.md", kind="runbook", space="agents", lifecycle="current", audience="human")
+        self.note("library/guide.md", kind="guide", space="library", lifecycle="current", audience="human")
+        self.note("wiki/entity.md", kind="entity", space="wiki", lifecycle="current", audience="human agents")
+        self.note("agents/decisions/choice.md", kind="decision", space="agents", lifecycle="current",
+                  audience="agents", kbstatus="accepted", decided_on="2025-01-03")
+        self.note("wiki/obsolete.md", kind="runbook", space="wiki", lifecycle="history", audience="agents")
+        self.note("docs/archive/retained.md")
+        self.note("src/history/example.py", "widget = 'failure'")
+        self.note("one/README.md")
+        self.note("two/README.md")
+        self.index()
+
+        def hits(*args):
+            return self.ask(*args)["results"][0]["hits"]
+
+        def names(*args):
+            return [Path(row["path"]).name for row in hits(*args)]
+
+        runbook = hits("--howto", "widget", "-n", "1")[0]
+        self.assertEqual(Path(runbook["path"]).name, "runbook.md")
+        self.assertEqual({key: runbook[key] for key in full}, full)
+        self.assertEqual(set(names("--runbooks", "widget")), {"runbook.md", "human.md"})
+        self.assertEqual(names("--runbooks", "--space", "wiki", "--entity", "widget-core"), ["runbook.md"])
+        self.assertEqual(names("--kind", "runbook", "--entity", "core", "widget"), [])
+        self.assertEqual(names("--facts", "widget"), ["entity.md"])
+        self.assertEqual(hits("--decisions", "widget")[0]["decision_status"], "accepted")
+        self.assertEqual(names("--code", "widget"), ["example.py"])
+        self.assertEqual(names("--docs", "filename:README.md widget"), ["README.md", "README.md"])
+        self.assertEqual(names("--docs", "README"), ["README.md", "README.md"])
+        self.assertEqual(set(names("--history", "widget")), {"obsolete.md", "retained.md"})
+        self.assertEqual(set(names("--history")), {"obsolete.md", "retained.md"})
+        self.assertEqual(names("lifecycle:history widget"), ["obsolete.md"])
+        self.assertEqual(names("kind:runbook xyzomgmissing"), [])
+        self.assertEqual(names("rbdesc:recovery tags:operations tool:tracer domain:testing env:example "
+                               "kbtitle:widget kbdescription:reset verified_on:2025"), ["runbook.md"])
+        self.assertNotIn("obsolete.md", names("widget"))
+        self.assertEqual(names("--docs", "--entity", "widget", "widget"), ["runbook.md"])
+
+    def test_receipt_ok_cannot_hide_a_missing_requested_field(self):
+        self.note("wiki/runbook.md", kind="runbook", space="wiki", lifecycle="current", audience="agents")
+        self.index()
+        (self.conf / "ask-index-status.json").write_text(json.dumps({
+            "schema": 1, "metadata": "ok", "last_index_success": "2021-01-01T00:00:00Z",
+        }))
+        report = self.ask("tool:checker widget", code=1)["results"][0]
+        self.assertEqual(report["error_code"], "METADATA_UNAVAILABLE")
+        self.assertEqual(report["missing_metadata_fields"], ["tool"])
+        self.assertEqual(self.ask("kind:guide widget")["results"][0]["hits"], [])
+
+    def test_runbook_can_be_selected_after_the_first_eight_native_matches(self):
+        self.note("wiki/runbook.md", "ninthcontrolterm then many explanatory words " * 3,
+                  kind="runbook", space="wiki", lifecycle="current", audience="agents")
+        for i in range(12):
+            self.note(f"repo/code{i}.py", " ".join(["ninthcontrolterm"] * 30))
+        self.index()
+        raw = subprocess.run(["recollq", "-c", str(self.conf), "-n", "8", "ninthcontrolterm"],
+                             env=self.env, text=True, capture_output=True, timeout=8, check=True)
+        self.assertNotIn("runbook.md", raw.stdout)
+        for intent in ((), ("--howto",)):
+            found = self.ask("ninthcontrolterm", "-n", "1", *intent)["results"][0]
+            self.assertEqual(found["shown"], 1)
+            self.assertGreater(found["scanned"], 8)
+            self.assertTrue(found["hits"][0]["path"].endswith("wiki/runbook.md"))
+
+    def test_overlay_without_extracted_fields_still_searches_text(self):
+        self.note("wiki/undecorated.md", "widget runbook wiki current")
+        for fields in (False, True):
+            with self.subTest(fields=fields):
+                self.index(fields=fields, extract=False)
+                self.assertEqual(len(self.ask("widget")["results"][0]["hits"]), 1)
+                report = self.ask("kind:runbook widget", code=1)["results"][0]
+                self.assertEqual((report["error_code"], report["text_status"]),
+                                 ("METADATA_UNAVAILABLE", "ok"))
 
 
 if __name__ == '__main__':
