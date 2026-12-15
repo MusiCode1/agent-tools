@@ -611,6 +611,8 @@ for (const [sid, jsonlPath] of jsonlIdx) {
   const safe = r.messages.map((m) => ({
     ...m,
     content: redact(m.content, redactStats),
+    // lean הוא מה שנכתב לעמודה text במסד (db.ts) ול-JSON של הארכיון
+    lean: m.lean === undefined ? undefined : redact(m.lean, redactStats),
     extra: redactDeep(m.extra, redactStats),
     heavy: redactDeep(m.heavy, redactStats),
   }));
@@ -695,6 +697,8 @@ for (const [sid, rolloutPath] of codexIdx) {
   const safe = r.messages.map((m) => ({
     ...m,
     content: redact(m.content, redactStats),
+    // lean הוא מה שנכתב לעמודה text במסד (db.ts) ול-JSON של הארכיון
+    lean: m.lean === undefined ? undefined : redact(m.lean, redactStats),
     extra: redactDeep(m.extra, redactStats),
     heavy: redactDeep(m.heavy, redactStats),
   }));
