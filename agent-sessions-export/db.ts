@@ -21,6 +21,7 @@ import { dbTarget, openHeavy, openIndex, type DbTarget } from "./connection";
 import { CLOCK_KEY, REMOTE_TIMESTAMP, WRITE_BATCH_BYTES, WRITE_BATCH_ROWS, writeBatch, type HeavyRecord } from "./write-batch";
 import { createHash } from "node:crypto";
 import { messageId } from "./message-id";
+import { redact } from "./redact";
 import { deflateSync } from "node:zlib";
 import { spawnSync } from "node:child_process";
 import { closeSync, lstatSync, mkdirSync, openSync, readlinkSync, realpathSync, statfsSync } from "node:fs";
@@ -160,6 +161,16 @@ const tsMs = (iso?: string | null): number | null => {
   const t = Date.parse(iso);
   return Number.isNaN(t) ? null : t;
 };
+
+/**
+ * הטקסט שנכתב לעמודה `text` ול-FTS. ‏`lean` קודם ל-`content`, ולכן גם הוא חייב
+ * לעבור הסתרה. עד 2026-12-15 מסלולי Claude ו-Codex הסתירו רק את `content`,
+ * ו-`lean` נכתב כמו שהוא. ההסתרה כאן היא רשת ביטחון לכל מסלול: redact אידמפוטנטי,
+ * ולכן טקסט שכבר הוסתר אינו משתנה ומזהה ההודעה נשמר.
+ */
+export function indexedText(m: { lean?: string; content?: string | null }): string {
+  return redact(m.lean ?? m.content ?? "");
+}
 
 /** usage כ-JSON מכמה מקורות: Claude מצבר ב-jsonl_meta.usage; cass/opencode
  *  נותנים שדות-טוקנים top-level. מחזיר null אם אין נתוני-usage. */
@@ -430,7 +441,7 @@ export class SessionsDb {
       if (m.aside) asides++;
       else { seq++; asides = 0; }
       const position = m.aside ? `${seq}+${asides}` : seq;
-      const text = m.lean ?? m.content ?? "";
+      const text = indexedText(m);
       if (!text && !m.heavy?.length) continue;
       const ch = sha(text);
       const id = messageId(s.machine, s.agent, sid, position, ch);
