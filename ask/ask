@@ -4,12 +4,14 @@
 מקורות: knowledge (~/.recoll) · sessions (agent-sessions DB) · comms (comms-index DB) · diary (~/.recoll-diary).
 🛑 diary ו-comms לעולם אינם בברירת-מחדל — ראו agents-config .../rules/80-text-search.md.
 """
-import argparse, base64, hashlib, html, json, os, re, shlex, sqlite3, subprocess, sys, time
-from contextlib import closing, nullcontext
+import argparse, base64, hashlib, html, io, json, os, re, shlex, sqlite3, stat, subprocess, sys, time
+from collections import defaultdict, deque
+from contextlib import closing, nullcontext, redirect_stdout
 from datetime import date, datetime, timedelta, timezone
+from itertools import islice
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import unquote, urlsplit, urlunsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 HOME = os.path.expanduser("~")
@@ -320,7 +322,309 @@ def clean(text):
     return html.unescape(text.replace(HL_OPEN, "").replace(HL_CLOSE, ""))
 
 
-def search_recoll(confdir, term, limit, ctx, label, stem=False):
+CLASSIFIER_FIELDS = ("rbdesc", "kbtitle", "kbdescription", "verified_on", "kind", "space",
+                     "lifecycle", "audience", "tags", "entities", "tool", "domain", "env")
+CORE_FIELDS = {"kind", "space", "lifecycle"}
+# Optional fields of an index version. Older indexes can still classify hits and answer plain text.
+DECISION_FIELDS = ("kbstatus", "decided_on")
+RECOLL_QUOTED = r'"(?:\\.|[^"\\])*"'
+RECOLL_FIELD = re.compile(rf'(?<![^\s(])(?P<neg>-?)(?P<field>[a-zA-Z_]\w*):'
+                          rf'(?P<value>{RECOLL_QUOTED}|[^\s()"]+)|{RECOLL_QUOTED}')
+HISTORY_DIRS = {"history", "archive", "archives", "היסטוריה", "ארכיון"}
+HISTORY_VALUES = {"history", "historical", "archived", "superseded"}
+DOC_ROOTS = {"agents", "wiki", "library", "docs", "documentation", "סוכנים", "ויקי", "ספרייה"}
+DOC_SUFFIXES = {".md", ".markdown", ".mdx", ".rst", ".adoc", ".pdf", ".doc", ".docx", ".odt", ".rtf", ".txt"}
+CODE_SUFFIXES = {".c", ".h", ".cc", ".cpp", ".cs", ".py", ".rb", ".rs", ".go", ".java", ".kt",
+                 ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".vue", ".svelte", ".swift", ".sh",
+                 ".bash", ".zsh", ".ps1", ".lua", ".php", ".sql", ".json", ".jsonc", ".yaml", ".yml",
+                 ".toml", ".ini", ".cfg", ".conf", ".xml", ".css", ".scss", ".tf", ".service"}
+CODE_BASENAMES = {"makefile", "dockerfile", "containerfile", "procfile", "jenkinsfile"}
+KNOWLEDGE_GROUPS = ("runbooks", "knowledge", "documents", "code", "unclassified", "history")
+KNOWLEDGE_SCAN_MAX = 800
+
+
+def recoll_fields_in(term):
+    """Recognize Recoll qualifier syntax, including local fields, outside quoted text and URLs."""
+    return [(m["field"].lower(), m["value"].strip('"'), bool(m["neg"]))
+            for m in RECOLL_FIELD.finditer(mark_gershayim(term or ""))
+            if m["field"] and not m["value"].startswith("//")
+            and not (len(m["field"]) == 1 and m["value"].startswith(("/", "\\")))]
+
+
+def raw_history(fields):
+    return any(not neg and ((key in {"kind", "lifecycle"} and val.casefold() in HISTORY_VALUES)
+                            or (key == "dir" and HISTORY_DIRS.intersection(Path(val.casefold()).parts)))
+               for key, val, neg in fields)
+
+
+def index_cycle(confdir):
+    """Read the indexer's atomic receipt. A broken receipt cannot certify a completed cycle."""
+    path = Path(confdir) / "ask-index-status.json"
+    try:
+        with path.open(encoding="utf-8") as file:
+            value = json.loads(file.read(4096))
+        if (not isinstance(value, dict) or type(value.get("schema")) is not int
+                or value["schema"] != 1 or value.get("metadata") not in {"ok", "error"}
+                or "last_index_success" not in value):
+            raise ValueError("invalid index receipt")
+        stamp = value["last_index_success"]
+        if stamp is not None:
+            if not isinstance(stamp, str) or "T" not in stamp:
+                raise ValueError("invalid completion timestamp")
+            completed = datetime.fromisoformat(stamp)
+            if completed.utcoffset() != timedelta(0) or completed > datetime.now(timezone.utc):
+                raise ValueError("invalid completion timestamp")
+        return value["metadata"], stamp
+    except FileNotFoundError:
+        return None, None
+    except (OSError, ValueError):
+        return "error", None
+
+
+def recoll_metadata(db, confdir, needed):
+    marker, completed = index_cycle(confdir)
+    # A configured prefix can exist in an index built when extraction failed.
+    # Require indexed, stored classification and check how the engine compiled requested fields.
+    stored, missing = False, set(needed)
+    try:
+        q = db.query()
+        q.execute("kind:* space:* lifecycle:*", stemming=0)
+        stored = any(all(doc.get(key) for key in CORE_FIELDS) for doc in islice(q, 8))
+        missing.clear()
+        if needed and hasattr(q, "getxquery"):
+            plain = "askfieldcapabilityprobe"
+            q.execute(plain, stemming=0)
+            baseline = q.getxquery()
+            for field in sorted(needed):
+                q.execute(f"{field}:{plain}", stemming=0)
+                if q.getxquery() == baseline:
+                    missing.add(field)
+        for field in sorted(needed - CORE_FIELDS - missing):
+            q.execute(f"{field}:*", stemming=0)
+            if not any(classifier_value(doc, field) for doc in islice(q, 8)):
+                missing.add(field)
+    except (AttributeError, RuntimeError, ValueError):
+        stored = False
+    if not stored:
+        missing.update(needed & CORE_FIELDS)
+    ok = marker != "error" and stored and not missing
+    return {"metadata": "ok" if ok else "error", "index_cycle": marker,
+            "last_index_success": completed, "missing_metadata_fields": sorted(missing)}
+
+
+def recoll_path(url):
+    if "://" in url and not url.startswith("file://"):
+        return url
+    path = unquote(url.removeprefix("file://")) if url.startswith("file://") else url
+    return os.path.normpath(path) if path else ""
+
+
+def classifier_value(doc, field):
+    # Recoll stores the native tags alias under the canonical keywords key.
+    if field == "tags":
+        return doc.get("kbtags") or doc.get("tags") or doc.get("keywords") or None
+    return doc.get(field) or None
+
+
+def knowledge_hit(doc, path):
+    meta = {field: classifier_value(doc, field) for field in CLASSIFIER_FIELDS}
+    decision_meta = {field: value for field in DECISION_FIELDS if (value := doc.get(field))}
+    suffix = Path(path).suffix.lower()
+    owners = Path(path.casefold()).parts[:-1]
+    kind = (meta["kind"] or "").casefold()
+    lifecycle = (meta["lifecycle"] or "").casefold()
+    code = kind in {"code", "config"} or suffix in CODE_SUFFIXES or Path(path).name.casefold() in CODE_BASENAMES
+    if suffix in {".html", ".htm"} and set(owners) & {"src", "app"} and not (kind or meta["space"]):
+        code = True
+    document = not code and (suffix in DOC_SUFFIXES or doc.get("mtype") in {
+        "application/pdf", "text/markdown", "text/html"} or Path(path).name.casefold() == "readme")
+    # A directory called history in code is not an archive. Require a document inside
+    # a documentation tree, or classification already stored for the document.
+    archive = document and any(
+        name in HISTORY_DIRS and (set(owners[:i]) & DOC_ROOTS or meta["space"])
+        and not set(owners[:i]) & {"src", "node_modules", "vendor"}
+        for i, name in enumerate(owners))
+    if lifecycle in HISTORY_VALUES or kind in HISTORY_VALUES:
+        group, lifecycle, evidence = "history", "history", "metadata"
+    elif archive:
+        group, lifecycle, evidence = "history", "history", "path"
+    else:
+        evidence = "metadata" if lifecycle else None
+        if kind == "runbook" and lifecycle == "current":
+            group = "runbooks"
+        elif code:
+            group = "code"
+        elif meta["space"] or kind or lifecycle:
+            group = "knowledge"
+        elif document:
+            group = "documents"
+        else:
+            group = "unclassified"
+    # Preserve the old strings and title while exposing optional metadata independently.
+    display_path = os.path.relpath(path, HOME) if path.startswith(HOME + os.sep) else path
+    decision = decision_meta.get("kbstatus") or (kind if kind in {"proposal", "accepted", "superseded"} else None)
+    if decision == "proposal":
+        decision = "proposed"
+    if decision or kind in {"decision", "adr"}:
+        decision_meta["decision_status"] = decision
+    return {**meta, **decision_meta, "path": display_path, "title": doc.get("title") or "", "space": meta["space"] or "",
+            "lifecycle": meta["lifecycle"] or "", "mtype": doc.get("mtype") or "", "group": group,
+            "effective_lifecycle": lifecycle or None, "classification_source": evidence}
+
+
+def git_checkout(folder, cache):
+    """Return a checkout's root and Git common directory, using Git's own worktree registration."""
+    if folder in cache:
+        return cache[folder]
+    if folder == folder.parent:
+        return None
+    marker = folder / ".git"
+    layout = None
+    if marker.is_dir():
+        layout = (folder, marker.resolve())
+    elif marker.is_file():
+        try:
+            origin = marker.read_text(encoding="utf-8").strip().removeprefix("gitdir: ")
+            gitdir = (folder / origin).resolve()
+            common = gitdir.parent.parent
+            if (gitdir.parent.name == "worktrees" and common.name == ".git"
+                    and (gitdir / "gitdir").read_text(encoding="utf-8").strip() == str(marker)
+                    and (gitdir / "commondir").read_text(encoding="utf-8").strip() == "../.."):
+                layout = folder, common
+        except (OSError, ValueError, RuntimeError):
+            pass
+    else:
+        layout = git_checkout(folder.parent, cache)
+    cache[folder] = layout
+    return layout
+
+
+def same_file_content(path, other):
+    """Prove byte equality for small ordinary files without following a symlink."""
+    try:
+        if any(Path(name).resolve(strict=True) != Path(name) for name in (path, other)):
+            return False
+        with open(path, "rb", opener=open_regular) as a, open(other, "rb", opener=open_regular) as b:
+            size = os.fstat(a.fileno()).st_size
+            if size > 2_000_000 or size != os.fstat(b.fileno()).st_size:
+                return False
+            data = a.read(size + 1)
+            return len(data) == size and data == b.read(size + 1)
+    except (OSError, RuntimeError):
+        return False
+
+
+def open_regular(path, flags):
+    fd = os.open(path, flags | os.O_NONBLOCK | os.O_NOFOLLOW)
+    if stat.S_ISREG(os.fstat(fd).st_mode):
+        return fd
+    os.close(fd)
+    raise OSError("not a regular file")
+
+
+def branch_duplicate(path, hit, by_name, cache):
+    if not Path(path).is_absolute():
+        return None
+    layout = git_checkout(Path(path).parent, cache)
+    if not layout:
+        return None
+    root, common = layout
+    for other_path, other in by_name[:32]:
+        other_layout = git_checkout(Path(other_path).parent, cache)
+        if not other_layout:
+            continue
+        other_root, other_common = other_layout
+        if (common == other_common and root != other_root
+                and Path(path).relative_to(root) == Path(other_path).relative_to(other_root)
+                and all(hit[key] == other[key] for key in
+                        ("effective_lifecycle", "space", "kind", "audience", "group"))
+                and same_file_content(path, other_path)):
+            return other
+    return None
+
+
+def matches_knowledge_filter(hit, key, value):
+    actual = hit["effective_lifecycle"] if key == "lifecycle" else hit.get(key)
+    if key == "entities":
+        return value.casefold() in re.split(r"\s+", (actual or "").casefold())
+    return value.casefold() == (actual or "").casefold()
+
+
+def eligible_knowledge(hit, path, options):
+    intent, filters = options.get("intent"), options.get("filters", {})
+    group, kind = hit["group"], (hit["kind"] or "").casefold()
+    if not all(matches_knowledge_filter(hit, key, value) for key, value in filters.items()):
+        return False
+    if intent == "history":
+        return group == "history"
+    if group == "history" and not options.get("allow_history"):
+        return False
+    if intent == "code":
+        return group == "code"
+    if intent == "docs":
+        return group not in {"code", "unclassified"} and (
+            Path(path).suffix.lower() not in CODE_SUFFIXES)
+    if intent == "facts":
+        known_fact = kind in {"entity", "fact", "reference", "concept", "glossary"} or (
+            hit["space"] == "wiki" and kind in {"", "note", "page"})
+        return known_fact and hit["effective_lifecycle"] in {"current", "history"}
+    if intent == "decisions":
+        return kind in {"decision", "proposal", "accepted", "superseded", "adr"} or (
+            group == "history" and "decisions" in Path(path.casefold()).parts[:-1])
+    if intent == "howto":
+        return (group == "runbooks" and "agents" in (hit["audience"] or "").casefold().split()
+                or group in {"knowledge", "documents"} and (
+                    kind in {"guide", "manual", "tutorial", "entity", "reference", "howto"}
+                    or kind in {"", "note", "page"} and hit["space"] in {"wiki", "library"})
+                and hit["effective_lifecycle"] != "history")
+    return True
+
+
+def lexical_match(regs, phrase, values):
+    texts = [value.replace(GERSHAYIM, '"').casefold() for value in values if value]
+    return (any(phrase in value for value in texts) if phrase else False,
+            sum(any(reg.search(value) for value in texts) for reg in regs))
+
+
+def search_words(term):
+    term = RECOLL_FIELD.sub(lambda m: " " if m["field"] else m[0], term)
+    parts = term_parts(term)
+    phrase = " ".join(word for part in parts for word in part).replace(GERSHAYIM, '"').casefold()
+    return [reg for part in parts if (reg := part_re(part))], phrase.strip("*")
+
+
+def select_knowledge(hits, limit, intent, regs, phrase):
+    def rank(candidate):
+        hit, _ = candidate
+        return lexical_match(regs, phrase, (hit["kbtitle"], hit["title"], hit["kbdescription"],
+                                           hit["rbdesc"], Path(hit["path"]).name, hit["entities"]))
+
+    if intent == "howto":
+        return sorted(hits, key=lambda row: (row[0]["group"] == "runbooks", rank(row)), reverse=True)[:limit]
+    if intent not in {None, "troubleshoot"}:
+        return sorted(hits, key=rank, reverse=True)[:limit]
+    groups = defaultdict(list)
+    for row in hits:
+        groups[row[0]["group"]].append(row)
+    queues = [deque(sorted(groups[group], key=rank, reverse=True))
+              for group in KNOWLEDGE_GROUPS if groups[group]]
+    selected = []
+    # Give each populated group a slot first, reusing the slots of exhausted groups.
+    while queues and len(selected) < limit:
+        for queue in queues:
+            selected.append(queue.popleft())
+            if len(selected) >= limit:
+                break
+        queues = [queue for queue in queues if queue]
+    return selected
+
+
+def recoll_snippets(q, doc, ctx):
+    return [{"line": ln, "text": " ".join(html.unescape(txt).split())[:8000]}
+            for ln, _t, txt in q.getsnippets(doc, maxoccs=2, ctxwords=ctx, nohl=True)][:2]
+
+
+def search_recoll(confdir, term, limit, ctx, label, stem=False, options=None):
     try:
         from recoll import recoll
     except ImportError:
@@ -330,34 +634,107 @@ def search_recoll(confdir, term, limit, ctx, label, stem=False):
     with _Quiet():
         db = recoll.connect(confdir=confdir)
     q = db.query()
-    # 🛑 stemming=0 — ברירת-המחדל של ה-API מרחיבה inotify ל-notify/notified/notifier
-    # ומחזירה 1,892 במקום 52. recollq אינו עושה זאת, ו-80-text-search קובע
-    # ש-recoll הוא צורה-מדויקת. --stem מחזיר את ההרחבה למי שרוצה אותה.
-    total = q.execute(term, stemming=1 if stem else 0)
-    # 🛑 איחוד תוך-כדי, לא אחרי: getsnippets עולה, ולכן כפילות נזרקת לפני
-    # שמשלמים עליה. ותקרת-סריקה — אחרת תוצאה עם 200 כפילויות סורקת הכול.
-    hits, seen, scanned = [], {}, 0
-    cap = max(limit * 6, 40)
-    for doc in q:
-        scanned += 1
-        url = (doc.get("url") or "").replace("file://", "")
-        key = os.path.basename(url)
-        if key in seen:
-            seen[key]["dupes"] = seen[key].get("dupes", 0) + 1
-            if scanned >= cap:
+    if label == "diary":
+        total = q.execute(term, stemming=int(stem))
+        hits, seen, scanned = [], {}, 0
+        cap = max(limit * 6, 40)
+        for doc in q:
+            scanned += 1
+            path = recoll_path(doc.get("url") or "")
+            key = os.path.basename(path)
+            if key in seen:
+                seen[key]["dupes"] = seen[key].get("dupes", 0) + 1
+            else:
+                hit = {"path": os.path.relpath(path, HOME) if path.startswith(HOME + os.sep) else path,
+                       **{field: doc.get(field) or "" for field in ("title", "space", "lifecycle", "mtype")},
+                       "snippets": recoll_snippets(q, doc, ctx)}
+                hits.append(hit)
+                seen[key] = hit
+            if len(hits) >= limit or scanned >= cap:
                 break
-            continue
-        snips = [{"line": ln, "text": " ".join(html.unescape(txt).split())}
-                 for ln, _t, txt in q.getsnippets(doc, maxoccs=2, ctxwords=ctx, nohl=True)]
-        h = {"path": os.path.relpath(url, HOME) if url.startswith(HOME) else url,
-             "title": doc.get("title") or "", "space": doc.get("space") or "",
-             "lifecycle": doc.get("lifecycle") or "", "mtype": doc.get("mtype") or "",
-             "snippets": snips[:2]}
-        seen[key] = h
-        hits.append(h)
-        if len(hits) >= limit or scanned >= cap:
+        return {"source": label, "total": total, "hits": hits, "scanned": scanned}
+    return search_knowledge(db, q, confdir, term, limit, ctx, stem, options or {})
+
+
+def search_knowledge(db, q, confdir, term, limit, ctx, stem, options):
+    filters, intent = options.get("filters", {}), options.get("intent")
+    required = {*filters, *(field for field, _, _ in recoll_fields_in(term)
+                            if field in (*CLASSIFIER_FIELDS, *DECISION_FIELDS, "kbtags"))}
+    if intent in {"howto", "facts", "decisions", "history"}:
+        required |= CORE_FIELDS
+    if intent == "howto":
+        required.add("audience")
+    health = recoll_metadata(db, confdir, required)
+    health["text_status"] = "ok"
+    if required and health["metadata"] == "error":
+        q.execute("askstatusprobe", stemming=0)
+        return {**failure("knowledge", "METADATA_UNAVAILABLE", "שדות הסיווג של Recoll אינם זמינים"),
+                **health}
+    if options.get("status"):
+        q.execute("askstatusprobe", stemming=0)
+        return {"source": "knowledge", **health}
+
+    # Recoll accepts unknown field names as text. Only checked fields enter the expression.
+    # Python also checks exact stored values after native token matching.
+    native = [f'{key}:"{value}"' for key, value in filters.items()
+              if key != "lifecycle" or value != "history"]
+    expr = " ".join(([f"({term})"] if term and native else [term] if term else []) + native)
+    if not expr:
+        expr = "lifecycle:*"  # field-only history can also select recognized archive paths below
+        if intent == "history" or options.get("allow_history"):
+            expr = ("lifecycle:history OR ext:md OR ext:markdown OR ext:mdx OR ext:rst"
+                    " OR ext:adoc OR ext:html OR ext:htm OR ext:txt OR ext:pdf")
+    total = q.execute(expr, stemming=int(stem))
+    cap = min(KNOWLEDGE_SCAN_MAX, max(80, limit * 12))
+    candidates, seen, by_name, cache = [], set(), defaultdict(list), {}
+    scanned, scan_capped = 0, False
+    for doc in q:
+        if scanned == cap:
+            scan_capped = True
             break
-    return {"source": label, "total": total, "hits": hits, "scanned": scanned}
+        scanned += 1
+        path = recoll_path(doc.get("url") or "")
+        if not path:
+            continue
+        hit = knowledge_hit(doc, path)
+        if health["metadata"] == "error" and hit["group"] == "runbooks":
+            hit["group"] = "knowledge"
+        if not eligible_knowledge(hit, path, options):
+            continue
+        # An internal document in a container has its own identity within that path.
+        identity = path, doc.get("ipath") or ""
+        if identity in seen:
+            continue
+        seen.add(identity)
+        same_name = by_name[Path(path).name]
+        duplicate = branch_duplicate(path, hit, same_name, cache) if same_name and not identity[1] else None
+        if duplicate is not None:
+            duplicate.setdefault("copies", []).append(hit["path"])
+            duplicate["dupes"] = len(duplicate["copies"])
+            continue
+        if not identity[1]:
+            same_name.append((path, hit))
+        candidates.append((hit, doc))
+
+    regs, phrase = search_words(term)
+    hits = []
+    group_counts = defaultdict(int)
+    # Explicit native queries keep Recoll's order unless paired with an intent.
+    selected = (candidates[:limit] if options.get("exact_query") and not intent else
+                select_knowledge(candidates, limit, intent, regs, phrase))
+    for hit, doc in selected:
+        hit["snippets"] = recoll_snippets(q, doc, ctx)
+        hits.append(hit)
+        group_counts[hit["group"]] += 1
+    if intent == "troubleshoot" and phrase:
+        hits.sort(key=lambda hit: lexical_match(regs, phrase, tuple(
+            snippet["text"] for snippet in hit["snippets"]))[0], reverse=True)
+    groups = [{"group": key, "shown": group_counts[key]} for key in KNOWLEDGE_GROUPS if group_counts[key]]
+    return {"source": "knowledge", "total": total, "total_is_estimate": True, **health,
+            "hits": hits, "groups": groups, "scanned": scanned, "shown": len(hits),
+            "scan_capped": scan_capped, "truncated": scan_capped or len(candidates) > len(hits),
+            **({"fallback": "guides_or_entities"} if intent == "howto" and hits
+               and not group_counts["runbooks"] else {})}
 
 
 def failure(source, code, message):
@@ -367,11 +744,11 @@ def failure(source, code, message):
 
 def recoll_worker():
     # The parent selects the index. The request travels on stdin, outside CLI argv.
-    source, term, limit, ctx, stem = json.load(sys.stdin)
+    source, term, limit, ctx, stem, options = json.load(sys.stdin)
     confdir = {"knowledge": CONF_KNOW, "diary": CONF_DIARY}[source]
     require(source)
     try:
-        result = search_recoll(confdir, term, limit, ctx, source, stem)
+        result = search_recoll(confdir, term, limit, ctx, source, stem, options)
     except PermissionError:
         result = failure(source, "PERMISSION_DENIED", "הגישה למקור נדחתה")
     except Exception:
@@ -379,18 +756,21 @@ def recoll_worker():
     print(json.dumps(result))
 
 
-def isolated_recoll(source, term, limit, ctx, stem, timeout=8):
+def isolated_recoll(source, term, limit, ctx, stem, timeout=8, options=None):
     command = [sys.executable, "-c",
                "import runpy,sys; runpy.run_path(sys.argv[1])['recoll_worker']()", __file__]
     try:
-        done = subprocess.run(command, input=json.dumps([source, term, limit, ctx, stem]),
+        done = subprocess.run(command, input=json.dumps([source, term, limit, ctx, stem, options]),
                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                               encoding="utf-8", timeout=timeout)
     except subprocess.TimeoutExpired:
         return failure(source, "TIMEOUT", "שאילתת Recoll חרגה ממגבלת הזמן")
     if done.returncode:
         return failure(source, "WORKER_FAILED", "תהליך Recoll הופסק")
-    return json.loads(done.stdout)
+    try:
+        return json.loads(done.stdout)
+    except ValueError:
+        return failure(source, "WORKER_FAILED", "תהליך Recoll החזיר פלט לא תקין")
 
 
 def fts_query(term):
@@ -423,49 +803,114 @@ def search_sessions(term, limit, ctx, filters, whole_word):
         return failure("sessions", "DATABASE_UNAVAILABLE", "מסד הסשנים אינו זמין")
 
 
+SESSION_MIXED_PREFIXES = ("# AGENTS.md instructions", "<t3_code_instructions>", "<user_info>",
+                          "<environment_context>", "<system-reminder>", "<system_reminder>",
+                          "<INSTRUCTIONS>", "<agent_skills>", "<rules>", "<git_status>")
+SESSION_INJECTED_PREFIXES = ("<model_switch>", "<skills_instructions>", "<recommended_plugins>",
+                             "<permissions", "<collaboration_mode>", "<local-command-", "<command-name>",
+                             "[tool_result", "[Tool:", "[reasoning:", "[thinking:",
+                             "Base directory for this skill", "The following is the Codex agent",
+                             "<turn_aborted>", "[Previous conversation summary]",
+                             "This session is being continued", "Context handoff")
+SESSION_REQUEST = re.compile(r"<(user_query|user_request)>\s*(.*?)(?:</\1>|\Z)", re.S)
+SESSION_WRAPPERS = re.compile(r"<(system-reminder|system_reminder|environment_context|t3_code_instructions|"
+                              r"user_info|agent_skills|rules|git_status|INSTRUCTIONS)\b[^>]*>.*?</\1>", re.S)
+
+
+def conversation_text(text, mixed):
+    request = SESSION_REQUEST.search(text)
+    if request:
+        return request[2].strip()
+    if not mixed:
+        return text
+    # Some wrappers close before the user's plain text. An AGENTS-only message
+    # has no delimiter that safely distinguishes the instructions from the request.
+    return SESSION_WRAPPERS.sub("", text).strip() if SESSION_WRAPPERS.match(text) else ""
+
+
+def session_groups(hits, limit, regs, phrase, intent):
+    grouped = {}
+    for i, hit in enumerate(hits):
+        score = (*lexical_match(regs, phrase, (hit["text"],)),
+                 hit["role"] in (("assistant", "tool") if intent == "troubleshoot" else ("user", "assistant")))
+        group = grouped.setdefault(hit["session"], [i, score, 0])
+        group[2] += 1
+        if score > group[1]:
+            group[0:2] = i, score
+    ranked = sorted(grouped.values(), key=lambda row: row[1], reverse=True)
+    return [{"session": hits[i]["session"], "matched_messages": count,
+             **({"hit_index": i} if i < limit else {"representative": hits[i]})}
+            for i, _, count in ranked[:limit]]
+
+
 def _search_sessions(con, term, limit, ctx, filters, whole_word):
     where, params = ["messages_fts match ?"], [fts_query(term)]
     for col, key in (("m.role", "role"), ("s.cli", "cli")):
         if filters.get(key):
-            where.append(f"{col} = ?"); params.append(filters[key])
+            where.append(f"{col} = ?")
+            params.append(filters[key])
+    if not filters.get("role") and not filters.get("include_tools") and filters.get("intent") != "troubleshoot":
+        where.append("m.role in ('user', 'assistant')")
     if filters.get("project"):
         where.append("(s.project like ? or s.cwd like ?)")
         params.extend((f"%{filters['project']}%", f"%{filters['project']}%"))
     if filters.get("since"):
-        where.append("m.ts >= ?"); params.append(int(time.mktime(time.strptime(filters["since"], "%Y-%m-%d")) * 1000))
-    sql = (f"select m.session_id, m.role, s.project, s.cli, m.ts, s.title, s.cwd, "
-           f"snippet(messages_fts,0,'{HL_OPEN}','{HL_CLOSE}','…',{min(max(ctx * 5, 10), 64)}) "
+        where.append("m.ts >= ?")
+        params.append(timestamp_limits(filters["since"], None)[0] * 1000)
+    for prefix in SESSION_INJECTED_PREFIXES:
+        where.append("(m.role = 'tool' or substr(m.text, 1, ?) <> ?)")
+        params.extend((len(prefix), prefix))
+    mixed = " or ".join(["substr(m.text, 1, ?) = ?"] * len(SESSION_MIXED_PREFIXES))
+    prefix_params = [value for prefix in SESSION_MIXED_PREFIXES for value in (len(prefix), prefix)]
+    sql = (f"select m.session_id, m.role, s.project, s.cli, m.ts, s.title, s.cwd, ({mixed}) as mixed, "
+           f"case when ({mixed}) then substr(m.text, -8192) "
+           f"else snippet(messages_fts,0,'{HL_OPEN}','{HL_CLOSE}','…',{min(max(ctx * 5, 10), 64)}) end "
            "from messages_fts f join messages m on m.rowid=f.rowid "
            "join sessions s on s.session_id=m.session_id "
            f"where {' and '.join(where)} order by f.rowid desc limit ?")
-    # ספירה מלאה עולה 1.1ש על מונח נפוץ (worktree = 66,767). חוסמים ב-10,000
-    # ומסמנים "+" — המספר המדויק אינו שווה שנייה בכל חיפוש.
-    CAP_COUNT = 10000
+    cap_count = 10000
     count_sql = ("select count(*) from (select 1 from messages_fts f "
                  "join messages m on m.rowid=f.rowid "
                  "join sessions s on s.session_id=m.session_id "
-                 f"where {' and '.join(where)} limit {CAP_COUNT})")
-    count, first_page = _session_queries(con, [(count_sql, params), (sql, params + [SCAN_STEPS[0]])])
+                 f"where {' and '.join(where)} limit {cap_count})")
+    page_params = [*prefix_params, *prefix_params, *params]
+    count, first_page = _session_queries(con, [(count_sql, params), (sql, page_params + [SCAN_STEPS[0]])])
     total = count.fetchone()[0]
-    total_capped = total >= CAP_COUNT
     ok = word_filter(term, need_all=False) if whole_word else None
+    regs = [reg for part in term_parts(term) if (reg := part_re(part, whole_word))]
+    joined = any if re.search(r"\b(OR|NOT)\b", term) else all
+    phrase = " ".join(term.split()).strip('"').replace(GERSHAYIM, '"').casefold()
     hits, scanned = [], 0
-    for i, cap in enumerate(SCAN_STEPS):          # הדרגתי: מונח נפוץ משלם רק מה שצריך
-        rows = (first_page if i == 0 else con.execute(sql, params + [cap])).fetchall()
+    for i, cap in enumerate(SCAN_STEPS):
+        rows = (first_page if i == 0 else con.execute(sql, page_params + [cap])).fetchall()
         hits, scanned = [], len(rows)
-        for sid, role, proj, cli, ts, title, cwd, snip in rows:
-            txt = clean(snip or "")
+        for sid, role, proj, cli, ts, title, cwd, is_mixed, text in rows:
+            if is_mixed:
+                txt = conversation_text(text or "", True)
+                # FTS matched the original message. Verify that the request itself matched.
+                if not txt or (regs and not joined(reg.search(txt) for reg in regs)):
+                    continue
+                txt = window(txt, regs, ctx)
+            else:
+                txt = clean(text or "")
+                if not (role == "tool" or filters.get("role") == role) and txt.startswith(SESSION_INJECTED_PREFIXES):
+                    continue
             if ok and not ok(txt):
                 continue
             hits.append({"session": sid, "short": short_sid(sid), "role": role, "project": proj, "cli": cli,
-                         "title": title, "cwd": cwd,
-                         "ts": ts, "text": " ".join(txt.split())})
+                         "title": title, "cwd": cwd, "ts": ts, "text": " ".join(txt.split())[:8000]})
+        if scanned < cap:
+            break
+        if filters.get("all_matches"):
             if len(hits) >= limit:
                 break
-        if len(hits) >= limit or scanned < cap:
+        elif len({hit["session"] for hit in hits}) >= limit:
             break
-    return {"source": "sessions", "total": total, "capped": total_capped,
-            "hits": hits, "scanned": scanned}
+    groups = session_groups(hits, limit, regs, phrase, filters.get("intent"))
+    return {"source": "sessions", "total": total, "capped": total >= cap_count,
+            "hits": hits[:limit], "groups": groups, "scanned": scanned, "shown": min(limit, len(hits)),
+            "scan_capped": scanned >= SCAN_STEPS[-1] and total > scanned,
+            "truncated": total > scanned or len(hits) > limit}
 
 
 def short_sid(sid):
@@ -1235,10 +1680,11 @@ def session_status():
 
 
 def run_source(source, args, ctx, bounds):
-    term = "askstatusprobe" if args.status else args.term
+    term = "askstatusprobe" if args.status else args.term or ""
     try:
         if source in ("knowledge", "diary"):
-            result = isolated_recoll(source, term, args.limit, ctx, args.stem)
+            result = isolated_recoll(source, term, args.limit, ctx, args.stem,
+                                     options=args.knowledge_options if source == "knowledge" else None)
         elif source == "sessions":
             if args.status:
                 result = session_status()
@@ -1253,10 +1699,15 @@ def run_source(source, args, ctx, bounds):
         result = failure(source, "QUERY_FAILED", "הבדיקה נכשלה במקור הנתונים")
     if args.status:
         result = {k: v for k, v in result.items() if k in
-                  ("source", "error", "error_code", "last_sync", "latest_message_ms")}
+                  ("source", "error", "error_code", "last_sync", "latest_message_ms",
+                   "metadata", "index_cycle", "last_index_success", "text_status", "missing_metadata_fields")}
         if source in ("knowledge", "diary"):
             result["backend"] = "recoll"
-            result.update(recoll_service_status(CONF_KNOW if source == "knowledge" else CONF_DIARY))
+            services = recoll_service_status(CONF_KNOW if source == "knowledge" else CONF_DIARY)
+            result["monitor"] = services["monitor"]
+            if result.get("index_cycle") is None:
+                result["last_index_success"] = services["last_index_success"]
+            result.setdefault("text_status", "error" if "error" in result else "ok")
         elif source == "sessions" and not os.getenv("SESSIONS_DB_URL", "file:").startswith("file:"):
             result["backend"] = "libsql"
         else:
@@ -1265,37 +1716,58 @@ def run_source(source, args, ctx, bounds):
     return result
 
 
-def render(term, results, used, ctx, jsonout, warnings=(), status="ok", diagnostic=False):
+def render(term, results, used, ctx, jsonout, warnings=(), status="ok", diagnostic=False,
+           all_matches=False, warning_details=(), output_truncated=False):
     if jsonout:
         print(json.dumps({"term": term, "status": status, "sources": used, "context": ctx,
-                          "results": results, "warnings": list(warnings)}, ensure_ascii=False))
+                          "results": results, "warnings": list(warnings),
+                          "warning_details": list(warning_details), "output_truncated": output_truncated},
+                         ensure_ascii=False, separators=(",", ":")))
         return
     if diagnostic:
         for r in results:
             print(f"{r['source']} · {r.get('backend', 'unknown')} · {r['status']}")
             if r.get("error"):
                 print(f"  {r['error']}")
-            for key in ("monitor", "last_index_success", "latest_message_ms"):
+            for key in ("text_status", "metadata", "monitor", "last_index_success", "latest_message_ms"):
                 if key in r:
                     print(f"  {key}: {r[key] if r[key] is not None else 'unknown'}")
             for machine, completed in r.get("last_sync", {}).items():
                 print(f"  {machine} · last sync: {completed or 'unknown'}")
+        for w in warnings:
+            print(f"⚠️  {w}")
         return
-    counts = " · ".join(f"{r['source']} unavailable" if r.get("error") else f"{r['source']} {r['total']:,}{'+' if r.get('capped') else ''}"
-                        for r in results)
+    counts = " · ".join(f"{r['source']} unavailable" if r.get("error") else
+                        f"{r['source']} {'≈' if r.get('total_is_estimate') else ''}{r['total']:,}"
+                        f"{'+' if r.get('capped') else ''}" for r in results)
     marks = " · ".join(("🔒 " if s in PRIVATE else "") + s for s in used)
     print(f"{term} · {counts}    [מקורות: {marks} · ctx={ctx}]")
     for w in warnings:
         print(f"⚠️  {w}")
+    if output_truncated:
+        print("⚠️  הפלט קוצר בהתאם לתקציב הבתים")
     for r in results:
         if r.get("error"):
             continue
-        if not r["hits"]:
-            print(f"\n— {r['source']}: אין תוצאות" +
-                  (f" (נסרקו {r['scanned']})" if r.get("scanned") else ""))
+        hits = r["hits"]
+        if r["source"] == "sessions" and not all_matches:
+            hits = [group["representative"] if "representative" in group else hits[group["hit_index"]]
+                    for group in r["groups"]]
+        scanned = r.get("scanned", 0)
+        if not hits:
+            print(f"\n— {r['source']}: {'לא הוצגו תוצאות' if r.get('truncated') else 'אין תוצאות'}"
+                  + (f" (נסרקו {scanned})" if scanned else ""))
             continue
-        print(f"\n── {r['source']} ──")
-        for h in r["hits"]:
+        print(f"\n── {r['source']} ──", end="")
+        if r.get("truncated"):
+            print(f"  נסרקו {scanned} · מוצגות {len(hits)} · "
+                  f"{'מגבלת הסריקה הושגה' if r.get('scan_capped') else 'התוצאות קוצרו'}", end="")
+        print()
+        if r.get("unfiltered"):
+            print("  מסננים שאינם חלים כאן " + ", ".join(r["unfiltered"]))
+        if r.get("fallback"):
+            print("  לא נמצא נוהל לסוכנים בין המועמדים שנסרקו. מוצגים מדריכים או דפי ישות.")
+        for h in hits:
             if r["source"] == "comms":
                 who = "אני" if h["from_me"] else h["sender"]
                 head = " · ".join(x for x in (fmt_dt(h["ts"]), h["channel"], h["conv"],
@@ -1304,18 +1776,188 @@ def render(term, results, used, ctx, jsonout, warnings=(), status="ok", diagnost
                 print(f"     {h['text'][:240]}")
                 print_media_download(h.get("download"), "     ")
             elif r["source"] == "sessions":
-                print(f"  {fmt_ts(h['ts'])} · {h['project']} · {h['cli']}"
-                      f"{' ' * 4}ask session {h['short']}")
-                print(f"     {h['text'][:240]}")
+                reference = shlex.quote(h["session"])
+                if h["session"].startswith("-"):
+                    reference = "-- " + reference
+                print(f"  {fmt_ts(h['ts'])} · {h['project']} · {h['cli']} · {h['role']}"
+                      f"{' ' * 4}ask session {reference}")
+                print(f"     {h['text'][:max(240, ctx * 18)]}")
             else:
-                tags = "·".join(x for x in (h["space"], h["lifecycle"]) if x)
-                dup = f"  (+{h['dupes']} ענפים)" if h.get("dupes") else ""
-                print(f"  {h['path']}" + (f"   [{tags}]" if tags else "") + dup)
-                for s in h["snippets"]:
-                    ln = f"L{s['line']}" if s["line"] else "  "
-                    print(f"     {ln:<6}{s['text'][:170]}")
-                if not h["snippets"]:
-                    print("     (אין הקשר — שאילתת שדה בלבד, בלי מונח תוכן)")
+                tags = " · ".join(x for x in (h.get("group"), h.get("kind"), h["space"],
+                                             h.get("effective_lifecycle", h["lifecycle"]), h.get("audience"),
+                                             h.get("decision_status"), h.get("decided_on") or h.get("verified_on"))
+                                  if x)
+                dup = f"  (+{h['dupes']} עותקים)" if h.get("dupes") else ""
+                title = h.get("kbtitle") or h["title"]
+                path = h["path"]
+                print(f"  {title + ' · ' if title and title != Path(path).name else ''}{path}"
+                      + (f"   [{tags}]" if tags else "") + dup)
+                description = h.get("kbdescription") or (
+                    h.get("rbdesc") if h.get("rbdesc") != title else None)
+                if description:
+                    print(f"     {description[:max(240, ctx * 18)]}")
+                for snippet in h["snippets"]:
+                    line = snippet["line"]
+                    ln = f"L{line}" if isinstance(line, int) and line > 0 else ""
+                    print(f"     {ln:<6}{snippet['text'][:max(170, ctx * 18)]}")
+
+
+def render_with_budget(parser, args, results, used, ctx, warnings, details, status):
+    def payload(truncated=False):
+        with redirect_stdout(io.StringIO()) as output:
+            render(args.term, results, used, ctx, args.json, warnings, status, args.status,
+                   args.all_matches, details, truncated)
+        return output.getvalue()
+
+    value = payload()
+    budget = args.max_output
+    if len(value.encode("utf-8")) <= budget:
+        sys.stdout.write(value)
+        return
+    # Shorten explanatory text first. Keep identity, open commands and error records intact.
+    for result in results:
+        for row in [*result.get("hits", []),
+                    *(g["representative"] for g in result.get("groups", []) if "representative" in g)]:
+            for key in ("text", "rbdesc", "kbdescription"):
+                if row.get(key) and len(row[key]) > 120:
+                    row[key] = row[key][:119] + "…"
+            for snippet in row.get("snippets", []):
+                if len(snippet["text"]) > 120:
+                    snippet["text"] = snippet["text"][:119] + "…"
+    value = payload(True)
+    while len(value.encode("utf-8")) > budget:
+        size = len(value.encode("utf-8"))
+        lists = [(result, key, result[key]) for result in results for key in ("hits", "groups") if result.get(key)
+                 and (key == "hits" and (result["source"] != "sessions" or args.json or args.all_matches)
+                      or key == "groups" and result["source"] == "sessions" and (args.json or not args.all_matches))]
+        if not lists:
+            for warning in warnings:
+                print(warning, file=sys.stderr)
+            parser.error("--max-output קטן מכדי להציג את מצב הבקשה")
+        result, key, rows = max(lists, key=lambda row: len(row[2]))
+        keep = min(len(rows) - 1, int(len(rows) * budget / size))
+        del rows[keep:]
+        result["truncated"] = True
+        if key == "hits":
+            result["shown"] = len(rows)
+            if result["source"] == "knowledge":
+                result["groups"] = [{"group": group, "shown": sum(h["group"] == group for h in rows)}
+                                    for group in KNOWLEDGE_GROUPS if any(h["group"] == group for h in rows)]
+            elif result["source"] == "sessions":
+                result["groups"] = [g for g in result["groups"] if g.get("hit_index", -1) < len(rows)]
+        value = payload(True)
+    sys.stdout.write(value)
+
+
+INTENT_HELP = {
+    "howto": "נוהל נוכחי לסוכנים, ואחריו מדריכים ודפי ישות",
+    "troubleshoot": "תסמין, נוהל וראיות מתוך סשנים",
+    "facts": "עובדות ודפי ישות נוכחיים",
+    "decisions": "הכרעות והצעות",
+    "docs": "שם, כותרת ותוכן של מסמכים",
+    "code": "קוד ותצורה מאונדקסים",
+    "history": "מסמכים היסטוריים",
+}
+FILTER_SOURCES = {
+    "project": ("sessions",), "cli": ("sessions",), "role": ("sessions",),
+    "since": ("sessions", "comms"), "channel": ("comms",), "chat": ("comms",),
+    "sender": ("comms",), "until": ("comms",), "live": ("comms",),
+    "include_tools": ("sessions",), "all_matches": ("sessions",),
+    "kind": ("knowledge",), "space": ("knowledge",), "entity": ("knowledge",),
+    "lifecycle": ("knowledge",), "runbooks": ("knowledge",),
+}
+FILTER_FLAG = {"sender": "--from", "include_tools": "--include-tools", "all_matches": "--all-matches"}
+
+
+def filter_flag(name):
+    return FILTER_FLAG.get(name, "--" + name)
+
+
+def search_sources(parser, args, fields):
+    flags = [source for source in SOURCES if getattr(args, source)]
+    if args.src is not None:
+        explicit = list(dict.fromkeys(source.strip() for source in args.src.split(",") if source.strip()))
+        if not explicit or any(source not in SOURCES for source in explicit):
+            parser.error("--src דורש רשימת מקורות מוכרים")
+        for source in [*explicit, *flags]:
+            require(source)
+        if any(source not in explicit for source in flags):
+            parser.error("--src אינו כולל את כל המקורות שהתבקשו במפורש")
+    else:
+        explicit = flags
+        for source in explicit:
+            require(source)
+
+    private_fields = {key for key, sources in FILTER_SOURCES.items() if sources == ("comms",)}
+    legacy_private = any(getattr(args, key) for key in private_fields)
+    if legacy_private and "comms" not in explicit:
+        parser.error("מסנני הודעות דורשים --comms מפורש או --src comms")
+
+    knowledge_filter = any(getattr(args, key) for key, sources in FILTER_SOURCES.items()
+                           if sources == ("knowledge",))
+    if args.intent:
+        scope = ("knowledge", "sessions") if args.intent == "troubleshoot" else ("knowledge",)
+        if any(source not in scope for source in explicit):
+            parser.error("הכוונה סותרת את המקורות שהתבקשו")
+    elif knowledge_filter:
+        scope = ("knowledge",)
+    else:
+        scope = ("knowledge", "sessions")
+    used = explicit or [source for source in scope if allowed(source)]
+    excluded = []
+    if fields:
+        # Keep query-language expressions out of every FTS backend.
+        excluded = [source for source in used if source not in ("knowledge", "diary")]
+        if excluded and explicit and not any(source in ("knowledge", "diary") for source in explicit):
+            parser.error("שאילתת שדות Recoll דורשת מקור knowledge או diary")
+        used = [source for source in used if source not in excluded]
+    if not used:
+        parser.error("אין מקור מורשה שמתאים לבקשה")
+    return used, excluded
+
+
+def knowledge_options(parser, args, fields):
+    filters = {field: value for field, value in (("kind", args.kind), ("space", args.space),
+               ("entities", args.entity), ("lifecycle", args.lifecycle)) if value is not None}
+    if args.runbooks:
+        if args.kind and args.kind.casefold() != "runbook":
+            parser.error("--runbooks דורש --kind runbook")
+        filters["kind"] = "runbook"
+    for field, value in filters.items():
+        if not re.fullmatch(r"[\w-]+(?:[./][\w-]+)*", value):
+            parser.error(f"ערך מסנן לא תקין עבור {field}")
+    explicit_history = raw_history(fields)
+    if args.intent == "history" and args.lifecycle == "current":
+        parser.error("--history סותר את --lifecycle current")
+    if args.intent == "howto" and (args.lifecycle == "history" or explicit_history):
+        parser.error("--howto דורש חומר בתוקף")
+    if args.intent in {"code", "facts", "decisions"} and filters.get("kind") == "runbook":
+        parser.error("הכוונה שנבחרה סותרת את סינון הנהלים")
+    if not re.search(r"\bOR\b", args.term or ""):
+        for field, val, neg in fields:
+            expected = filters.get(field)
+            if expected and re.fullmatch(r"\w+", expected) and re.fullmatch(r"\w+", val):
+                same = val.casefold() == expected.casefold()
+                if neg and same or field != "entities" and not neg and not same:
+                    parser.error(f"מסנן {field} סותר את שאילתת השדות")
+            if field == "lifecycle" and not neg and val == "current" and args.intent == "history":
+                parser.error("--history סותר את lifecycle:current")
+    return {"intent": args.intent, "filters": filters, "status": args.status,
+            "allow_history": args.intent == "history" or args.lifecycle == "history" or explicit_history,
+            "exact_query": bool(fields)}
+
+
+def applied_filters(parser, args, used):
+    ignored = defaultdict(list)
+    for name, supported in FILTER_SOURCES.items():
+        if getattr(args, name) in (None, False):
+            continue
+        if not set(used).intersection(supported):
+            parser.error(f"{filter_flag(name)} זמין במקור {', '.join(supported)}")
+        for source in used:
+            if source not in supported:
+                ignored[source].append(filter_flag(name))
+    return ignored
 
 
 def main():
@@ -1354,16 +1996,32 @@ def main():
         sys.argv.pop(1)
 
     p = argparse.ArgumentParser(
-        prog="ask", add_help=True,
-        description="חיפוש אחד בכל מאגרי הידע, עם בלוק הקשר סביב המילה.",
-        epilog="ברירת מחדל: knowledge + sessions. ‏diary ו-comms רק במפורש (--diary, --comms).  "
-               "תת-פקודות: ask session <id> — קריאת סשן מלא (מקבל גם קיצור) · "
-               "ask msg <ref> — הודעה וההודעות שסביבה · "
-               "🔒 ask chats --comms [שם] · 🔒 ask contacts --comms <שם|מספר>.  "
-               "לחיפוש שם של תת־פקודה: ask -- chats או ask -- session")
+        prog="ask", description="חיפוש בידע מאונדקס ובסשנים קודמים.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""מסננים לפי מקור
+  knowledge  --runbooks --kind --space --entity --lifecycle, או תחביר שדות של Recoll
+  sessions   --project --cli --role --since --all-matches --include-tools
+  comms      --channel --chat --from --since --until --live
+  diary      תחביר שדות של Recoll
+
+ברירת מחדל: knowledge + sessions. מקורות פרטיים נבחרים במפורש.
+תת-פקודות: ask session <id> · ask msg <ref> · ask chats --comms · ask contacts --comms.
+לחיפוש שם של תת־פקודה: ask -- session.""")
     p.add_argument("term", nargs="?", help="מונח חיפוש. ב־--comms עם --chat או --from אפשר להשמיט.")
     p.add_argument("--knowledge", action="store_true", help="ויקי, נהלים וקוד (~/.recoll)")
-    p.add_argument("--sessions", action="store_true", help="ארכיון שיחות הסוכנים")
+    p.add_argument("--sessions", action="store_true", help="חיפוש שיחות קודמות, מקובצות לפי סשן")
+    intents = p.add_mutually_exclusive_group()
+    for intent, help_text in INTENT_HELP.items():
+        intents.add_argument("--" + intent, dest="intent", action="store_const", const=intent, help=help_text)
+    p.add_argument("--runbooks", action="store_true", help="סוג runbook בלבד")
+    p.add_argument("--kind", metavar="K", help="ערך סיווג מדויק בידע")
+    p.add_argument("--space", choices=("wiki", "library", "agents"), help="מרחב הידע")
+    p.add_argument("--entity", metavar="ID", help="מזהה ישות מדויק בידע")
+    p.add_argument("--lifecycle", choices=("current", "history"), help="מעמד מסמך בידע")
+    p.add_argument("--include-tools", action="store_true", help="כולל פלט כלים בסשנים")
+    p.add_argument("--all-matches", action="store_true", help="הצגת הודעות תואמות בנפרד בפלט הטקסט")
+    p.add_argument("--max-output", "--max-output-bytes", type=int, default=320000, metavar="BYTES",
+                   help="תקרת בתים ב־UTF-8 לפלט חיפוש (320000)")
     p.add_argument("--comms", action="store_true",
                    help="🔒 הודעות אישיות (ווטסאפ, SMS, RCS) — מפורש בלבד. מה שמודפס נכנס לארכיון השיחות")
     p.add_argument("--diary", action="store_true", help="🔒 יומן וכספת אישית — מפורש בלבד")
@@ -1385,29 +2043,40 @@ def main():
                    help="הרחבת גזירה (inotify→notify/notifier). כבוי — recoll הוא צורה מדויקת")
     p.add_argument("--json", action="store_true")
     p.add_argument("--status", action="store_true", help="בדיקת זמינות המקורות שנבחרו ומועד סנכרון הסשנים")
-    args = p.parse_args()          # 🛑 argparse נכשל על דגל לא-מוכר — ולא בולע אותו בשקט
+    args = p.parse_args()
+    args.term = args.term.strip() if args.term is not None else None
+    if args.status and (args.term is not None or args.intent
+                        or any(getattr(args, key) for key in FILTER_SOURCES)):
+        p.error("--status מיועד לבדיקת מקור ואינו מקבל מונח, כוונה או מסננים")
+    if args.max_output < 1:
+        p.error("--max-output חייב להיות חיובי")
+    if args.limit is not None and args.limit < 1:
+        p.error("-n חייב להיות חיובי")
+
+    fields = recoll_fields_in(args.term)
+    used, excluded = search_sources(p, args, fields)
+    args.knowledge_options = knowledge_options(p, args, fields)
+    ignored = applied_filters(p, args, used)
+    no_term = not args.term
+    field_only = bool(args.knowledge_options["filters"] or args.intent == "history") and used == ["knowledge"]
+    reading_comms = no_term and not args.status and not field_only
     bounds = (None, None)
-    if args.status and any((args.term is not None, args.sender, args.chat, args.until, args.live, args.since,
-                            args.project, args.cli, args.role, args.channel)):
-        p.error("--status מיועד לבדיקת מקור ואינו מקבל מונח או מסננים")
-    if (args.term is None and not args.status) or args.sender is not None or args.until is not None or args.live:
-        if not args.comms:
-            p.error("קריאת הודעות והדגלים --from, --until ו־--live דורשים --comms מפורש")
-        require("comms")
+    if args.since or args.until:
+        bounds = timestamp_limits(args.since, args.until)
+    if reading_comms or args.sender is not None or args.until is not None or args.live:
+        # Reading a conversation or selecting a sender still requires choosing just comms.
+        if not args.comms or reading_comms and used != ["comms"]:
+            p.error("קריאת הודעות והדגלים --from, --until ו־--live דורשים --comms מפורש כמקור יחיד")
         for field in ("chat", "sender"):
             value = getattr(args, field)
             if value is not None:
                 if not value.strip():
                     p.error("--chat ו־--from דורשים ערך")
                 setattr(args, field, value.strip())
-        bounds = timestamp_limits(args.since, args.until)
-    if args.term is None and not args.status:
+    if reading_comms:
         if not (args.chat or args.sender):
             p.error("קריאת הודעות בלי מונח דורשת --chat או --from")
-        if args.limit is None:
-            args.limit = 20
-        if args.limit < 1:
-            p.error("-n חייב להיות חיובי")
+        args.limit = args.limit or 20
         channels = comms_channels(args.channel)
         if args.live and any(c != "wa" for c in channels):
             p.error("--live זמין רק בווטסאפ (wa)")
@@ -1420,45 +2089,44 @@ def main():
             return show_recent(con, args, channels, whatsapp_stores(comms_config()), bounds)
     if args.live:
         p.error("--live מיועד לקריאת הודעות בלי מונח חיפוש")
-    if args.limit is None:
-        args.limit = 8
-
-    used = [s for s, on in (("knowledge", args.knowledge), ("sessions", args.sessions),
-                            ("comms", args.comms), ("diary", args.diary)) if on]
-    if args.src:
-        for s in (x.strip() for x in args.src.split(",") if x.strip()):
-            if s not in SOURCES:
-                die(f"מקור לא מוכר: {s!r} (אפשריים: {', '.join(SOURCES)})")
-            if s not in used:
-                used.append(s)
-    for s in used:
-        require(s)
-    if not used:
-        used = [s for s in ("knowledge", "sessions") if allowed(s)]   # diary ו-comms לעולם לא כאן
-        if not used:
-            die("אין ללקוח הזה מקור ברירת מחדל פתוח. לבחור מקור במפורש")
-
-    if args.limit < 1:
-        p.error("-n חייב להיות חיובי")
-    ctx = max(1, args.context)
-    if args.since:
-        timestamp_limits(args.since, args.until)
-    results = [run_source(s, args, ctx, bounds) for s in used]
+    args.limit = args.limit or 8
+    ctx = min(120, max(1, args.context))
+    results = [run_source(source, args, ctx, bounds) for source in used]
     healthy = [r["source"] for r in results if r["status"] == "ok"]
     status = "ok" if len(healthy) == len(results) else ("partial" if healthy else "error")
-    warnings = []
-    for s_name, conf in (("knowledge", CONF_KNOW), ("diary", CONF_DIARY)):
-        if s_name in healthy and not args.status:
-            h = index_lag(conf)
-            if h:
-                warnings.append(f"תיקיית האינדקס {s_name} לא השתנתה {h:.0f} שעות")
+    warnings = [f"{r['source']}: {r['error']}" for r in results if r.get("error")]
+    details = [{"source": r["source"], "code": r["error_code"], "message": r["error"]}
+               for r in results if r.get("error")]
+    for source in excluded:
+        message = "תחביר שדות Recoll חל רק במקורות Recoll"
+        warnings.append(f"{source}: {message}")
+        details.append({"source": source, "code": "QUERY_NOT_APPLIED", "message": message})
+    for result in results:
+        source = result["source"]
+        if ignored[source]:
+            result["unfiltered"] = ignored[source]
+            message = "מסננים שלא חלו במקור זה " + ", ".join(ignored[source])
+            warnings.append(f"{source}: {message}")
+            details.append({"source": source, "code": "FILTER_NOT_APPLIED", "message": message,
+                            "filters": ignored[source]})
+        if result.get("metadata") == "error" and not result.get("error"):
+            message = "שדות הסיווג חסרים או שמחזור האינדוקס דיווח על תקלה"
+            warnings.append(f"{source}: {message}")
+            details.append({"source": source, "code": "METADATA_UNAVAILABLE", "message": message})
+    if "diary" in healthy and not args.status and (hours := index_lag(CONF_DIARY)):
+        warnings.append(f"תיקיית האינדקס diary לא השתנתה {hours:.0f} שעות")
+    if "knowledge" in healthy and not args.status:
+        completed = next(result.get("last_index_success") for result in results if result["source"] == "knowledge")
+        if completed:
+            hours = (datetime.now(timezone.utc) - datetime.fromisoformat(completed)).total_seconds() / 3600
+            if hours > 24:
+                warnings.append(f"מחזור האינדוקס המוצלח האחרון של knowledge היה לפני {hours:.0f} שעות")
     if "comms" in healthy and not args.status:
         try:
             warnings += [f"comms: {w}" for w in comms_lags(comms_db())]
         except (ValueError, OSError, TypeError):
             warnings.append("comms: אין מידע על עדכניות")
-    warnings += [f"{r['source']}: {r['error']}" for r in results if r.get("error")]
-    render(args.term, results, used, ctx, args.json, warnings, status, args.status)
+    render_with_budget(p, args, results, used, ctx, warnings, details, status)
     if any(r.get("error_code") == "PERMISSION_DENIED" for r in results):
         return 2
     return 0 if healthy else 1

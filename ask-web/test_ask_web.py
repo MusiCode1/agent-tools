@@ -226,8 +226,11 @@ class DocumentsTest(unittest.TestCase):
             self.assertIsNone(self.documents.locate(str(self.root / name)), name)
         self.assertIsNone(self.documents.locate("bad\0path"))
 
-    def test_worktree_copy_is_shown_from_the_main_checkout(self):
-        self.assertEqual(self.documents.locate(str(self.root / "copy/wiki/page.md")), self.root / "repo/wiki/page.md")
+    def test_worktree_hit_opens_the_indexed_copy(self):
+        copy = self.root / "copy/wiki/page.md"
+        copy.write_text("branch version")
+        self.assertEqual(self.documents.locate(str(copy)), copy)
+        self.assertEqual(self.documents.read(str(copy))["text"], "branch version")
         self.assertEqual(self.documents.locate(str(self.root / "copy/wiki/new.md")), self.root / "copy/wiki/new.md")
 
     def test_obsidian_link(self):

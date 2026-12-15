@@ -29,25 +29,7 @@ class Documents:
         root = next((r for r in self.roots if target.is_relative_to(r)), None)
         if root is None or any(fnmatch(part, rule) for part in target.relative_to(root).parts for rule in DENIED):
             return None
-        target = self.main_checkout(target, root)
         return target if target.is_file() else None
-
-    def main_checkout(self, target, root):
-        """A file in a git worktree is shown from the main checkout when it exists there."""
-        for folder in target.parents:
-            if not folder.is_relative_to(root):
-                break
-            marker = folder / ".git"
-            if marker.is_dir():
-                break
-            if marker.is_file():
-                gitdir = marker.read_text(errors="replace").partition("gitdir:")[2].strip()
-                repo = Path(gitdir.partition("/.git/worktrees/")[0])
-                candidate = repo / target.relative_to(folder)
-                if "/.git/worktrees/" in gitdir and repo.is_relative_to(root) and candidate.is_file():
-                    return candidate.resolve()
-                break
-        return target
 
     def obsidian(self, target):
         for folder, vault in self.vaults:
