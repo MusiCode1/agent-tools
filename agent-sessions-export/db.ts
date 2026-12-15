@@ -18,6 +18,7 @@
  */
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
+import { redact } from "./redact";
 import { deflateSync } from "node:zlib";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
@@ -152,6 +153,16 @@ const tsMs = (iso?: string | null): number | null => {
   const t = Date.parse(iso);
   return Number.isNaN(t) ? null : t;
 };
+
+/**
+ * הטקסט שנכתב לעמודה `text` ול-FTS. ‏`lean` קודם ל-`content`, ולכן גם הוא חייב
+ * לעבור הסתרה. עד 2026-12-15 מסלולי Claude ו-Codex הסתירו רק את `content`,
+ * ו-`lean` נכתב כמו שהוא. ההסתרה כאן היא רשת ביטחון לכל מסלול: redact אידמפוטנטי,
+ * ולכן טקסט שכבר הוסתר אינו משתנה ומזהה ההודעה נשמר.
+ */
+export function indexedText(m: { lean?: string; content?: string | null }): string {
+  return redact(m.lean ?? m.content ?? "");
+}
 
 /** usage כ-JSON מכמה מקורות: Claude מצבר ב-jsonl_meta.usage; cass/opencode
  *  נותנים שדות-טוקנים top-level. מחזיר null אם אין נתוני-usage. */
@@ -325,7 +336,7 @@ export class SessionsDb {
     let enriched = 0;
     const tx = this.db.transaction((rows: DbMsg[]) => {
       rows.forEach((m, seq) => {
-        const text = m.lean ?? m.content ?? "";
+        const text = indexedText(m);
         if (!text) return;
         const ch = sha(text);
         const id = sha(`${s.machine}\0${s.agent}\0${sid}\0${seq}\0${ch}`).slice(0, 32);
