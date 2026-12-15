@@ -687,6 +687,50 @@ class RemoteAndSourcesTest(unittest.TestCase):
         self.assertEqual(json.loads(result.stdout)['sources'], ['knowledge'])
         self.assertEqual(self.ask('x', ASK_SOURCES='comms').returncode, 2)
 
+    def test_refresh_status_is_sanitized_and_additive(self):
+        fake_recoll(self.home)
+        conf = self.home / ".recoll"
+        (conf / "ask-read.lock").touch()
+        (conf / "ask-index-status.json").write_text(json.dumps({
+            "schema": 1, "metadata": "ok", "last_index_success": "2025-01-01T00:00:00Z",
+            "repositories": {"public-docs": "a" * 40},
+        }))
+        state = self.home / "refresh"
+        state.mkdir()
+        (state / "repos.json").write_text(json.dumps({"schema": 1, "repositories": {
+            "public-docs": {"synced_revision": "a" * 40, "last_checked_at": "2025-01-02T00:00:00Z",
+                            "last_synced_at": "2025-01-02T00:00:00Z", "sync_status": "ok"},
+            "bad id": {"synced_revision": "secret", "sync_status": "error"},
+        }}))
+        (state / "index-attempt.json").write_text(json.dumps({"schema": 1, "status": "error",
+            "at": "2025-01-03T00:00:00Z", "repositories": {"private/path": "raw error"}}))
+        result = self.ask("--status", "--knowledge", "--json", ASK_REFRESH_STATE=str(state))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)["results"][0]
+        self.assertEqual(report["last_index_success"], "2025-01-01T00:00:00Z")
+        self.assertEqual(report["repositories"], [{"id": "public-docs", "synced_revision": "a" * 40,
+            "indexed_revision": "a" * 40, "pending": False, "sync_status": "ok",
+            "last_checked_at": "2025-01-02T00:00:00Z", "last_synced_at": "2025-01-02T00:00:00Z",
+            "status": "ready"}])
+        self.assertEqual(report["index_refresh"], {"status": "error", "at": "2025-01-03T00:00:00Z"})
+        self.assertNotIn("raw error", result.stdout)
+
+    def test_refresh_status_ignores_stale_attempt_and_tolerates_missing_json(self):
+        fake_recoll(self.home)
+        conf = self.home / ".recoll"
+        (conf / "ask-read.lock").touch()
+        (conf / "ask-index-status.json").write_text(json.dumps({"schema": 1, "metadata": "ok",
+            "last_index_success": "2025-01-02T00:00:00Z"}))
+        state = self.home / "refresh"
+        state.mkdir()
+        (state / "repos.json").write_text("{")
+        (state / "index-attempt.json").write_text(json.dumps({"schema": 1, "status": "running",
+            "at": "2025-01-01T00:00:00Z"}))
+        result = self.ask("--status", "--knowledge", "--json", ASK_REFRESH_STATE=str(state))
+        report = json.loads(result.stdout)["results"][0]
+        self.assertEqual(report["repositories"], [])
+        self.assertNotIn("index_refresh", report)
+
     def test_total_failure_zero_hits_and_status_permissions(self):
         fake_recoll(self.home)
         for args in (("--status",), ("missingterm",)):
