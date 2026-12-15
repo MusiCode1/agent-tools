@@ -226,6 +226,8 @@ class Search:
     def cli(self, argv, sources):
         """Runs ask as the client asked, without a shell. ASK_SOURCES limits what this client can read."""
         env = {key: value for key, value in os.environ.items() if not key.startswith("ASK_")}
+        if state := os.environ.get("ASK_REFRESH_STATE"):
+            env["ASK_REFRESH_STATE"] = state
         if sources is not None:
             env["ASK_SOURCES"] = ",".join(sources)
         with self.slots:

@@ -26,6 +26,8 @@ import json, os, sys
 if sys.argv[1] == "env":
     print(os.environ.get("ASK_SOURCES", "-"), os.environ.get("ASK_REMOTE", "-"), sys.argv[2:])
     sys.exit(5)
+elif sys.argv[1] == "refresh-env":
+    print(os.environ.get("ASK_REFRESH_STATE", "-"))
 elif sys.argv[1] == "msg":
     print(json.dumps({"conversation": {"name": "Example"}, "messages": [{"ref": sys.argv[2], "text": "hi"}]}))
 elif "broken" in sys.argv[-1]:
@@ -137,6 +139,10 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(cli(["env"], tokens["open"]),
                          (200, {"stdout": "- - []\n", "stderr": "", "code": 5}))
         self.assertEqual(cli(["env", "--", "a b"], tokens["narrow"])[1]["stdout"], "knowledge - ['--', 'a b']\n")
+        self.assertEqual(cli(["refresh-env"], tokens["narrow"])[1]["stdout"], "-\n")
+        os.environ["ASK_REFRESH_STATE"] = "/fixture/refresh"
+        self.addCleanup(os.environ.pop, "ASK_REFRESH_STATE", None)
+        self.assertEqual(cli(["refresh-env"], tokens["narrow"])[1]["stdout"], "/fixture/refresh\n")
         for token in (None, "t-wrong", "t-open "[:-2]):
             self.assertEqual(cli(["env"], token)[0], 401, token)
         self.assertEqual(cli(["env"], Authorization="Basic t-open")[0], 401)

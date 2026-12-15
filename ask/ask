@@ -5,9 +5,8 @@
 🛑 diary ו-comms לעולם אינם בברירת-מחדל — ראו agents-config .../rules/80-text-search.md.
 """
 import argparse, base64, hashlib, html, io, json, os, re, shlex, sqlite3, stat, subprocess, sys, time
-import fcntl
 from collections import defaultdict, deque
-from contextlib import closing, nullcontext, redirect_stdout
+from contextlib import closing, contextmanager, nullcontext, redirect_stdout
 from datetime import date, datetime, timedelta, timezone
 from itertools import islice
 from pathlib import Path
@@ -365,7 +364,7 @@ def index_cycle(confdir):
         with path.open(encoding="utf-8") as file:
             value = json.loads(file.read(4096))
         if (not isinstance(value, dict) or type(value.get("schema")) is not int
-                or value["schema"] != 1 or value.get("metadata") not in {"ok", "error"}
+                or value["schema"] != 1 or value.get("metadata") not in ("ok", "error")
                 or "last_index_success" not in value):
             raise ValueError("invalid index receipt")
         stamp = value["last_index_success"]
@@ -383,7 +382,7 @@ def index_cycle(confdir):
 
 
 def _utc_stamp(value):
-    if not isinstance(value, str):
+    if not isinstance(value, str) or "T" not in value:
         return None
     try:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
@@ -398,7 +397,7 @@ def _read_json(path):
     try:
         with open(path, encoding="utf-8") as file:
             return json.loads(file.read(1024 * 1024))
-    except (OSError, ValueError, UnicodeError):
+    except (OSError, ValueError):
         return None
 
 
@@ -407,76 +406,77 @@ def _valid_sha(value):
 
 
 def refresh_status(state_dir, confdir, receipt_completed):
-    """Read only sanitized sync state; never expose paths, URLs, or raw errors."""
-    repos_doc = _read_json(os.path.join(state_dir, "repos.json"))
-    attempt_doc = _read_json(os.path.join(state_dir, "index-attempt.json"))
+    """Report only validated fields from the two atomic receipts and the source manifest."""
+    source = _read_json(Path(state_dir) / "repos.json")
+    attempt = _read_json(Path(state_dir) / "index-attempt.json")
+    receipt = _read_json(Path(confdir) / "ask-index-status.json") if receipt_completed else None
+    indexed = receipt.get("repositories", {}) if isinstance(receipt, dict) else {}
+    if not isinstance(indexed, dict):
+        indexed = {}
+    if isinstance(receipt, dict) and (legacy := _valid_sha(receipt.get("knowledge_revision"))):
+        indexed.setdefault("agents-config", legacy)
+
+    refresh, attempted = None, {}
+    if isinstance(attempt, dict) and attempt.get("schema") == 1 and attempt.get("status") in ("running", "error"):
+        at = _utc_stamp(attempt.get("at"))
+        if at and (not receipt_completed or datetime.fromisoformat(at) > datetime.fromisoformat(receipt_completed)):
+            refresh = {"status": attempt["status"], "at": at}
+            if isinstance(attempt.get("repositories"), dict):
+                attempted = attempt["repositories"]
+
+    rows = source.get("repositories") if isinstance(source, dict) and source.get("schema") == 1 else None
+    if not isinstance(rows, dict):
+        return [], refresh
+
     repos = []
-    if isinstance(repos_doc, dict) and repos_doc.get("schema") == 1 and isinstance(repos_doc.get("repositories"), dict):
-        receipt = _read_json(os.path.join(confdir, "ask-index-status.json"))
-        indexed = receipt.get("repositories", {}) if isinstance(receipt, dict) else {}
-        if not isinstance(indexed, dict):
-            indexed = {}
-        # A legacy base receipt may carry the agents-config revision.
-        if isinstance(receipt, dict) and _valid_sha(receipt.get("knowledge_revision")):
-            indexed.setdefault("agents-config", receipt["knowledge_revision"])
-        for rid, item in repos_doc["repositories"].items():
-            if not isinstance(rid, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,95}", rid) or not isinstance(item, dict):
-                continue
-            synced = _valid_sha(item.get("synced_revision"))
-            indexed_sha = _valid_sha(indexed.get(rid))
-            checked, synced_at = _utc_stamp(item.get("last_checked_at")), _utc_stamp(item.get("last_synced_at"))
-            sync = item.get("sync_status") if item.get("sync_status") in {"ok", "error", "unknown"} else "unknown"
-            if sync == "error":
-                state = "error"
-            elif synced is not None and indexed_sha is not None:
-                state = "ready" if synced == indexed_sha else "pending"
-            elif sync == "ok":
-                state = "pending"
-            else:
-                state = "unknown"
-            repos.append({"id": rid, "synced_revision": synced, "indexed_revision": indexed_sha,
-                          "pending": (synced != indexed_sha) if synced and indexed_sha else (True if state == "pending" else None),
-                          "sync_status": sync, "last_checked_at": checked, "last_synced_at": synced_at,
-                          "status": state})
-    refresh = None
-    if isinstance(attempt_doc, dict) and attempt_doc.get("schema") == 1 and attempt_doc.get("status") in {"running", "error"}:
-        at = _utc_stamp(attempt_doc.get("at"))
-        # Ignore a stale attempt once the served generation has a receipt at or after it.
-        if at and (not receipt_completed or datetime.fromisoformat(at.replace("Z", "+00:00")) >
-                   datetime.fromisoformat(receipt_completed.replace("Z", "+00:00"))):
-            refresh = {"status": attempt_doc["status"], "at": at}
+    for rid, item in sorted(rows.items()):
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,95}", rid) or not isinstance(item, dict):
+            continue
+        synced = _valid_sha(item.get("synced_revision"))
+        indexed_sha = _valid_sha(indexed.get(rid))
+        checked = _utc_stamp(item.get("last_checked_at"))
+        synced_at = _utc_stamp(item.get("last_synced_at"))
+        sync = item.get("sync_status")
+        sync = sync if sync in ("ok", "error", "unknown") else "unknown"
+        pending = synced != indexed_sha if synced else None
+        failed = (pending and refresh and refresh["status"] == "error"
+                  and synced == _valid_sha(attempted.get(rid)))
+        if sync == "error" or failed:
+            status = "error"
+        elif sync != "ok" or synced is None:
+            status = "unknown"
+        else:
+            status = "pending" if pending else "ready"
+        repos.append({"id": rid, "synced_revision": synced, "indexed_revision": indexed_sha,
+                      "pending": pending, "sync_status": sync, "last_checked_at": checked,
+                      "last_synced_at": synced_at, "status": status})
     return repos, refresh
 
 
+@contextmanager
 def knowledge_generation():
-    """Yield the published Recoll generation under the shared reader lock."""
+    """Hold the reader lock from pointer resolution through the Recoll query."""
     state = os.environ.get("ASK_REFRESH_STATE")
-    if not state:
-        return nullcontext((CONF_KNOW, None))
-    if not os.path.isabs(state):
-        return nullcontext((CONF_KNOW, None))
-    class Locked:
-        def __enter__(self):
-            try:
-                self.fd = os.open(os.path.join(CONF_KNOW, "ask-read.lock"), os.O_RDONLY)
-            except FileNotFoundError:
-                return os.path.realpath(CONF_KNOW), None
-            fcntl.flock(self.fd, fcntl.LOCK_SH)
-            base = os.path.realpath(CONF_KNOW)
-            pointer = os.path.join(base, "ask-active")
-            target = os.path.realpath(pointer)
-            root = os.path.realpath(os.path.join(base, "ask-generations"))
-            if (os.path.islink(pointer) and os.path.isdir(target)
-                    and os.path.commonpath((base, root)) == base
-                    and os.path.commonpath((root, target)) == root):
-                self.conf = target
-            else:
-                self.conf = base
-            return self.conf, state
-        def __exit__(self, *exc):
-            fcntl.flock(self.fd, fcntl.LOCK_UN)
-            os.close(self.fd)
-    return Locked()
+    if not state or not os.path.isabs(state):
+        yield CONF_KNOW, None
+        return
+
+    import fcntl
+
+    base = Path(CONF_KNOW).resolve()
+    try:
+        handle = (base / "ask-read.lock").open("rb")
+    except FileNotFoundError:
+        yield str(base), state
+        return
+    with handle:
+        fcntl.flock(handle, fcntl.LOCK_SH)
+        pointer = base / "ask-active"
+        if pointer.is_symlink():
+            target = pointer.resolve()
+            if target.parent == base / "ask-generations" and target.is_dir():
+                base = target
+        yield str(base), state
 
 
 def recoll_metadata(db, confdir, needed):
@@ -1846,7 +1846,10 @@ def render(term, results, used, ctx, jsonout, warnings=(), status="ok", diagnost
                 if key in r:
                     print(f"  {key}: {r[key] if r[key] is not None else 'unknown'}")
             for repo in r.get("repositories", []):
-                print(f"  repository {repo['id']} · {repo['status']} · synced {repo.get('synced_revision') or 'unknown'} · indexed {repo.get('indexed_revision') or 'unknown'} · checked {repo.get('last_checked_at') or 'unknown'}")
+                print(f"  repository {repo['id']} · {repo['status']} · sync {repo['sync_status']}"
+                      f" · synced {repo['synced_revision'] or 'unknown'}"
+                      f" · indexed {repo['indexed_revision'] or 'unknown'}"
+                      f" · checked {repo['last_checked_at'] or 'unknown'}")
             if r.get("index_refresh"):
                 print(f"  index_refresh: {r['index_refresh']['status']} · {r['index_refresh']['at']}")
             for machine, completed in r.get("last_sync", {}).items():
