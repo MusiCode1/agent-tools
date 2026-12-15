@@ -724,6 +724,9 @@ def search_knowledge(db, q, confdir, term, limit, ctx, stem, options):
                 select_knowledge(candidates, limit, intent, regs, phrase))
     for hit, doc in selected:
         hit["snippets"] = recoll_snippets(q, doc, ctx)
+        # Optional classification is absent when Recoll has no value. Keep the
+        # legacy title, space, lifecycle and media type keys for existing readers.
+        hit = {key: value for key, value in hit.items() if value is not None}
         hits.append(hit)
         group_counts[hit["group"]] += 1
     if intent == "troubleshoot" and phrase:
@@ -1719,10 +1722,13 @@ def run_source(source, args, ctx, bounds):
 def render(term, results, used, ctx, jsonout, warnings=(), status="ok", diagnostic=False,
            all_matches=False, warning_details=(), output_truncated=False):
     if jsonout:
-        print(json.dumps({"term": term, "status": status, "sources": used, "context": ctx,
-                          "results": results, "warnings": list(warnings),
-                          "warning_details": list(warning_details), "output_truncated": output_truncated},
-                         ensure_ascii=False, separators=(",", ":")))
+        output = {"term": term, "status": status, "sources": used, "context": ctx,
+                  "results": results, "warnings": list(warnings)}
+        if warning_details:
+            output["warning_details"] = list(warning_details)
+        if output_truncated:
+            output["output_truncated"] = True
+        print(json.dumps(output, ensure_ascii=False, separators=(",", ":")))
         return
     if diagnostic:
         for r in results:
@@ -1783,7 +1789,11 @@ def render(term, results, used, ctx, jsonout, warnings=(), status="ok", diagnost
                       f"{' ' * 4}ask session {reference}")
                 print(f"     {h['text'][:max(240, ctx * 18)]}")
             else:
-                tags = " · ".join(x for x in (h.get("group"), h.get("kind"), h["space"],
+                group = h.get("group")
+                kind = h.get("kind")
+                if group == "runbooks" and kind == "runbook":
+                    kind = None
+                tags = " · ".join(x for x in (group, kind, h["space"],
                                              h.get("effective_lifecycle", h["lifecycle"]), h.get("audience"),
                                              h.get("decision_status"), h.get("decided_on") or h.get("verified_on"))
                                   if x)
@@ -1796,7 +1806,8 @@ def render(term, results, used, ctx, jsonout, warnings=(), status="ok", diagnost
                     h.get("rbdesc") if h.get("rbdesc") != title else None)
                 if description:
                     print(f"     {description[:max(240, ctx * 18)]}")
-                for snippet in h["snippets"]:
+                snippets = h["snippets"][:1] if r["source"] == "knowledge" and ctx <= 12 else h["snippets"]
+                for snippet in snippets:
                     line = snippet["line"]
                     ln = f"L{line}" if isinstance(line, int) and line > 0 else ""
                     print(f"     {ln:<6}{snippet['text'][:max(170, ctx * 18)]}")

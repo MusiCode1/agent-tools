@@ -790,6 +790,8 @@ class NativeKnowledgeTest(unittest.TestCase):
         self.env = {**fixture_env(self.home), "XDG_CONFIG_HOME": str(self.home / "config"),
                     "XDG_RUNTIME_DIR": str(self.home / "runtime"), "XDG_DATA_HOME": str(self.home / "data"),
                     "XDG_CACHE_HOME": str(self.home / "cache")}
+        # Native bindings can be supplied by the runner's task-local dependency directory.
+        self.env["PYTHONPATH"] = os.environ.get("PYTHONPATH", "")
         self.metadata = {}
         self.extractor = self.home / "extract"
         self.extractor.write_text(
