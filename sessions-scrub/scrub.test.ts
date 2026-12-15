@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { inflateSync } from "node:zlib";
 import { dbTarget, openIndex } from "../agent-sessions-export/connection";
-import { SessionsDb, type DbSession } from "../agent-sessions-export/db";
+import { INDEXED_ROLES, SessionsDb, type DbSession } from "../agent-sessions-export/db";
+import { messageId, sha } from "../agent-sessions-export/message-id";
 import { redact } from "../agent-sessions-export/redact";
 import { decodeWtf8 } from "./core";
 
@@ -57,10 +58,26 @@ async function allBytes(): Promise<string> {
 describe("sessions-scrub on a local database", () => {
   test("an old export left secrets that the new rules catch", async () => {
     const db = await SessionsDb.open(dbPath);
-    // ייצוא ישן: הטקסט כפי שהכללים הישנים השאירו אותו
     await db.upsertSession(session, rawMessages());
     await db.close();
+    // ייצוא ישן: מאז 2026-12-15 הכתיבה עצמה מסתירה את text (indexedText), ולכן
+    // משחזרים את מה שמייצא ישן היה כותב: הטקסט הגולמי, ומזהה שנגזר ממנו
+    const idx = openIndex(dbTarget(dbPath));
+    const raw = rawMessages();
+    const positions = ["0", "1", "1+1", "2"];
+    const rows = (await idx.execute("SELECT rowid, id, session_id, role, text FROM messages ORDER BY rowid")).rows;
+    for (const [i, r] of rows.entries()) {
+      const text = raw[i].content ?? "";
+      if (text === r.text) continue;
+      const id = messageId(session.machine, session.agent, String(r.session_id), positions[i], sha(text));
+      const fts = INDEXED_ROLES.has(String(r.role));
+      if (fts) await idx.execute({ sql: "INSERT INTO messages_fts(messages_fts, rowid, text) VALUES('delete', ?, ?)", args: [r.rowid, r.text] });
+      await idx.execute({ sql: "UPDATE messages SET text = ?, content_hash = ?, id = ? WHERE rowid = ?", args: [text, sha(text), id, r.rowid] });
+      if (fts) await idx.execute({ sql: "INSERT INTO messages_fts(rowid, text) VALUES(?, ?)", args: [r.rowid, text] });
+    }
+    idx.close();
     expect(await allBytes()).toContain(tokenValue);
+    expect(await allBytes()).toContain("Sup3rSecretPw");
   });
 
   test("scan reports without writing and without values", async () => {

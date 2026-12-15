@@ -51,6 +51,33 @@ bun scrub.ts apply [--db PATH] --apply [--writers-stopped] [--optimize-fts] [--v
 - **סדר הפריסה אינו קריטי:** ייצוא עם הכללים החדשים לפני הניקוי יוצר שורות כפולות,
   והניקוי מסיר את הישנות (שלב 2).
 
+## מצאי ומאגר סודות מתים
+
+אחרי הניקוי צריך לדעת מה להחליף, ואחרי ההחלפה צריך שהסודות שטופלו לא יחזרו לרשימה.
+
+```bash
+bun dead.ts init-key                                    # פעם אחת; לגבות את המפתח
+bun inventory.ts collect --out inv.json --git ARCHIVE.git --registry dead.jsonl --bitwarden --disk-local violate9
+bun inventory.ts collect --out inv.json --from-db --registry dead.jsonl          # מהמסד, לפני ניקוי
+bun inventory.ts collect --out inv.json --files ~/.claude/projects --machine violate9
+bun inventory.ts render inv.json מצאי.md --title "מצאי סודות להחלפה" [--not-machines X]
+bun dead.ts add --registry dead.jsonl --label "בוט pingme" --status revoked --evidence "getMe מחזיר 401" < value
+bun dead.ts check --registry dead.jsonl < value
+```
+
+- **המאגר** הוא JSONL בלי ערכים. כל ערך נשמר כ־HMAC-SHA256 עם מפתח מקומי
+  (`~/.config/sessions-scrub/hmac.key`, או `SESSIONS_SCRUB_KEY_FILE`). גם לטוקנים: טביעה של 8
+  תווים מספיקה לזיהוי בדוח, אבל לא כדי לקבוע שסוד מת, כי התנגשות תסתיר סוד חי. ולסיסמאות, כי
+  hash פשוט של סיסמה חלשה ניתן לניחוש והיא עשויה לשמש במקום אחר.
+- **סטטוסים:** `revoked` (בוטל אצל הספק, אומת), `expired`, `example` (ערך דוגמה), `accepted`
+  (הוחלט להשאיר, עם סיבה ב־`evidence`).
+- **הערך תמיד ב־stdin**, כדי שלא יופיע בשורת פקודה, ב־`ps` או בתמליל.
+- **שימוש במכונה אחרת:** `bun dead.ts disk-hashes` שם, עם אותו מפתח, מדפיס `hash\tpath` לכל מילה
+  בקובצי ההגדרות. את הפלט מעבירים ל־`collect --disk-hashes FILE:MACHINE`.
+- המצאי מקבל את הערכים דרך `detectSecrets` של `redact.ts`, שמחזיר אותם רק לקורא הזה ואינו משנה
+  את הפלט של `redact`. ההקשר בדוח נבנה אחרי שכל ערך הוחלף בממלא מקום, כך שחלון שנחתך באמצע
+  ערך אינו חושף חלק ממנו.
+
 ## מה הכלי אינו מכסה
 
 קובצי המקור של ה־CLI (JSONL של Claude ו־Codex, ‏`~/.codex/*.sqlite`, ‏`store.db` של
@@ -60,7 +87,7 @@ Cursor), גיבויים, צילומי מערכת קבצים וריפואי אר�
 ## בדיקות
 
 ```bash
-bun test ../agent-sessions-export/redact.test.ts scrub.test.ts
+bun test ../agent-sessions-export/redact.test.ts ./scrub.test.ts ./dead.test.ts
 ```
 
 `scrub.test.ts` בונה מסד מקומי בעזרת `SessionsDb` של הייצוא, עם ערכים סינתטיים,

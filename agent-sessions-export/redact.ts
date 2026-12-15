@@ -70,11 +70,23 @@ const RULES: Rule[] = [
 
 export type RedactStats = Record<string, number>;
 
-/** ממצא בלי הערך עצמו. label: מה הסוד שייך אליו (שם המשתנה, או scheme://user), בלי הערך. */
-export type Finding = { rule: string; fingerprint?: string; label?: string };
+/**
+ * ממצא בלי הערך עצמו. label: מה הסוד שייך אליו (שם המשתנה, או scheme://user), בלי הערך.
+ * secret ו-password ממולאים רק דרך detectSecrets, לכלי מצאי שמחשב hash בזיכרון.
+ */
+export type Finding = { rule: string; fingerprint?: string; label?: string; secret?: string; password?: boolean };
+
+// מופעל רק בתוך detectSecrets. הקריאה סינכרונית, ולכן אין דליפה בין קריאות.
+let capture = false;
 
 export function fingerprint(secret: string): string {
   return createHash("sha256").update(secret).digest("hex").slice(0, 8);
+}
+
+function legacySecret(rule: string, m: string): { secret: string; password: boolean } {
+  if (rule === "json-key") return { secret: (m.match(/:\s*"([^"]*)"$/) ?? [])[1] ?? m, password: /^"(?:password|passphrase)"/.test(m) };
+  if (rule === "bearer") return { secret: m.replace(/^[Bb]earer\s+/, ""), password: false };
+  return { secret: m, password: false };
 }
 
 function legacyPass(text: string, stats?: RedactStats, findings?: Finding[]): string {
@@ -82,7 +94,7 @@ function legacyPass(text: string, stats?: RedactStats, findings?: Finding[]): st
   for (const r of LEGACY_RULES) {
     out = out.replace(r.re, (m) => {
       if (stats) stats[r.name] = (stats[r.name] ?? 0) + 1;
-      findings?.push({ rule: r.name });
+      findings?.push({ rule: r.name, ...(capture ? legacySecret(r.name, m) : {}) });
       // שומרים את הצורה כדי שיהיה ברור מה הוסתר, בלי הערך
       return r.name === "json-key"
         ? m.replace(/:\s*"[^"]*"/, ': "[REDACTED]"')
@@ -125,7 +137,8 @@ function rulesPass(text: string, stats?: RedactStats, findings?: Finding[]): str
       const label = r.nameGroup ? name
         : r.name === "url-password" ? match.slice(0, match.indexOf(":", match.indexOf("://") + 3)) // רק scheme://user; הסיסמה עשויה להכיל ":"
         : r.name === "cli-password" ? (/sshpass/.test(match) ? "sshpass" : "--password") : undefined;
-      findings?.push({ rule: r.name, ...(fp ? { fingerprint: fp } : {}), ...(label ? { label } : {}) });
+      findings?.push({ rule: r.name, ...(fp ? { fingerprint: fp } : {}), ...(label ? { label } : {}),
+        ...(capture ? { secret, password: isPassword || !r.fingerprint } : {}) });
       const marker = fp ? `[REDACTED:${r.name}:${fp}]` : `[REDACTED:${r.name}]`;
       // הסוד הוא המופע האחרון של הקבוצה האחרונה בהתאמה
       const at = match.lastIndexOf(secret);
@@ -170,4 +183,18 @@ export function redactJsonText(json: string, stats?: RedactStats, findings?: Fin
     return v;
   };
   return JSON.stringify(walk(value));
+}
+
+/**
+ * הממצאים בטקסט, כולל הערכים עצמם, בלי לשנות את הפלט של redact.
+ * לשימוש כלי מצאי בלבד: הערכים לא נכתבים לשום מקום, רק hash שלהם.
+ */
+export function detectSecrets(text: string, json = false): Finding[] {
+  const found: Finding[] = [];
+  capture = true;
+  try {
+    if (json) { if (redactJsonText(text, undefined, found) === null) redact(text, undefined, found); }
+    else redact(text, undefined, found);
+  } finally { capture = false; }
+  return found;
 }
