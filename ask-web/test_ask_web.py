@@ -30,6 +30,12 @@ elif sys.argv[1] == "refresh-env":
     print(os.environ.get("ASK_REFRESH_STATE", "-"))
 elif sys.argv[1] == "msg":
     print(json.dumps({"conversation": {"name": "Example"}, "messages": [{"ref": sys.argv[2], "text": "hi"}]}))
+elif "--status" in sys.argv:
+    print(json.dumps({"results": [{"source": "knowledge", "text_status": "ok", "metadata": "ok",
+        "last_index_success": "2026-01-31T12:00:00Z", "backend": "internal",
+        "repositories": [{"id": "fixture", "status": "pending", "sync_status": "ok",
+                          "synced_revision": "a" * 40, "indexed_revision": "b" * 40, "secret": "ignored"}],
+        "index_refresh": {"status": "running", "at": "2026-01-31T12:05:00Z", "secret": "ignored"}}]}))
 elif "broken" in sys.argv[-1]:
     sys.exit(2)
 else:
@@ -37,6 +43,7 @@ else:
         {"path": %r, "title": "Doc", "snippets": [{"text": sys.argv[-1]}]},
         {"path": "/etc/passwd", "title": "", "snippets": []}] if "--comms" not in sys.argv else []}]}))
 class SessionsConnectionError(Exception): pass
+def recoll_fields_in(term): return ":" in term
 '''
 
 
@@ -92,7 +99,7 @@ class ServerTest(unittest.TestCase):
         return status, json.loads(body)
 
     def test_only_paired_devices_can_search(self):
-        for name in ("search", "doc", "session", "message", "anything"):
+        for name in ("search", "doc", "session", "message", "knowledge-status", "anything"):
             self.assertEqual(self.api(name, q="x")[0], 401, name)
         self.pair()
         self.assertEqual(self.api("search", src="docs", q="x")[0], 200)
@@ -203,6 +210,71 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(self.api("message", ref="abcd1234")[1]["messages"][0]["ref"], "abcd1234")
         self.assertEqual(self.api("message", ref="--help")[0], 404)
 
+    def test_intents_are_fixed_and_preserve_scope(self):
+        self.pair()
+        search = self.server.app.search
+        original = search.ask
+        calls = []
+
+        def capture(*args):
+            calls.append(args)
+            return original(*args)
+
+        search.ask = capture
+        for intent, flags in self.web.KNOWLEDGE_INTENTS.items():
+            with self.subTest(intent=intent):
+                status, _ = self.api("search", src="docs", q="--diary fixture", intent=intent, since="2026-01-31")
+                self.assertEqual(status, 200)
+                self.assertEqual(calls[-1][:2 + len(flags)], ("--json", "--knowledge", *flags))
+                self.assertEqual(calls[-1][-2:], ("--", "(--diary fixture) date:2026-01-31/"))
+        count = len(calls)
+        for src, intent in (("diary", "history"), ("comms", "troubleshoot"), ("sessions", "code"),
+                            ("docs", "--comms"), ("technical", ""), ("technical", "code")):
+            self.assertEqual(self.api("search", src=src, q="fixture", intent=intent), (400, {"error": "unsupported"}))
+        self.assertEqual(len(calls), count)
+        search.sessions.search = lambda term, since, limit: [{"id": "fixture-session"}]
+        self.assertEqual(self.api("search", src="sessions", q="fixture", intent="sessions")[1],
+                         {"hits": [{"id": "fixture-session"}]})
+
+    def test_troubleshooting_can_return_knowledge_when_sessions_fail(self):
+        self.pair()
+        search = self.server.app.search
+        calls = []
+
+        def partial(*args):
+            calls.append(args)
+            return {"results": [
+                {"source": "knowledge", "hits": [{"path": str(self.doc), "title": "", "kbtitle": "Fixture",
+                    "group": "history", "effective_lifecycle": "history", "kind": "decision",
+                    "decision_status": "superseded", "decided_on": "2026-01-31", "snippets": []}]},
+                *([{"source": "sessions", "error": "offline"}] if "knowledge,sessions" in args else []),
+            ]}
+
+        search.ask = partial
+        status, response = self.api("search", src="technical", q="fixture", intent="troubleshoot")
+        self.assertEqual(status, 200)
+        self.assertEqual(len(calls), 1)
+        self.assertIn("knowledge,sessions", calls[0])
+        parts = response["parts"]
+        self.assertEqual(parts["sessions"], {"error": "unreachable"})
+        hit = parts["docs"]["hits"][0]
+        self.assertEqual((hit["title"], hit["effective_lifecycle"], hit["decided_on"]),
+                         ("Fixture", "history", "2026-01-31"))
+        _, response = self.api("search", src="technical", q="kind:runbook fixture", intent="troubleshoot")
+        self.assertIn("knowledge", calls[-1])
+        self.assertEqual(response["parts"]["sessions"], {"error": "knowledge_query"})
+
+    def test_freshness_is_knowledge_only_and_drops_internal_fields(self):
+        self.pair()
+        status, result = self.api("knowledge-status", src="diary", q="fixture", argv="--comms")
+        self.assertEqual(status, 200)
+        self.assertEqual(result["last_index_success"], "2026-01-31T12:00:00Z")
+        self.assertEqual(result["repositories"][0]["status"], "pending")
+        self.assertNotIn("backend", result)
+        self.assertNotIn("secret", result["repositories"][0])
+        self.assertNotIn("secret", result["index_refresh"])
+        self.server.app.search.ask = lambda *args: {"results": [{"source": "knowledge", "text_status": "ok"}]}
+        self.assertEqual(self.api("knowledge-status")[1]["repositories"], [])
 
     def test_typed_terms(self):
         for typed, meant in (('  a   b ', 'a b'), ('"a b"', '"a b"'), ('"a b', 'a b'), ('מע"מ', 'מע"מ'),

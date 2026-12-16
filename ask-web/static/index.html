@@ -15,12 +15,19 @@
 <header id="top" hidden>
   <form id="form" role="search">
     <input id="q" type="search" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="search" dir="auto">
+    <select id="intent"></select>
     <select id="since"></select>
   </form>
-  <nav id="sources"></nav>
+  <div class="search-options">
+    <nav id="sources"></nav>
+    <details id="freshness">
+      <summary><span id="freshness-label"></span></summary>
+      <section id="freshness-body"></section>
+    </details>
+  </div>
 </header>
 <main id="main" hidden>
-  <section id="list"></section>
+  <section id="list" aria-live="polite"></section>
   <article id="reader" tabindex="-1"></article>
 </main>
 <section id="notice" hidden></section>

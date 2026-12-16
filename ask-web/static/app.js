@@ -1,4 +1,4 @@
-// State lives in the address (#q=…&src=…&open=…), so Back, reload and new tabs all work.
+// State lives in the address, so Back, reload and new tabs all work.
 import { t } from './strings.js';
 import { highlight, matcher } from './highlight.js';
 import { direction, el, showChat, showDoc, showSession, trail, when } from './readers.js';
@@ -8,6 +8,7 @@ const SOURCES = ['comms', 'diary', 'docs', 'sessions'];
 const FEW = 4;
 let searchAbort, openAbort;
 let shown = {};
+const classifications = new Map();
 
 class ApiError extends Error {}
 
@@ -39,10 +40,12 @@ function state() {
   const params = new URLSearchParams(location.hash.slice(1));
   const src = params.get('src');
   const since = params.get('since');
+  const intent = params.get('intent');
   return {
     q: params.get('q') ?? '',
     src: SOURCES.includes(src) ? src : 'all',
-    since: since in t.since ? since : '',
+    since: Object.hasOwn(t.since, since) ? since : '',
+    intent: Object.hasOwn(t.intents, intent) ? intent : '',
     open: params.get('open') ?? '',
   };
 }
@@ -64,6 +67,33 @@ function notice(title, text, ...more) {
 
 // Results -----------------------------------------------------------------------
 
+const lifecycle = (h) => Object.hasOwn(t.lifecycle, h.effective_lifecycle)
+  ? h.effective_lifecycle : 'unknown';
+
+function badges(h) {
+  const status = lifecycle(h);
+  const labels = [t.kinds[h.kind], t.lifecycle[status], t.decisions[h.decision_status]];
+  return el('span', { className: 'badges' },
+    ...labels.filter((label) => typeof label === 'string').map((label) => el('span', {}, label)));
+}
+
+function indexedDate(value) {
+  if (!value) return null;
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return null;
+  const options = { dateStyle: 'short' };
+  if (value.includes('T')) options.timeStyle = 'short';
+  return el('time', { dateTime: value, dir: 'ltr' }, date.toLocaleString('he-IL', options));
+}
+
+function readerClassification() {
+  const banner = $('doc-classification');
+  const h = classifications.get(state().open);
+  if (!banner || !h) return;
+  banner.replaceChildren(badges(h), indexedDate(h.decided_on || h.verified_on),
+    lifecycle(h) === 'history' ? el('p', { className: 'hint' }, t.historical) : '');
+}
+
 function hit(source, h) {
   let open, title, meta, date, text;
   if (source === 'comms') {
@@ -84,59 +114,170 @@ function hit(source, h) {
     title = h.title || h.name;
     meta = h.where;
     text = h.text;
+    if (source === 'docs') {
+      classifications.set(open, h);
+      date = indexedDate(h.decided_on || h.verified_on);
+    }
   }
   const node = el('a', { className: 'hit', href: address({ open }) },
-    el('span', { className: 'row' }, el('bdi', { className: 'name' }, title), el('time', {}, date ?? '')),
+    el('span', { className: 'row' }, el('bdi', { className: 'name' }, title),
+      typeof date === 'string' ? el('time', {}, date) : date),
     el('span', { className: 'sub' }, trail(meta, source === 'docs' || source === 'diary' ? ' ‹ ' : ' · ')),
+    source === 'docs' ? badges(h) : '',
     el('span', { className: 'snippet', dir: direction(text) }, text));
   node.dataset.open = open;
   return node;
 }
 
-async function fill(group, source, s, regex, signal) {
-  const body = group.querySelector('.body');
+function searchSources(s) {
+  if (!s.intent) return s.src === 'all' ? SOURCES : [s.src];
+  const supported = s.intent === 'troubleshoot' ? ['docs', 'sessions']
+    : s.intent === 'sessions' ? ['sessions'] : ['docs'];
+  return s.src === 'all' ? supported : supported.filter((source) => source === s.src);
+}
+
+function renderHits(body, source, result, regex, compact) {
+  if (result.error) {
+    body.replaceChildren(el('p', { className: 'hint error' }, sentence(new ApiError(result.error))));
+    return;
+  }
+  const { hits, stale, fallback } = result;
+  const few = compact ? hits.slice(0, FEW) : hits;
+  body.replaceChildren();
+  if (fallback) body.append(el('p', { className: 'hint' }, t.fallback));
+  if (source === 'docs') {
+    // Keep the order returned by the engine, including the first group in ranked results.
+    const groups = new Map();
+    for (const h of few) {
+      const key = Object.hasOwn(t.groups, h.group) ? h.group : 'unclassified';
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(hit(source, h));
+    }
+    for (const [key, children] of groups) {
+      body.append(el('section', { className: 'result-group' },
+        el('h3', {}, t.groups[key], el('bdi', {}, ` (${children.length})`)), ...children));
+    }
+  } else body.append(...few.map((h) => hit(source, h)));
+  for (const snippet of body.querySelectorAll('.snippet, .name')) highlight(snippet, regex);
+  if (!few.length) body.append(el('p', { className: 'hint' }, t.empty));
+  if (few.length < hits.length) body.append(el('a', { className: 'more', href: address({ src: source, open: '' }) }, t.more));
+  if (stale) body.append(el('p', { className: 'hint' }, t.stale));
+  select(state().open);
+  readerClassification();
+}
+
+async function fill(bodies, s, regex, signal) {
+  const sources = [...bodies.keys()];
+  const compact = s.src === 'all' && searchSources(s).length > 1;
+  const combined = sources.length > 1;
   try {
-    const params = { src: source, q: s.q, n: s.src === 'all' ? FEW + 1 : 50 };
+    const params = { src: combined ? 'technical' : sources[0], q: s.q, n: compact ? FEW + 1 : 50 };
+    if (s.intent) params.intent = s.intent;
     if (s.since) {
       const from = new Date(Date.now() - s.since * 864e5);
       params.since = `${from.getFullYear()}-${String(from.getMonth() + 1).padStart(2, '0')}-${String(from.getDate()).padStart(2, '0')}`;
     }
-    const { hits, stale } = await api('search', params, signal);
-    const few = s.src === 'all' ? hits.slice(0, FEW) : hits;
-    body.replaceChildren(...few.map((h) => hit(source, h)));
-    for (const snippet of body.querySelectorAll('.snippet, .name')) highlight(snippet, regex);
-    if (!few.length) body.append(el('p', { className: 'hint' }, t.empty));
-    if (few.length < hits.length) body.append(el('a', { className: 'more', href: address({ src: source, open: '' }) }, t.more));
-    if (stale) body.append(el('p', { className: 'hint' }, t.stale));
-    select(state().open);
+    const result = await api('search', params, signal);
+    if (signal.aborted) return;
+    for (const [source, body] of bodies) {
+      renderHits(body, source, combined ? result.parts?.[source] ?? { error: 'failed' } : result, regex, compact);
+    }
   } catch (error) {
     if (error.name === 'AbortError') return;
-    body.replaceChildren(el('p', { className: 'hint error' }, sentence(error)));
+    for (const body of bodies.values()) body.replaceChildren(el('p', { className: 'hint error' }, sentence(error)));
   }
 }
 
 function search(s) {
   searchAbort?.abort();
   searchAbort = new AbortController();
+  classifications.clear();
   const list = $('list');
   list.scrollTop = 0;
   document.title = s.q ? `${s.q} · ${t.title}` : t.title;
   if (!s.q) return list.replaceChildren();
   const regex = matcher(s.q);
-  const sources = s.src === 'all' ? SOURCES : [s.src];
+  const sources = searchSources(s);
+  if (!sources.length) return list.replaceChildren(el('p', { className: 'hint error' }, t.errors.unsupported));
+  const bodies = new Map();
   list.replaceChildren(...sources.map((source) => {
-    const group = el('section', { className: 'group' },
-      s.src === 'all' ? el('h2', {}, t.sources[source]) : '',
-      el('div', { className: 'body' }, el('p', { className: 'hint' }, t.searching)));
-    fill(group, source, s, regex, searchAbort.signal);
-    return group;
+    const body = el('div', { className: 'body' }, el('p', { className: 'hint' }, t.searching));
+    bodies.set(source, body);
+    return el('section', { className: 'group' }, s.src === 'all' ? el('h2', {}, t.sources[source]) : '', body);
   }));
+  if (s.intent === 'troubleshoot' && sources.length > 1 && !s.since) {
+    fill(bodies, s, regex, searchAbort.signal);
+  } else {
+    for (const entry of bodies) fill(new Map([entry]), s, regex, searchAbort.signal);
+  }
 }
 
 function select(open) {
   for (const node of document.querySelectorAll('.hit')) {
     node.toggleAttribute('aria-current', Boolean(open) && node.dataset.open === open);
   }
+}
+
+// Index freshness ---------------------------------------------------------------
+
+const f = t.freshness;
+
+function knowledgeState(status) {
+  const rows = status.repositories;
+  if (status.text_status === 'error' || status.metadata === 'error' || status.index_refresh?.status === 'error'
+    || rows.some((row) => row.status === 'error')) return 'error';
+  if (status.index_refresh?.status === 'running' || rows.some((row) => row.status === 'pending')) return 'pending';
+  const completed = Date.parse(status.last_index_success);
+  if (Date.now() - completed > 864e5) return 'old';
+  return completed && rows.length && rows.every((row) => row.status === 'ready') ? 'ready' : 'unknown';
+}
+
+function reportFields(fields) {
+  return el('dl', {}, ...fields.flatMap(([label, value]) => [
+    el('dt', {}, label), el('dd', {}, value || f.repo.unknown),
+  ]));
+}
+
+function repository(row) {
+  return el('li', {},
+    el('h3', {}, el('bdi', {}, row.id)),
+    el('p', { className: 'repo-state' }, f.repo[row.status] ?? f.repo.unknown),
+    reportFields([
+      [f.syncLabel, f.sync[row.sync_status]],
+      [f.check, indexedDate(row.last_checked_at)],
+      [f.synced, indexedDate(row.last_synced_at)],
+      [f.syncedRevision, row.synced_revision && el('code', { dir: 'ltr' }, row.synced_revision)],
+      [f.indexedRevision, row.indexed_revision && el('code', { dir: 'ltr' }, row.indexed_revision)],
+    ]));
+}
+
+async function loadFreshness(event) {
+  const label = $('freshness-label');
+  const body = $('freshness-body');
+  const retry = event?.currentTarget;
+  label.textContent = f.loading;
+  if (retry) retry.disabled = true;
+  let contents;
+  try {
+    const status = await api('knowledge-status', {});
+    const { repositories, index_refresh: refresh } = status;
+    label.textContent = f[knowledgeState(status)];
+    contents = [
+      reportFields([[f.completed, indexedDate(status.last_index_success)]]),
+      refresh && el('p', {}, f.refresh[refresh.status], ' ', indexedDate(refresh.at)),
+      repositories.length ? el('ul', {}, ...repositories.map(repository)) : el('p', {}, f.missing),
+    ];
+  } catch (error) {
+    if (error.name === 'AbortError') return;
+    label.textContent = error.message === 'offline' ? f.unknown : f.error;
+    contents = [el('p', { className: 'error' }, sentence(error))];
+  }
+  const button = retry || body.querySelector('button')
+    || el('button', { type: 'button', className: 'button', onclick: loadFreshness }, f.reload);
+  button.disabled = false;
+  if (button.parentNode !== body) body.append(button);
+  for (const child of [...body.children]) if (child !== button) child.remove();
+  for (const node of contents.filter(Boolean)) body.insertBefore(node, button);
 }
 
 // Reading -----------------------------------------------------------------------
@@ -159,20 +300,23 @@ async function read(s, around = 10) {
   try {
     if (kind === 'doc') {
       const doc = await api('doc', { path: id }, signal);
-      pane.replaceChildren(back);
+      pane.replaceChildren(back, el('div', { id: 'doc-classification' }));
+      readerClassification();
       showDoc(pane, doc, regex, {
         onDoc: (path) => go({ open: `doc:${path}` }),
-        onSearch: (q) => go({ q, src: 'docs', open: '' }),
+        onSearch: (q) => go({ q, src: 'docs', intent: '', open: '' }),
       });
     } else if (kind === 'session') {
       const session = await api('session', { id }, signal);
       pane.replaceChildren(back);
       showSession(pane, session, regex);
-    } else {
+    } else if (kind === 'comms') {
       const chat = await api('message', { ref: id, around }, signal);
       pane.replaceChildren(back);
       const more = around < 300 && chat.messages.length > around;
       showChat(pane, chat, regex, { onMore: more ? () => read(s, Math.min(300, around * 4)) : null });
+    } else {
+      throw new ApiError('missing');
     }
   } catch (error) {
     if (error.name === 'AbortError') return;
@@ -184,18 +328,20 @@ async function read(s, around = 10) {
 
 function apply() {
   const s = state();
-  if (document.activeElement !== $('q') || $('q').value.trim() === '') $('q').value = s.q;
+  if (shown.q !== s.q || document.activeElement !== $('q')) $('q').value = s.q;
   $('since').value = s.since;
+  $('intent').value = s.intent;
   for (const chip of $('sources').children) {
     chip.href = address({ src: chip.dataset.source, open: '' });
     chip.toggleAttribute('aria-current', chip.dataset.source === s.src);
   }
-  const searchChanged = ['q', 'src', 'since'].some((key) => shown[key] !== s[key]);
+  const searchChanged = ['q', 'src', 'since', 'intent'].some((key) => shown[key] !== s[key]);
   const openChanged = shown.open !== s.open;
   shown = s;
   if (searchChanged) search(s);
   else for (const node of document.querySelectorAll('.hit')) node.href = address({ open: node.dataset.open });
   if (openChanged || searchChanged) read(s);
+  if (openChanged && s.open && matchMedia('(max-width: 839px)').matches) $('reader').focus();
 }
 
 function start() {
@@ -203,8 +349,11 @@ function start() {
   document.title = t.title;
   Object.assign($('q'), { placeholder: t.placeholder, ariaLabel: t.placeholder });
   $('since').ariaLabel = t.sinceLabel;
+  $('intent').ariaLabel = t.intentLabel;
+  $('sources').ariaLabel = t.sourceLabel;
   // Object keys that look like numbers come first, so the empty choice is added explicitly.
   for (const value of ['', '7', '30', '365']) $('since').append(el('option', { value }, t.since[value]));
+  for (const [value, label] of Object.entries(t.intents)) $('intent').append(el('option', { value }, label));
   for (const source of ['all', ...SOURCES]) {
     const chip = el('a', { className: 'chip' }, t.sources[source]);
     chip.dataset.source = source;
@@ -217,6 +366,7 @@ function start() {
     if (q === state().q && !state().open) { shown = {}; apply(); } else go({ q, open: '' });
   });
   $('since').addEventListener('change', () => go({ since: $('since').value, open: '' }));
+  $('intent').addEventListener('change', () => go({ intent: $('intent').value, open: '' }));
   addEventListener('hashchange', apply);
   addEventListener('keydown', (event) => {
     if (event.ctrlKey || event.metaKey || event.altKey) return;
@@ -236,6 +386,7 @@ function start() {
     }
   });
   apply();
+  loadFreshness();
   if (!state().q) $('q').focus();
 }
 

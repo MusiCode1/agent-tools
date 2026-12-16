@@ -26,7 +26,7 @@ from urllib.parse import parse_qs, urlsplit
 
 sys.dont_write_bytecode = True
 from documents import Documents
-from sessions import Sessions, load_ask
+from sessions import HIDDEN_TITLES, Sessions, load_ask, title_of
 
 HERE = Path(__file__).resolve().parent
 STATIC = HERE / "static"
@@ -50,6 +50,17 @@ IP_FREEBIND = 15
 DOCUMENT_TYPES = ("text/markdown", "text/html", "application/pdf", "application/msword",
                   "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                   "application/vnd.oasis.opendocument.text")
+KNOWLEDGE_INTENTS = {
+    "howto": ("--howto",), "runbooks": ("--runbooks", "--lifecycle", "current"),
+    "troubleshoot": ("--troubleshoot",), "facts": ("--facts",), "decisions": ("--decisions",),
+    "docs": ("--docs",), "code": ("--code",), "history": ("--history",),
+}
+INTENT_SOURCES = {intent: {"docs"} for intent in KNOWLEDGE_INTENTS}
+INTENT_SOURCES.update(troubleshoot={"docs", "sessions", "technical"}, sessions={"sessions"})
+HIT_FIELDS = ("group", "kind", "effective_lifecycle", "decision_status", "verified_on", "decided_on")
+STATUS_FIELDS = ("text_status", "metadata", "last_index_success")
+REPO_FIELDS = ("id", "status", "sync_status", "last_checked_at", "last_synced_at",
+               "synced_revision", "indexed_revision")
 TYPES = {".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml"}
 HEADERS = {
     "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
@@ -62,6 +73,10 @@ HEADERS = {
 
 class SearchError(Exception):
     """Carries a short code that the page turns into a sentence."""
+
+
+class UnsupportedSearch(SearchError):
+    pass
 
 
 def clean_term(term):
@@ -192,30 +207,95 @@ class Search:
             raise SearchError("failed")
         return json.loads(done.stdout)
 
-    def search(self, source, term, since, limit):
-        if source == "sessions":
+    def search(self, source, term, since, limit, intent=""):
+        if (intent or source == "technical") and source not in INTENT_SOURCES.get(intent, ()):
+            raise UnsupportedSearch("unsupported")
+        if source == "technical":
+            # Recoll field syntax, including the document date filter, cannot
+            # be sent to the sessions database. The page handles dates per source.
+            if since:
+                raise UnsupportedSearch("unsupported")
+            return self.troubleshoot(term, limit)
+        if source == "sessions" and intent != "troubleshoot":
             try:
                 return {"hits": self.sessions.search(term, since, limit)}
             except self.sessions.ask.SessionsConnectionError:
                 raise SearchError("unreachable") from None
+        if source == "sessions":
+            if self.sessions.ask.recoll_fields_in(term):
+                raise UnsupportedSearch("knowledge_query")
+            extra = ["--since", since] if since else []
+            result = self.ask("--json", "--sessions", "--troubleshoot", "-n", str(limit), *extra, "--", term)
+            return self.session_reply(result["results"][0])
         if source == "comms":
             extra = ["--since", since] if since else []
             result = self.ask("--json", "--comms", "-n", str(limit), *extra, "--", term)
             return self.reply(result, result["results"][0]["hits"])
         if source not in ("docs", "diary"):
             raise SearchError("failed")
-        query = term + (f" date:{since}/" if since else "")
-        if source == "docs":
+        query = term
+        if since:
+            query = f"({term}) date:{since}/" if intent else f"{term} date:{since}/"
+        if source == "docs" and not intent:
             query += "".join(f" mime:{kind}" for kind in DOCUMENT_TYPES)
         flag = "--knowledge" if source == "docs" else "--diary"
-        result = self.ask("--json", flag, "-n", str(limit), "--context", "16", "--", query)
+        result = self.ask("--json", flag, *KNOWLEDGE_INTENTS.get(intent, ()), "-n", str(limit),
+                          "--context", "16", "--", query)
+        return {**self.document_reply(result["results"][0]), "stale": bool(result.get("warnings"))}
+
+    def troubleshoot(self, term, limit):
+        knowledge_query = self.sessions.ask.recoll_fields_in(term)
+        scope = "knowledge" if knowledge_query else "knowledge,sessions"
+        result = self.ask("--json", "--src", scope, "--troubleshoot", "-n", str(limit), "--context", "16", "--", term)
+        parts = {}
+        for item in result["results"]:
+            docs = item["source"] == "knowledge"
+            reply = self.document_reply if docs else self.session_reply
+            parts["docs" if docs else "sessions"] = (
+                {"error": "failed" if docs else "unreachable"} if item.get("error") else reply(item))
+        if knowledge_query:
+            parts["sessions"] = {"error": "knowledge_query"}
+        if part := parts.get("docs"):
+            part["stale"] = any(w.get("source") == "knowledge" for w in result.get("warning_details", []))
+        return {"parts": parts}
+
+    def document_reply(self, result):
+        if result.get("error"):
+            raise SearchError("failed")
         hits = {}
-        for hit in result["results"][0]["hits"]:
+        for hit in result["hits"]:
             target = self.documents.locate(hit["path"])
             if target is not None and str(target) not in hits:
-                hits[str(target)] = {**self.documents.describe(target), "title": hit["title"],
+                hits[str(target)] = {**self.documents.describe(target),
+                                     **{key: hit[key] for key in HIT_FIELDS if key in hit},
+                                     "title": hit.get("kbtitle") or hit["title"],
                                      "text": " … ".join(s["text"] for s in hit["snippets"])}
-        return self.reply(result, list(hits.values()))
+        return {"hits": list(hits.values()), **({"fallback": True} if result.get("fallback") else {})}
+
+    @staticmethod
+    def session_reply(result):
+        if result.get("error"):
+            raise SearchError("unreachable")
+        hits = []
+        seen = set()
+        for group in result.get("groups", []):
+            hit = group["representative"] if "representative" in group else result["hits"][group["hit_index"]]
+            if hit.get("title") not in HIDDEN_TITLES and hit["session"] not in seen:
+                hits.append({"id": hit["session"], "title": title_of(hit.get("title")), "text": hit["text"],
+                             "ts": hit["ts"], "project": hit["project"], "cli": hit["cli"]})
+                seen.add(hit["session"])
+        return {"hits": hits}
+
+    def knowledge_status(self):
+        result = self.ask("--json", "--knowledge", "--status")["results"][0]
+        if result.get("error"):
+            raise SearchError("failed")
+        status = {key: result.get(key) for key in STATUS_FIELDS}
+        status["repositories"] = [{key: row.get(key) for key in REPO_FIELDS}
+                                  for row in result.get("repositories", [])]
+        if refresh := result.get("index_refresh"):
+            status["index_refresh"] = {"status": refresh.get("status"), "at": refresh.get("at")}
+        return status
 
     @staticmethod
     def reply(result, hits):
@@ -305,6 +385,8 @@ class Handler(BaseHTTPRequestHandler):
         query = {k: v[0] for k, v in parse_qs(url.query).items()}
         try:
             result = self.api(url.path[len("/api/"):], query)
+        except UnsupportedSearch as error:
+            return self.send(400, {"error": str(error)})
         except SearchError as error:
             return self.send(502, {"error": str(error)})
         except Exception as error:
@@ -326,7 +408,9 @@ class Handler(BaseHTTPRequestHandler):
             term, since = clean_term(query.get("q", "")), query.get("since", "")
             if not term or (since and not re.fullmatch(r"\d{4}-\d\d-\d\d", since)):
                 return {"hits": []}
-            return search.search(query.get("src", ""), term, since, number("n", 30, 60))
+            return search.search(query.get("src", ""), term, since, number("n", 30, 60), query.get("intent", ""))
+        if name == "knowledge-status":
+            return search.knowledge_status()
         if name == "doc":
             return search.documents.read(query.get("path", ""))
         if name == "session":
