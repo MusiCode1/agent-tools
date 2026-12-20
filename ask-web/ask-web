@@ -302,10 +302,12 @@ class Search:
             if mapping:
                 if result.get("source") != "knowledge":
                     continue
-                description, verified = self.documents.indexed_hit(mapping, hit.get("document_proof", {}))
+                description, verified = self.documents.indexed_hit(
+                    mapping, hit.get("document_proof", {}), hit.get("source_anchor"))
                 if not verified:
                     if description is not None:
-                        hits.setdefault(description["path"], {**description, "title": description["name"], "text": ""})
+                        hits.setdefault(description["path"], {**description, "title": description["name"], "text": "",
+                                                             "source_anchor": None})
                     continue
             else:
                 target = self.documents.locate(hit["path"])
@@ -315,6 +317,12 @@ class Search:
                        **{key: hit[key] for key in HIT_FIELDS if key in hit},
                        "title": hit.get("kbtitle") or hit["title"],
                        "text": " … ".join(s["text"] for s in hit.get("snippets", ()))}
+                if result.get("source") == "knowledge":
+                    for key in ("match_provenance", "enrichment"):
+                        if key in hit:
+                            row[key] = hit[key]
+                    if "source_anchor" not in row:
+                        row["source_anchor"] = None
                 if any("provenance" in s for s in hit.get("snippets", ())):
                     row["snippets"] = [{"text": s["text"], "provenance": s.get("provenance")}
                                        for s in hit["snippets"]]
@@ -323,6 +331,9 @@ class Search:
                     row["explanation"] = explanation
                 hits[description["path"]] = row
                 if hit.get("language_expanded"):
+                    expansion_evidence.extend(match["form"] for match in
+                                              row.get("match_provenance", {}).get("matches", ())
+                                              if set(match["locations"]) - {"index_preview", "path"})
                     expansion_evidence.append(row["title"])
                     expansion_evidence.extend(s["text"] for s in row.get("snippets", ())
                                               if s["provenance"] == "indexed")
@@ -400,7 +411,8 @@ class Search:
     def cli(self, argv, sources):
         """Runs ask as the client asked, without a shell. ASK_SOURCES limits what this client can read."""
         env = {key: value for key, value in os.environ.items() if not key.startswith("ASK_")}
-        for key in ("ASK_REFRESH_STATE", "ASK_LANGUAGE_ALIASES"):
+        for key in ("ASK_REFRESH_STATE", "ASK_LANGUAGE_ALIASES", "ASK_FLEXIBLE_SEARCH",
+                    "ASK_DOCUMENT_PROOF_PREFIXES"):
             if value := os.environ.get(key):
                 env[key] = value
         if sources is not None:

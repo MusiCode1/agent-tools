@@ -123,6 +123,31 @@ function readerClassification() {
     lifecycle(h) === 'history' ? el('p', { className: 'hint' }, t.historical) : '');
 }
 
+const matchLocations = {
+  source_text: 'גוף המקור',
+  tags: 'תגיות מקור',
+  metadata: 'מטא־נתוני מקור',
+  path: 'נתיב',
+  index_preview: 'תצוגה מהאינדקס',
+};
+
+function matchDetails(hit) {
+  const { match_provenance: provenance, enrichment } = hit;
+  if (!provenance && !enrichment) return null;
+  const matches = provenance?.matches ?? [];
+  const keywords = enrichment?.matched_keywords ?? [];
+  const unconfirmed = provenance?.unconfirmed_terms ?? [];
+  return el('details', { className: 'match-details' },
+    el('summary', {}, 'מילות מפתח וסיבת ההתאמה'),
+    ...matches.map(({ term, form, kind, locations }) => el('div', {},
+      el('bdi', {}, term === form ? term : `${term} → ${form}`), ' · ',
+      kind === 'alias' ? 'כינוי · ' : kind === 'indexed_variant' ? 'חלופת כתיב · ' : '',
+      locations.map((key) => matchLocations[key]).filter(Boolean).join(' / '))),
+    keywords.length ? el('div', {}, 'מילות מפתח מהעשרה אוטומטית · ', trail(keywords)) : '',
+    unconfirmed.length ? el('div', {}, 'מונחים ללא התאמה מזוהה · ', trail(unconfirmed)) : '',
+    !matches.length && !keywords.length ? el('div', {}, 'לא זוהו מונחים לתצוגה') : '');
+}
+
 function hit(source, h, concise = false) {
   let open, title, meta, date, text;
   if (source === 'comms') {
@@ -161,14 +186,24 @@ function hit(source, h, concise = false) {
             ? el('span', { className: 'explanation-label' }, t.explanation.index_preview, ' · ') : '',
           snippet.text)))
       : el('span', { className: 'snippet', dir: direction(text) }, text);
+  const mode = h.match_provenance?.mode;
+  const matchLabel = mode === 'partial' ? 'התאמה חלקית' :
+    ['expanded', 'language'].includes(mode) ? 'התאמה בחיפוש מורחב' : '';
+  const reading = h.source_anchor ? `עוגן מאומת בשורה ${h.source_anchor.start_line}` : 'אין עוגן מאומת במקור';
   const node = el('a', { className: 'hit', href: address({ open }) },
     el('span', { className: 'row' }, el('bdi', { className: 'name' }, title),
       typeof date === 'string' ? el('time', {}, date) : date),
     el('span', { className: 'sub' }, trail(meta, source === 'docs' || source === 'diary' ? ' ‹ ' : ' · ')),
     source === 'docs' ? badges(h, concise) : '',
+    source === 'docs' ? el('span', { className: 'sub' },
+      [matchLabel, reading].filter(Boolean).join(' · ')) : '',
+    h.enrichment?.description ? el('span', { className: 'explanation' },
+      el('span', { className: 'explanation-label' }, 'תיאור מהעשרה אוטומטית · '),
+      el('bdi', { className: 'generated-description' }, h.enrichment.description)) : '',
     excerpt || '');
   node.dataset.open = open;
-  return node;
+  const details = source === 'docs' && matchDetails(h);
+  return details ? el('div', {}, node, details) : node;
 }
 
 function searchSources(s) {
@@ -188,7 +223,7 @@ function renderHits(body, source, result, regex, overview) {
   const concise = source === 'docs' && state().display === 'compact';
   body.replaceChildren();
   const { language } = result;
-  if (language?.status === 'expanded' && language.additions?.length) {
+  if (language?.status === 'expanded' && (language.flexible || language.additions?.length)) {
     body.append(el('p', { className: 'hint' }, t.expanded, ' ',
       ...language.additions.flatMap(({ term, alternatives }, index) => [
         index ? ' · ' : '', el('bdi', {}, term), ' → ', el('bdi', {}, alternatives.join(' / ')),
@@ -244,7 +279,9 @@ async function fill(bodies, s, regex, signal) {
         if (documentBody && documentTerms.length) {
           const hadMatch = documentBody.querySelector('mark');
           highlight(documentBody, matcher('', documentTerms));
-          if (!hadMatch) documentBody.querySelector('mark')?.scrollIntoView({ block: 'center' });
+          if (!hadMatch && !$('reader').querySelector('.source-anchor')) {
+            documentBody.querySelector('mark')?.scrollIntoView({ block: 'center' });
+          }
         }
       }
       const hitMatcher = source === 'docs' ? matcher(q, documentTerms) : regex;

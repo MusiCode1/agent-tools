@@ -124,7 +124,23 @@ class Documents:
     def signature(self, payload):
         return hmac.digest(self.key, b"ask-web indexed document v1\0" + payload, "sha256").hex()
 
-    def indexed_hit(self, mapping, proof):
+    @staticmethod
+    def verified_anchor(raw, anchor):
+        if not isinstance(anchor, dict):
+            return None
+        start, end, quote = (anchor.get(key) for key in ("start_line", "end_line", "text"))
+        if (type(start) is not int or type(end) is not int or not 1 <= start <= end <= start + 4
+                or not isinstance(quote, str) or not 0 < len(quote) <= 360):
+            return None
+        try:
+            lines = raw.decode("utf-8").split("\n")
+        except UnicodeDecodeError:
+            return None
+        if end <= len(lines) and quote == "\n".join(line.rstrip("\r") for line in lines[start - 1:end]):
+            return {"start_line": start, "end_line": end, "text": quote}
+        return None
+
+    def indexed_hit(self, mapping, proof, anchor=None):
         rid, repo, inner = mapping
         if inner is None:
             return None, False
@@ -133,8 +149,12 @@ class Documents:
         # If proof or the exact Git object is unavailable, the result must never open the latest file.
         revision, digest = proof.get("revision"), proof.get("sha256")
         if (proof.get("path") == str(target) and proof.get("repository") == rid
-                and self.verified_bytes(repo, inner, revision, digest) is not None):
-            payload = json.dumps([str(target), revision, digest], separators=(",", ":")).encode()
+                and (raw := self.verified_bytes(repo, inner, revision, digest)) is not None):
+            fields = [str(target), revision, digest]
+            if anchor := self.verified_anchor(raw, anchor):
+                row["source_anchor"] = {"start_line": anchor["start_line"], "end_line": anchor["end_line"]}
+                fields.append(row["source_anchor"])
+            payload = json.dumps(fields, separators=(",", ":"), ensure_ascii=False).encode()
             token = base64.urlsafe_b64encode(payload).decode()
             return {**row, "reader": INDEXED + token + "." + self.signature(payload)}, True
         return {**row, "reader": INDEXED + str(target)}, False
@@ -145,14 +165,17 @@ class Documents:
             payload = base64.b64decode(token, altchars=b"-_", validate=True)
             if not self.key or not hmac.compare_digest(self.signature(payload), signature):
                 raise ValueError
-            path, revision, digest = json.loads(payload)
+            path, revision, digest, *anchors = json.loads(payload)
             mapping = self.mapping(path)
             if mapping:
                 _, repo, inner = mapping
                 raw = self.verified_bytes(repo, inner, revision, digest)
                 if raw is not None:
-                    return self.format_document(Path(path), {"path": path, "name": Path(path).stem,
-                                                             "obsidian": ""}, raw)
+                    info = {"path": path, "name": Path(path).stem, "obsidian": ""}
+                    if anchors:
+                        # The signed range was checked against these exact bytes at issuance.
+                        info["source_anchor"] = anchors[0]
+                    return self.format_document(Path(path), info, raw)
         except (TypeError, ValueError):
             pass
         raise IndexedDocumentUnavailable

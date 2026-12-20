@@ -920,7 +920,60 @@ class RemoteAndSourcesTest(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("recollindex") and importlib.util.find_spec("recoll"),
                      "native Recoll and its Python bindings are required")
+class FlexibleSearchUnitTest(unittest.TestCase):
+    def test_only_plain_queries_get_a_relaxed_expression(self):
+        for query in ('"widget reset"', 'widget AND reset', 'widget OR reset',
+                      'widget -reset', 'dir:widget reset', 'widget error reset',
+                      'HTTP500 reset', 'reset widget-id', 'reset widget.py', '', 'widget'):
+            with self.subTest(query=query):
+                self.assertEqual(ask_mod.flexible_words(query, False, {}), [])
+        self.assertEqual(ask_mod.flexible_words("reset widget", False, {"original": True}), [])
+        self.assertEqual(ask_mod.flexible_words("reset widget", True, {}), [])
+        words = ask_mod.flexible_words("how can I reset מערכת", False, {})
+        self.assertEqual(ask_mod.flexible_query(words, [{"term": "מערכת", "alternatives": ["system"]}]),
+                         '(reset (מערכת OR "system"))')
+        self.assertEqual(ask_mod.flexible_query(["RAM", "reset", "widget"], []),
+                         "(RAM widget) OR (RAM reset)")
+
+    def test_provenance_fields_and_unique_source_line(self):
+        hit = {"path": "repo/readme.md", "tags": "label", "title": "Widget"}
+        evidence = ask_mod.match_evidence(hit, ["widget", "label", "איפוס"],
+                                          [{"term": "איפוס", "alternatives": ["reset"]}],
+                                          "A reset in the body.", ("reset",))
+        self.assertEqual([row["locations"] for row in evidence], [["metadata"], ["tags"], ["source_text"]])
+        self.assertEqual(ask_mod.source_anchor("ראשית\r\nA reset.\n", (8, 13)),
+                         {"start_line": 2, "end_line": 2, "text": "A reset."})
+        self.assertEqual(ask_mod.source_anchor("reset\n  reset", (6, 11)),
+                         {"start_line": 2, "end_line": 2, "text": "  reset"})
+        self.assertEqual(ask_mod.source_anchor("  reset\r\n  widget\n", (0, 12)),
+                         {"start_line": 1, "end_line": 2, "text": "  reset\n  widget"})
+
+
 class NativeKnowledgeTest(unittest.TestCase):
+    def test_gated_bilingual_fallback_keeps_full_matches_and_filter_scope(self):
+        def note(name, text, lifecycle="current"):
+            self.note(name, text, kind="guide", space="wiki", lifecycle=lifecycle)
+
+        note("original.md", "widget reset verified ברשת", lifecycle="current")
+        note("english.md", "widget reset verified network", lifecycle="current")
+        note("hebrew.md", "widget reset ברשת", lifecycle="current")
+        note("other.md", "widget reset ברשת", lifecycle="history")
+        note("distractor.md", "widget only", lifecycle="current")
+        self.index()
+        aliases = self.home / "aliases.json"
+        aliases.write_text(json.dumps([{"term": "ברשת", "context": ["widget"], "aliases": ["network"]}]))
+        self.env["ASK_LANGUAGE_ALIASES"] = str(aliases)
+        query = ["--lifecycle", "current", "-n", "5", "--", "widget reset verified ברשת"]
+        names = lambda reply: [Path(hit["path"]).name for hit in reply["results"][0]["hits"]]
+        self.assertEqual(names(self.ask(*query)), ["original.md", "english.md"])
+        self.env["ASK_FLEXIBLE_SEARCH"] = "1"
+        result = self.ask(*query)
+        self.assertEqual(names(result), ["original.md", "english.md", "hebrew.md"])
+        self.assertEqual([hit["match_provenance"]["mode"] for hit in result["results"][0]["hits"]],
+                         ["literal", "expanded", "partial"])
+        self.assertEqual(result["results"][0]["hits"][2]["match_provenance"]["unconfirmed_terms"], ["verified"])
+        self.assertEqual(names(self.ask("--original", *query)), ["original.md"])
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory(prefix="ask-native-test-")
         self.addCleanup(temp.cleanup)

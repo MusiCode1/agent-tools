@@ -60,12 +60,14 @@ time { color: var(--dim); font-size: 13px; white-space: nowrap; }
 .result-group h3 { font-size: 13px; color: var(--dim); margin: 10px 10px 0; }
 .result-group + .result-group { border-block-start: 1px solid var(--line); margin-block-start: 8px; }
 .hit { display: block; padding: 8px 10px; border-radius: var(--radius); color: inherit; text-decoration: none; }
+.match-details { margin: 0 10px 8px; color: var(--dim); font-size: 13px; overflow-wrap: anywhere; }
+.match-details summary { cursor: pointer; }
 .hit:hover { background: var(--hover); }
 .hit[aria-current] { background: var(--picked); }
 .hit .row { display: flex; gap: 10px; align-items: baseline; justify-content: space-between; }
 .hit .name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .hit .sub { display: block; font-size: 13px; color: var(--dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.hit .snippet { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; font-size: 14px; text-align: start; }
+.hit .snippet, .hit .generated-description { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; font-size: 14px; text-align: start; }
 .hit .explanation { display: flex; gap: .35em; min-width: 0; font-size: 14px; }
 .hit .explanation-label { flex: none; color: var(--dim); }
 .hit .explanation .snippet { min-width: 0; }

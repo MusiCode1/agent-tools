@@ -97,6 +97,18 @@ function toFirstMark(pane) {
   pane.querySelector('mark')?.scrollIntoView({ block: 'center' });
 }
 
+function anchoredSource(doc) {
+  const { start_line: start, end_line: end } = doc.source_anchor;
+  const lines = doc.text.split('\n');
+  const before = lines.slice(0, start - 1).join('\n');
+  const selected = lines.slice(start - 1, end).join('\n');
+  const after = lines.slice(end).join('\n');
+  const anchor = el('mark', { className: 'source-anchor' }, selected);
+  const source = el('pre', { className: 'source', dir: direction(doc.text) },
+    start > 1 ? before + '\n' : '', anchor, end < lines.length ? '\n' + after : '');
+  return { anchor, source };
+}
+
 export function showDoc(pane, doc, regex, { onDoc, onSearch }) {
   const front = /^---\r?\n([\s\S]*?)\r?\n---\r?\n/.exec(doc.text);
   const name = front && /^title:\s*["']?(.+?)["']?\s*$/m.exec(front[1])?.[1];
@@ -109,8 +121,17 @@ export function showDoc(pane, doc, regex, { onDoc, onSearch }) {
   pane.append(
     heading((doc.kind === 'markdown' && (firstHeading || name)) || doc.name, el('bdi', { className: 'path' }, doc.path),
       ...(doc.obsidian ? [el('a', { className: 'button', href: doc.obsidian }, t.obsidian)] : [])),
-    doc.cut ? el('p', { className: 'hint' }, t.cut) : '',
-    body);
+    doc.cut ? el('p', { className: 'hint' }, t.cut) : '');
+  let anchor;
+  if (doc.source_anchor) {
+    const source = anchoredSource(doc);
+    anchor = source.anchor;
+    pane.append(el('p', { className: 'hint' }, `עוגן מאומת בשורה ${doc.source_anchor.start_line}`),
+      doc.kind === 'markdown' ? el('details', {}, el('summary', {}, 'תצוגת מסמך מעוצבת'), body) : '',
+      source.source);
+  } else {
+    pane.append(body);
+  }
   body.addEventListener('click', (event) => {
     const href = event.target.closest('a[href]')?.getAttribute('href');
     if (!href || /^https?:|^mailto:|^obsidian:/i.test(href)) return;
@@ -122,7 +143,8 @@ export function showDoc(pane, doc, regex, { onDoc, onSearch }) {
     }
   });
   highlight(body, regex);
-  toFirstMark(body);
+  if (anchor) anchor.scrollIntoView({ block: 'center' });
+  else toFirstMark(body);
   return body;
 }
 

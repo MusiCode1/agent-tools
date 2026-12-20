@@ -842,7 +842,7 @@ def indexed_variants(db, word):
                   key=lambda candidate: (len(candidate), candidate))
 
 
-def expand_language(db, words):
+def expand_language(db, words, *, explain=False):
     folded = {word.casefold() for word in words}
     aliases = language_aliases()
     clauses, additions = [], []
@@ -857,9 +857,109 @@ def expand_language(db, words):
         clauses.append("(" + " OR ".join([word, *(f'"{value}"' for value in variants)]) + ")"
                        if variants else word)
         if variants:
-            additions.append({"term": word, "alternatives": variants})
+            row = {"term": word, "alternatives": variants}
+            if explain:
+                row["aliases"] = [value for value in variants if value in scoped]
+            additions.append(row)
             room -= len(variants)
     return " ".join(clauses), additions
+
+
+FLEXIBLE_FRAMING = frozenset(
+    "a an the of about how what where when why is are do does did can could should i we to for in "
+    "with and please find show me information search על איך כיצד מה זה איפה מתי למה האם מידע חיפוש "
+    "אחר אפשר צריך של את עם אני לי יש".split())
+FLEXIBLE_ERROR_WORDS = frozenset(
+    "error exception traceback fatal panic failed failure timeout errno warning stack trace "
+    "שגיאה שגיאת נכשל כשל תקלה תסמין".split())
+
+
+def flexible_words(term, stem, options):
+    words = language_words(term, stem, options)
+    # Technical literals stay on the current query path, including explicitly
+    # quoted/fielded expressions, error prose and code-shaped tokens.
+    if (len(words) < 2 or recoll_fields_in(term) or options.get("status")
+            or any(word.casefold() in FLEXIBLE_ERROR_WORDS
+                   or len(word) < 2 and word.casefold() not in FLEXIBLE_FRAMING
+                   or any(char.isdigit() for char in word) or "-" in word or "־" in word
+                   for word in words)):
+        return []
+    return words
+
+
+def flexible_query(words, additions):
+    """One bounded union of near-full conjunctions, with aliases in each clause."""
+    by_word = {row["term"]: row["alternatives"] for row in additions}
+    terms = list(dict.fromkeys(word.casefold() for word in words))
+    clauses = ["(" + " OR ".join([word, *(f'"{form}"' for form in by_word[word])]) + ")"
+               if word in by_word else word for word in words]
+    content = [index for index, word in enumerate(words) if word.casefold() not in FLEXIBLE_FRAMING]
+    if len(terms) != len(words) or len(content) < 2:
+        return None
+    if len(content) < len(words):
+        # Remove framing as a unit. A framed retry keeps every content term.
+        attempts = [content]
+    else:
+        if len(content) < 3:
+            return None
+        # Identifiers that look like acronyms or have internal capitals are mandatory.
+        optional = [i for i in content if words[i].islower() or
+                    re.fullmatch(rf"[{HEB}]+", words[i])]
+        attempts = [[i for i in content if i != omitted] for omitted in optional]
+    if not attempts:
+        return None
+    return " OR ".join("(" + " ".join(clauses[i] for i in attempt) + ")" for attempt in attempts)
+
+
+def match_evidence(hit, words, additions, body="", preview=()):
+    """Describe witnessed lexical forms and their field, without guessing a match cause."""
+    by_word = {row["term"]: row for row in additions}
+    fields = {
+        "source_text": (body,),
+        "tags": (hit.get("tags"),),
+        "metadata": tuple(hit.get(key) for key in
+                          ("title", "kbtitle", "kbdescription", "rbdesc", "entities")),
+        "path": (Path(hit["path"]).name,),
+        "index_preview": preview,
+    }
+    evidence = []
+    for term in words:
+        alternatives = by_word.get(term, {})
+        for form in dict.fromkeys((term, *alternatives.get("alternatives", ()))):
+            pattern = part_re([form])
+            # A preview can only attest preview text. Do not duplicate verified body evidence.
+            locations = []
+            for name, values in fields.items():
+                if name == "index_preview" and "source_text" in locations:
+                    continue
+                if any(value and pattern.search(value) for value in values):
+                    locations.append(name)
+            if locations:
+                kind = ("query_term" if term == form else "alternative" if "aliases" not in alternatives
+                        else "alias" if form in alternatives["aliases"] else "indexed_variant")
+                evidence.append({"term": term, "form": form, "kind": kind, "locations": locations})
+    return evidence
+
+
+def merge_knowledge_candidates(primary, additional, limit):
+    """Append already-authorized indexed hits in rank order, preserving earlier tiers.
+
+    Sidecar adapters must resolve candidates through the active index and verify
+    their identity, revision and digest before calling this helper. The adapter
+    may attach `enrichment` metadata to a hit. It must leave its snippets intact.
+    """
+    seen = set()
+    merged = []
+    for hit in (*primary, *additional):
+        identity = hit["path"], hit.get("ipath", "")
+        if identity in seen:
+            continue
+        if len(merged) == limit:
+            break
+        merged.append(hit)
+        seen.add(identity)
+        seen.update((path, "") for path in hit.get("copies", ()))
+    return merged
 
 
 def _knowledge_identity(doc):
@@ -982,7 +1082,7 @@ def byte_excerpt(text, available, anchor):
             (mark if right < len(encoded) else b"")).decode("utf-8", errors="ignore")
 
 
-def indexed_excerpt(text, patterns, preferred, native, ctx):
+def indexed_excerpt(text, patterns, preferred, native, ctx, *, source_position=None):
     flat = " ".join(text[:INDEXED_TEXT_LIMIT].split())
     matches = [match for pattern in patterns if (match := pattern.search(flat))]
     if not matches:
@@ -996,6 +1096,8 @@ def indexed_excerpt(text, patterns, preferred, native, ctx):
         not any(pattern.search(hint) and pattern.fullmatch(match[0]) for pattern in patterns),
         match.start())).span()
     start, end = span
+    if source_position is not None:
+        source_position.extend(span)
     while start and flat[start - 1] == "-":
         start -= 1
     before = flat[:start].rsplit(" ", ctx + 1)
@@ -1030,7 +1132,32 @@ def document_proof(doc, text, revisions):
     return None
 
 
-def display_knowledge_snippets(db, expr, stem, rows, patterns, preferred, ctx, proof_revisions):
+def source_anchor(text, position):
+    """Map the displayed match in whitespace-normalized text to exact source lines."""
+    start, end = position
+    flat_offset = 0
+    raw_start = None
+    for token in re.finditer(r"\S+", text[:INDEXED_TEXT_LIMIT]):
+        flat_end = flat_offset + len(token[0])
+        if raw_start is None and flat_offset <= start < flat_end:
+            raw_start = token.start() + start - flat_offset
+        if raw_start is not None and flat_offset < end <= flat_end:
+            raw_end = token.start() + end - flat_offset
+            first = text.rfind("\n", 0, raw_start) + 1
+            last = text.find("\n", raw_end)
+            quote = text[first:last if last >= 0 else len(text)].rstrip("\r")
+            start_line = text.count("\n", 0, first) + 1
+            end_line = start_line + quote.count("\n")
+            if quote and len(quote) <= 360 and end_line - start_line <= 4:
+                return {"start_line": start_line, "end_line": end_line,
+                        "text": "\n".join(line.rstrip("\r") for line in quote.split("\n"))}
+            return None
+        flat_offset = flat_end + 1
+    return None
+
+
+def display_knowledge_snippets(db, expr, stem, rows, patterns, preferred, ctx, proof_revisions,
+                               match_words=(), additions=(), match_mode="literal"):
     """Fetch text for selected rows by position, never by opening their paths."""
     text_query = db.query()
     try:
@@ -1043,6 +1170,11 @@ def display_knowledge_snippets(db, expr, stem, rows, patterns, preferred, ctx, p
         excerpt_requested = index < INDEXED_TEXT_RESULTS and patterns
         proof_requested = any(Path(_knowledge_identity(doc)[0]).is_relative_to(prefix)
                               for prefix in proof_revisions)
+        if match_words:
+            if match_mode in {"expanded", "partial"} and additions:
+                hit["language_expanded"] = True
+            hit["match_provenance"] = {"mode": match_mode, "matches": match_evidence(
+                hit, match_words, additions, preview=tuple(s["text"] for s in fallback))}
         if text_query is None or not (excerpt_requested or proof_requested):
             continue
         try:
@@ -1052,8 +1184,17 @@ def display_knowledge_snippets(db, expr, stem, rows, patterns, preferred, ctx, p
                 text = stored.get("text") or ""
                 if proof_requested and (proof := document_proof(stored, text, proof_revisions)):
                     hit["document_proof"] = proof
-                if excerpt_requested and (excerpt := indexed_excerpt(text, patterns, preferred, fallback, ctx)):
+                if match_words and excerpt_requested:
+                    hit["match_provenance"]["matches"] = match_evidence(
+                        hit, match_words, additions, text[:INDEXED_TEXT_LIMIT],
+                        tuple(s["text"] for s in fallback))
+                source_position = [] if "document_proof" in hit else None
+                if (excerpt_requested or source_position is not None and patterns) and (
+                        excerpt := indexed_excerpt(text, patterns, preferred, fallback, ctx,
+                                                   source_position=source_position)):
                     hit["snippets"] = [excerpt]
+                    if source_position and (anchor := source_anchor(text, source_position)):
+                        hit["source_anchor"] = anchor
         except (AttributeError, RuntimeError, TypeError, ValueError):
             continue
 
@@ -1088,7 +1229,9 @@ def search_recoll(confdir, term, limit, ctx, label, stem=False, options=None, *,
                 break
         return {"source": label, "total": total, "hits": hits, "scanned": scanned}
     options = options or {}
-    baseline = search_knowledge(db, q, confdir, term, limit, ctx, stem, options, indexed_display=True)
+    flex = (flexible_words(term, stem, options) if os.getenv("ASK_FLEXIBLE_SEARCH") == "1" else [])
+    baseline = search_knowledge(db, q, confdir, term, limit, ctx, stem, options,
+                                indexed_display=True, match_words=flex)
     words = language_words(term, stem, options)
     if (not words or options.get("status") or baseline.get("error")
             or baseline["shown"] >= limit):
@@ -1096,12 +1239,15 @@ def search_recoll(confdir, term, limit, ctx, label, stem=False, options=None, *,
     if checkpoint is not None:
         checkpoint(baseline)
     try:
-        expanded, additions = expand_language(db, words)
+        expanded, additions = expand_language(db, words, explain=bool(flex))
+        if flex:
+            return flexible_search(db, confdir, term, limit, ctx, stem, options,
+                                   baseline, flex, expanded, additions)
         if not additions:
             return baseline
         extra = search_knowledge(
             db, db.query(), confdir, term, limit - baseline["shown"], ctx, stem, options,
-            indexed_display=True, expanded=(expanded, additions),
+            indexed_display=True, expanded=(expanded, additions), match_words=words, match_mode="language",
             exclude_paths={path for hit in baseline["hits"] for path in [hit["path"], *hit.get("copies", [])]})
         if extra.get("error"):
             return language_partial(baseline, extra["error_code"])
@@ -1122,13 +1268,70 @@ def search_recoll(confdir, term, limit, ctx, label, stem=False, options=None, *,
                          "scanned": extra["scanned"], "scan_capped": extra["scan_capped"]}}
 
 
+def flexible_search(db, confdir, term, limit, ctx, stem, options, baseline, words, expanded, additions):
+    """Rank bilingual candidates together within each tier, then fill open slots."""
+    hits = baseline["hits"]
+    attempts = []
+
+    def collect(expression, mode):
+        result = search_knowledge(
+            db, db.query(), confdir, term, min(5, limit - len(hits)) if mode == "partial" else limit - len(hits),
+            ctx, stem, options,
+            indexed_display=True, expanded=(expression, additions), match_words=words,
+            match_mode=mode,
+            exclude_paths={path for hit in hits for path in (hit["path"], *hit.get("copies", ()))})
+        if not result.get("error"):
+            attempts.append(result)
+        return result
+
+    if additions:
+        extra = collect(expanded, "expanded")
+        if extra.get("error"):
+            return language_partial(baseline, extra["error_code"])
+        hits = merge_knowledge_candidates(hits, extra["hits"], limit)
+
+    # A full-result scan that could have missed eligible rows does not justify relaxation.
+    if (len(hits) < min(3, limit) and not baseline["scan_capped"]
+            and not any(attempt["scan_capped"] for attempt in attempts)
+            and (retry := flexible_query(words, additions))):
+        extra = collect(retry, "partial")
+        if extra.get("error"):
+            return language_partial(baseline, extra["error_code"])
+        hits = merge_knowledge_candidates(hits, extra["hits"], limit)
+    if not attempts:
+        return baseline
+
+    visible = {(match["term"], match["form"]) for hit in hits
+               if hit.get("match_provenance", {}).get("mode") != "literal"
+               for match in hit.get("match_provenance", {}).get("matches", ())
+               if set(match["locations"]) - {"index_preview", "path"}}
+    shown_forms = [{"term": row["term"], "alternatives": [form for form in row["alternatives"]
+                    if (row["term"], form) in visible]} for row in additions]
+    groups = [{"group": key, "shown": sum(hit["group"] == key for hit in hits)}
+              for key in KNOWLEDGE_GROUPS if any(hit["group"] == key for hit in hits)]
+    result = {**baseline, "hits": hits, "groups": groups, "shown": len(hits),
+              "truncated": baseline["truncated"] or any(a["truncated"] for a in attempts),
+              "total": max(baseline["total"], len(hits), *(a["total"] for a in attempts)),
+              "language": {"status": "expanded", "flexible": True,
+                           "additions": [row for row in shown_forms if row["alternatives"]],
+                           "scanned": sum(a["scanned"] for a in attempts),
+                           "scan_capped": any(a["scan_capped"] for a in attempts)}}
+    if options.get("intent") == "howto":
+        if any(hit["group"] == "runbooks" for hit in hits):
+            result.pop("fallback", None)
+        elif hits:
+            result["fallback"] = "guides_or_entities"
+    return result
+
+
 def language_partial(baseline, code):
     return {**baseline, "language": {"status": "partial", "error_code": code}}
 
 
 def search_knowledge(db, q, confdir, term, limit, ctx, stem, options, *,
                      experimental_ranking=False, ranking_trace=None,
-                     indexed_display=False, expanded=None, exclude_paths=()):
+                     indexed_display=False, expanded=None, exclude_paths=(), include_paths=None,
+                     match_words=(), match_mode="literal"):
     """Run both rankings over one scan for the private evaluation harness.
 
     The caller supplies an isolated Recoll database. These keyword arguments
@@ -1137,6 +1340,11 @@ def search_knowledge(db, q, confdir, term, limit, ctx, stem, options, *,
     before deduplication (eligible), after deduplication (candidates), and in
     each final top-limit order (baseline and experimental). The trace stays
     outside the returned result. Exact queries always use the existing order.
+
+    A sidecar adapter may supply a bounded set of absolute indexed paths as
+    include_paths with its native candidate expression. Native and Python
+    scope checks still apply; always validate the returned document_proof
+    against that sidecar row before attaching metadata or appending candidates.
     """
     filters, intent = options.get("filters", {}), options.get("intent")
     required = {*filters, *(field for field, _, _ in recoll_fields_in(term)
@@ -1185,7 +1393,7 @@ def search_knowledge(db, q, confdir, term, limit, ctx, stem, options, *,
         path = recoll_path(doc.get("url") or "")
         if ranking_trace is not None:
             ranking_trace["scanned"].append((path, doc.get("ipath") or ""))
-        if not path:
+        if not path or include_paths is not None and (path not in include_paths or doc.get("ipath")):
             continue
         hit = knowledge_hit(doc, path)
         if health["metadata"] == "error" and hit["group"] == "runbooks":
@@ -1196,6 +1404,8 @@ def search_knowledge(db, q, confdir, term, limit, ctx, stem, options, *,
             continue
         # An internal document in a container has its own identity within that path.
         identity = path, doc.get("ipath") or ""
+        if identity[1]:
+            hit["ipath"] = identity[1]
         if ranking_trace is not None:
             ranking_trace["eligible"].append(identity)
         if identity in seen:
@@ -1230,12 +1440,28 @@ def search_knowledge(db, q, confdir, term, limit, ctx, stem, options, *,
     display_snippets = {}
 
     def snippets_for_display(doc):
-        if ranking_trace is None:
+        if ranking_trace is None and not (match_words and expanded):
             return recoll_snippets(q, doc, ctx)
         identity = _knowledge_identity(doc)
         if identity not in display_snippets:
             display_snippets[identity] = recoll_snippets(q, doc, ctx)
         return display_snippets[identity]
+
+    if match_mode in {"expanded", "partial"} and match_words and expanded:
+        def rank(candidate):
+            hit, doc = candidate
+            preview = tuple(s["text"] for s in snippets_for_display(doc))
+            evidence = match_evidence(hit, match_words, expanded[1], preview=preview)
+            weighted = {word: 0 for word in match_words if word.casefold() not in FLEXIBLE_FRAMING}
+            for match in evidence:
+                word = match["term"]
+                if word in weighted:
+                    weight = 3 if "index_preview" in match["locations"] else 2
+                    weighted[word] = max(weighted[word], weight)
+            return (-sum(bool(weight) for weight in weighted.values()), -sum(weighted.values()),
+                    -_knowledge_authority(hit, intent), _knowledge_identity(doc))
+
+        selected = sorted(candidates, key=rank)[:limit]
 
     def snippet_phrase(snippets):
         return lexical_match(regs, phrase, tuple(snippet["text"] for snippet in snippets))[0]
@@ -1250,13 +1476,24 @@ def search_knowledge(db, q, confdir, term, limit, ctx, stem, options, *,
         if indexed_display:
             display_rows.append((hit, doc, positions[_knowledge_identity(doc)]))
         group_counts[hit["group"]] += 1
-    if intent == "troubleshoot" and phrase and not use_experimental:
+    if intent == "troubleshoot" and phrase and not use_experimental and match_mode not in {"expanded", "partial"}:
         hits.sort(key=lambda hit: snippet_phrase(hit["snippets"]), reverse=True)
     if display_rows:
         patterns = excerpt_patterns(term)
         preferred = [part_re([form]) for row in expanded[1] for form in row["alternatives"]] if expanded else []
         display_knowledge_snippets(db, expr, stem, display_rows, preferred + patterns, preferred, ctx,
-                                   options.get("document_proof_revisions", {}))
+                                   options.get("document_proof_revisions", {}), match_words,
+                                   expanded[1] if expanded else (), match_mode)
+    if match_mode == "partial":
+        for hit in hits:
+            provenance = hit.get("match_provenance")
+            if provenance is None:
+                continue
+            witnessed = {match["term"] for match in provenance["matches"]}
+            unconfirmed = [word for word in match_words if word not in witnessed
+                           and word.casefold() not in FLEXIBLE_FRAMING]
+            if unconfirmed:
+                provenance["unconfirmed_terms"] = unconfirmed
     if ranking_trace is not None:
         if intent == "troubleshoot" and phrase:
             baseline = sorted(baseline, key=lambda row: snippet_phrase(snippets_for_display(row[1])),
@@ -1288,9 +1525,12 @@ def recoll_worker():
     try:
         if source == "knowledge":
             with knowledge_generation() as (confdir, state_dir):
-                if state_dir and options and options.get("document_proof_prefix"):
-                    options["document_proof_revisions"] = document_proof_revisions(
-                        confdir, options["document_proof_prefix"])
+                if state_dir and options:
+                    defaults = os.getenv("ASK_DOCUMENT_PROOF_PREFIXES", "").split(os.pathsep)
+                    prefixes = [*options.get("document_proof_prefix", []),
+                                *(path for path in defaults if os.path.isabs(path))]
+                    if prefixes and not options.get("status"):
+                        options["document_proof_revisions"] = document_proof_revisions(confdir, prefixes)
                 result = search_recoll(confdir, term, limit, ctx, source, stem, options,
                                        checkpoint=lambda baseline: print(json.dumps(baseline), flush=True))
                 if state_dir and options and options.get("status") and result.get("source") == "knowledge":
@@ -2301,6 +2541,41 @@ def knowledge_explanation(hit, intent=None):
 EXPLANATION_LABELS = {"description": "תיאור", "match": "קטע התאמה", "index_preview": "תצוגה מהאינדקס"}
 
 
+MATCH_LOCATION_LABELS = {"source_text": "גוף המקור", "tags": "תגיות מקור",
+                         "metadata": "מטא־נתוני מקור", "path": "נתיב", "index_preview": "תצוגה מהאינדקס"}
+
+
+def knowledge_result_notes(hit, *, compact=False):
+    provenance = hit.get("match_provenance") or {}
+    mode = provenance.get("mode")
+    evidence = provenance.get("matches", ())
+    if mode == "partial":
+        yield "התאמה חלקית"
+    elif mode in {"expanded", "language"}:
+        yield "התאמה בחיפוש מורחב"
+    if evidence:
+        if compact:
+            yield "מונחים שנמצאו · " + " / ".join(dict.fromkeys(match["form"] for match in evidence))
+        else:
+            for match in evidence:
+                forms = match["form"] if match["form"] == match["term"] else f'{match["term"]} → {match["form"]}'
+                kind = {"alias": "כינוי", "indexed_variant": "חלופת כתיב"}.get(match.get("kind"))
+                yield " · ".join(filter(None, (forms, kind, " / ".join(
+                    MATCH_LOCATION_LABELS[key] for key in match["locations"] if key in MATCH_LOCATION_LABELS))))
+    if not compact and (unconfirmed := provenance.get("unconfirmed_terms")):
+        yield "מונחים ללא התאמה מזוהה · " + " / ".join(unconfirmed)
+    if enrichment := hit.get("enrichment"):
+        if description := enrichment.get("description"):
+            yield "תיאור מהעשרה אוטומטית · " + clip_excerpt(" ".join(description.split()), 180)
+        if keywords := enrichment.get("matched_keywords"):
+            yield "מילות מפתח מהעשרה אוטומטית · " + " / ".join(keywords)
+    if anchor := hit.get("source_anchor"):
+        revision = hit["document_proof"]["revision"]
+        yield f'עוגן במקור המאונדקס · שורות {anchor["start_line"]}–{anchor["end_line"]} · {revision}'
+    else:
+        yield "אין עוגן מאומת במקור"
+
+
 def visible_hits(result, all_matches):
     hits = result["hits"]
     if result["source"] == "sessions" and not all_matches:
@@ -2319,14 +2594,16 @@ def compact_extras(results, intent, ctx, all_matches):
             anchor = None
             if source == "knowledge":
                 explanation = knowledge_explanation(row, intent)
-                if explanation is None:
-                    continue
-                label = EXPLANATION_LABELS[explanation["kind"]]
-                prefix += f"{label}: "
-                text = explanation["text"]
-                if explanation["kind"] == "match":
-                    anchor = next((s["text"][s["match"][0]:s["match"][1]]
-                                   for s in row.get("snippets", ()) if s.get("match")), None)
+                notes = " · ".join(knowledge_result_notes(row, compact=True))
+                if explanation:
+                    label = EXPLANATION_LABELS[explanation["kind"]]
+                    prefix += f"{label}: "
+                    text = f'{explanation["text"]} · {notes}'
+                    if explanation["kind"] == "match":
+                        anchor = next((s["text"][s["match"][0]:s["match"][1]]
+                                       for s in row.get("snippets", ()) if s.get("match")), None)
+                else:
+                    text = notes
             elif source in {"sessions", "comms"}:
                 text = row["text"][:max(240, ctx * 18) if source == "sessions" else 240]
             else:
@@ -2443,6 +2720,9 @@ def render(term, results, used, ctx, jsonout, warnings=(), status="ok", diagnost
                 path = h["path"]
                 print(f"  {title + ' · ' if title and title != Path(path).name else ''}{path}"
                       + (f"   [{tags}]" if tags else "") + dup)
+                if r["source"] == "knowledge" and compact_lines is None:
+                    for note in knowledge_result_notes(h):
+                        print(f"     {note}")
                 if compact_lines is not None:
                     if line := compact_lines.get(id(h)):
                         print(line)

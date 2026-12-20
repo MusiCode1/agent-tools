@@ -80,6 +80,28 @@ class IndexedDocumentsTest(unittest.TestCase):
         (self.repo / DOCS[0]).unlink()
         self.assertEqual(self.search.read_document(rows[0]["reader"])["text"].encode(), self.raw[DOCS[0]])
 
+    def test_anchor_is_validated_against_the_signed_version(self):
+        hit = self.hit(DOCS[0])
+        hit["source_anchor"] = {"start_line": 3, "end_line": 3, "text": "proofneedle   & text"}
+        hit["match_provenance"] = {"mode": "partial", "matches": []}
+        hit["enrichment"] = {"description": "Generated metadata", "matched_keywords": ["additional"]}
+        row, = self.rows(hit)
+        self.assertEqual(row["source_anchor"], {"start_line": 3, "end_line": 3})
+        self.assertEqual(row["enrichment"], hit["enrichment"])
+        self.assertEqual(row["match_provenance"], hit["match_provenance"])
+        self.assertNotIn("Generated metadata", row["text"])
+        (self.repo / DOCS[0]).write_text("new unindexed content")
+        self.commit("changed")
+        read = self.search.read_document(row["reader"])
+        self.assertEqual(read["source_anchor"], row["source_anchor"])
+        self.assertEqual(read["text"].encode(), self.raw[DOCS[0]])
+
+        hit["source_anchor"]["text"] = "Generated metadata"
+        bad, = self.rows(hit)
+        self.assertIsNone(bad["source_anchor"])
+        self.assertNotIn("source_anchor", self.search.read_document(bad["reader"]))
+        self.assertEqual(self.search.read_document(bad["reader"])["text"].encode(), self.raw[DOCS[0]])
+
     def test_missing_stale_and_conflicting_proof_fails_closed(self):
         unrelated = self.hit(DOCS[0])
         unrelated.pop("document_proof")
@@ -164,6 +186,8 @@ class IndexedDocumentsTest(unittest.TestCase):
             target = str(self.origin / DOCS[0])
             self.assertEqual(set(lookup), {str(self.origin / doc) for doc in DOCS})
             previous = lookup[target]
+            anchor = self.search.read_document(previous)["source_anchor"]
+            self.assertEqual(anchor, {"start_line": 3, "end_line": 3})
             self.assertEqual(self.search.read_document(target)["text"].encode(), self.raw[DOCS[0]])
 
             changed = b"# New generation\n\nproofneedle in second version\n"
