@@ -1241,11 +1241,12 @@ def display_enrichment_match(hit, text, hint):
     from enrichment import complementary_matches, normalized
 
     words = hint["words"]
-    evidence = [match for match in match_evidence(hit, words, (), text)
-                if set(match["locations"]) & {"path", "source_text"}]
-    source_terms = {match["term"].casefold() for match in evidence}
-    if any(recovery_identifier(word) and word.casefold() not in source_terms for word in words):
+    evidence = match_evidence(hit, words, (), text)
+    identifiers = {match["term"].casefold() for match in evidence
+                   if set(match["locations"]) & {"path", "source_text"}}
+    if any(recovery_identifier(word) and word.casefold() not in identifiers for word in words):
         return
+    source_terms = {match["term"].casefold() for match in evidence}
     matches = complementary_matches(hint, words, source_terms)
     if not matches:
         return
@@ -1353,7 +1354,7 @@ def lexical_knowledge(db, q, confdir, term, limit, ctx, stem, options, checkpoin
         expanded, additions = expand_language(db, alias_words, explain=bool(flex))
         if flex:
             return flexible_search(db, confdir, term, limit, ctx, stem, options,
-                                   baseline, flex, expanded, additions, telemetry)
+                                   baseline, flex, expanded, additions, telemetry, checkpoint)
         if not additions:
             return baseline
         extra = search_knowledge(
@@ -1381,7 +1382,8 @@ def lexical_knowledge(db, q, confdir, term, limit, ctx, stem, options, checkpoin
                          "scanned": extra["scanned"], "scan_capped": extra["scan_capped"]}}
 
 
-def flexible_search(db, confdir, term, limit, ctx, stem, options, baseline, words, expanded, additions, telemetry):
+def flexible_search(db, confdir, term, limit, ctx, stem, options, baseline, words, expanded, additions,
+                    telemetry, checkpoint=None):
     """Rank bilingual candidates together within each tier, then fill open slots."""
     hits = baseline["hits"]
     attempts = []
@@ -1410,8 +1412,12 @@ def flexible_search(db, confdir, term, limit, ctx, stem, options, baseline, word
     retry = None if capped or enough else flexible_query(words, additions)
     before_retry = hits
     if retry:
+        if telemetry is not None and checkpoint is not None:
+            search_stage(telemetry, "partial_retry", "timeout", attempted=True)
+            checkpoint({**baseline, "search_telemetry": telemetry})
         extra = collect(retry, "partial")
         if extra.get("error"):
+            search_stage(telemetry, "partial_retry", "search_error", attempted=True)
             search_stage(telemetry, "flexible", "search_error", attempted=True)
             return language_partial(baseline, extra["error_code"])
         hits = merge_knowledge_candidates(hits, extra["hits"], limit)
@@ -1518,24 +1524,46 @@ def enrichment_candidates(db, confdir, term, ctx, stem, options, hints, projects
     return candidates
 
 
+def promote_enriched_partial(hit, candidate):
+    """Keep witnessed lexical matches and credit only remaining generated terms."""
+    existing = hit["match_provenance"]["matches"]
+    witnessed = {match["term"].casefold() for match in existing}
+    enrichment = candidate["enrichment"]
+    matches = [{**entry, "terms": [term for term in entry["terms"] if term not in witnessed]}
+               for entry in enrichment["matches"] if set(entry["terms"]) - witnessed]
+    if not matches:
+        return None
+    keywords = [entry["value"] for entry in matches if entry["field"] in {"keywords_he", "keywords_en"}]
+    promoted = {**hit, "document_proof": candidate["document_proof"],
+                "match_provenance": {"mode": "enrichment", "matches": existing + [
+                    match for match in candidate["match_provenance"]["matches"] if match not in existing]},
+                "enrichment": {**enrichment, "matches": matches, "matched_keywords": keywords}}
+    if not hit.get("source_anchor") and matches == enrichment["matches"] and candidate.get("source_anchor"):
+        promoted.update(source_anchor=candidate["source_anchor"], snippets=candidate["snippets"])
+    return promoted
+
+
 def merge_enrichment(result, candidates, limit):
     complete = []
     partial = []
     existing = set()
+    candidates = candidates.copy()
     for hit in result["hits"]:
         identity = hit["path"], hit.get("ipath", "")
         existing.add(identity)
         existing.update((path, "") for path in hit.get("copies", ()))
+        hint = candidates.get(identity)
         if hit.get("match_provenance", {}).get("mode") == "partial":
-            if identity not in candidates:
+            if not hint or not (promoted := promote_enriched_partial(hit, hint)):
                 partial.append(hit)
             else:
-                # A verified complementary match supplies the terms the retry omitted.
+                candidates[identity] = promoted
                 existing.remove(identity)
             continue
-        if hint := candidates.get(identity):
-            opened = {key: hint[key] for key in ("document_proof", "source_anchor") if key in hint}
-            hit = {**opened, **hit, "enrichment": hint["enrichment"]}
+        if hint:
+            metadata = hint["enrichment"]
+            hit = {"document_proof": hint["document_proof"], **hit, "enrichment": {
+                key: metadata[key] for key in ("description", "keywords")}}
         complete.append(hit)
     discoveries = [hit for identity, hit in candidates.items() if identity not in existing]
     hits = merge_knowledge_candidates(complete, [*discoveries, *partial], limit)

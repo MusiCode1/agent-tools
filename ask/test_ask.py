@@ -13,6 +13,7 @@ import tempfile
 import textwrap
 import time
 import unittest
+from unittest.mock import patch
 
 
 ASK = Path(__file__).with_name('ask')
@@ -956,6 +957,55 @@ class FlexibleSearchUnitTest(unittest.TestCase):
                          {"start_line": 2, "end_line": 2, "text": "  reset"})
         self.assertEqual(ask_mod.source_anchor("  reset\r\n  widget\n", (0, 12)),
                          {"start_line": 1, "end_line": 2, "text": "  reset\n  widget"})
+
+
+    def test_enrichment_credits_only_new_terms_and_keeps_partial_context(self):
+        body = "Cedar calibration is recorded."
+        words = ["cedar", "calibration", "procedure"]
+        hit = {"path": "/fixture/cedar.md", "title": "Procedure", "group": "other",
+               "snippets": [{"text": body, "provenance": "indexed"}]}
+        title_hint = {"words": words, "matches": [
+            {"field": "questions", "value": "calibration procedure", "terms": ["calibration", "procedure"]}]}
+        candidate = hit.copy()
+        ask_mod.display_enrichment_match(candidate, body, title_hint)
+        self.assertNotIn("enrichment", candidate)
+
+        evidence = ask_mod.match_evidence(hit, words, (), body)
+        hit["match_provenance"] = {"mode": "partial", "matches": evidence}
+        enrichment = {"description": "Cedar calibration", "keywords": ["procedure", "sequence"],
+                      "matches": [{"field": "keywords_en", "value": "procedure", "terms": ["procedure"]}],
+                      "matched_keywords": ["procedure"]}
+        result = {"hits": [hit], "shown": 1, "total": 1, "truncated": False}
+        candidate.update(enrichment=enrichment, document_proof={"revision": "a" * 40},
+                         match_provenance={"mode": "enrichment", "matches": []}, snippets=[])
+        candidates = {(hit["path"], ""): candidate}
+        self.assertEqual(ask_mod.merge_enrichment(result, candidates, 5)["hits"], [hit])
+        enrichment["matches"].append({"field": "keywords_en", "value": "sequence", "terms": ["sequence"]})
+        promoted, = ask_mod.merge_enrichment(result, candidates, 5)["hits"]
+        self.assertEqual(promoted["enrichment"]["matched_keywords"], ["sequence"])
+        self.assertEqual(promoted["match_provenance"]["matches"], evidence)
+        self.assertEqual(promoted["snippets"], hit["snippets"])
+
+    def test_flexible_timeout_checkpoint_identifies_the_partial_stage(self):
+        baseline = {"hits": [], "shown": 0, "total": 0, "scan_capped": False}
+        telemetry = {}
+        ask_mod.search_stage(telemetry, "flexible", "timeout", attempted=True)
+        checkpoints = []
+
+        class FixtureDB:
+            def query(self):
+                return None
+
+        with patch.object(ask_mod, "search_knowledge", side_effect=TimeoutError), self.assertRaises(TimeoutError):
+            ask_mod.flexible_search(
+                FixtureDB(), "/fixture", "cedar calibration reset", 5, 12, False, {}, baseline,
+                ["cedar", "calibration", "reset"], "", [], telemetry,
+                lambda result: checkpoints.append(json.loads(json.dumps(result))))
+        checkpoint, = checkpoints
+        self.assertEqual(checkpoint["hits"], [])
+        self.assertEqual(checkpoint["search_telemetry"]["partial_retry"],
+                         {"reason": "timeout", "attempted": True, "new_candidates": 0,
+                          "ranking_changed": False})
 
 
 class NativeKnowledgeTest(unittest.TestCase):
