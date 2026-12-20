@@ -1132,6 +1132,20 @@ def document_proof(doc, text, revisions):
     return None
 
 
+def raw_source_anchor(text, start, end):
+    if not 0 <= start < end <= len(text):
+        return None
+    first = text.rfind("\n", 0, start) + 1
+    last = text.find("\n", end - 1)
+    quote = text[first:last if last >= 0 else len(text)].rstrip("\r")
+    start_line = text.count("\n", 0, first) + 1
+    end_line = start_line + quote.count("\n")
+    if quote and len(quote) <= 360 and end_line - start_line <= 4:
+        return {"start_line": start_line, "end_line": end_line,
+                "text": "\n".join(line.rstrip("\r") for line in quote.split("\n"))}
+    return None
+
+
 def source_anchor(text, position):
     """Map the displayed match in whitespace-normalized text to exact source lines."""
     start, end = position
@@ -1143,21 +1157,13 @@ def source_anchor(text, position):
             raw_start = token.start() + start - flat_offset
         if raw_start is not None and flat_offset < end <= flat_end:
             raw_end = token.start() + end - flat_offset
-            first = text.rfind("\n", 0, raw_start) + 1
-            last = text.find("\n", raw_end)
-            quote = text[first:last if last >= 0 else len(text)].rstrip("\r")
-            start_line = text.count("\n", 0, first) + 1
-            end_line = start_line + quote.count("\n")
-            if quote and len(quote) <= 360 and end_line - start_line <= 4:
-                return {"start_line": start_line, "end_line": end_line,
-                        "text": "\n".join(line.rstrip("\r") for line in quote.split("\n"))}
-            return None
+            return raw_source_anchor(text, raw_start, raw_end)
         flat_offset = flat_end + 1
     return None
 
 
 def display_knowledge_snippets(db, expr, stem, rows, patterns, preferred, ctx, proof_revisions,
-                               match_words=(), additions=(), match_mode="literal"):
+                               match_words=(), additions=(), match_mode="literal", discovery=None):
     """Fetch text for selected rows by position, never by opening their paths."""
     text_query = db.query()
     try:
@@ -1195,6 +1201,16 @@ def display_knowledge_snippets(db, expr, stem, rows, patterns, preferred, ctx, p
                     hit["snippets"] = [excerpt]
                     if source_position and (anchor := source_anchor(text, source_position)):
                         hit["source_anchor"] = anchor
+                if discovery and "source_anchor" not in hit and (
+                        entry := discovery.get(_knowledge_identity(doc)[0])):
+                    proof = hit.get("document_proof", {})
+                    offsets = entry.get("source_offsets")
+                    if (proof.get("sha256") == entry["sha256"] and isinstance(offsets, list)
+                            and len(offsets) == 2 and all(type(value) is int for value in offsets)
+                            and (anchor := raw_source_anchor(text, *offsets))):
+                        hit["source_anchor"] = anchor
+                        hit["snippets"] = [{"text": anchor["text"], "line": anchor["start_line"],
+                                            "provenance": "indexed"}]
         except (AttributeError, RuntimeError, TypeError, ValueError):
             continue
 
@@ -1229,6 +1245,18 @@ def search_recoll(confdir, term, limit, ctx, label, stem=False, options=None, *,
                 break
         return {"source": label, "total": total, "hits": hits, "scanned": scanned}
     options = options or {}
+    result = lexical_knowledge(db, q, confdir, term, limit, ctx, stem, options, checkpoint)
+    if result.get("error") or options.get("status"):
+        return result
+    words = language_words(term, stem, options)
+    if not words or not os.getenv("ASK_ENRICHMENT_INDEX"):
+        return result
+    if checkpoint is not None and result["shown"] >= limit:
+        checkpoint(result)
+    return with_enrichment(db, confdir, term, limit, ctx, stem, options, result, words)
+
+
+def lexical_knowledge(db, q, confdir, term, limit, ctx, stem, options, checkpoint):
     flex = (flexible_words(term, stem, options) if os.getenv("ASK_FLEXIBLE_SEARCH") == "1" else [])
     baseline = search_knowledge(db, q, confdir, term, limit, ctx, stem, options,
                                 indexed_display=True, match_words=flex)
@@ -1328,10 +1356,84 @@ def language_partial(baseline, code):
     return {**baseline, "language": {"status": "partial", "error_code": code}}
 
 
+def with_enrichment(db, confdir, term, limit, ctx, stem, options, result, words):
+    """Resolve discovery candidates through the primary source scope and proof."""
+    snapshot, policy, projects, state = (os.environ.get(name, "") for name in
+        ("ASK_ENRICHMENT_INDEX", "ASK_ENRICHMENT_POLICY", "ASK_ENRICHMENT_PROJECTS", "ASK_REFRESH_STATE"))
+    if not all(map(os.path.isabs, (snapshot, policy, projects, state))):
+        return result
+    try:
+        import enrichment
+
+        approved, policy_hash = enrichment.read_json(policy)
+        sidecar, _ = enrichment.read_json(snapshot)
+        roots = {str(Path(projects) / repo) for repo, _ in enrichment.approved_paths(approved)}
+        revisions = document_proof_revisions(confdir, roots)
+        indexed = {Path(root).name: revision for root, revision in revisions.items()}
+        synced = enrichment.synced_revisions(state)
+        hints = enrichment.ranked_matches(sidecar, approved, policy_hash, indexed, synced, words)
+        candidates = enrichment_candidates(db, confdir, term, ctx, stem, options, hints, projects, revisions)
+        if not candidates or enrichment.read_json(policy)[1] != policy_hash:
+            return result
+        current = enrichment.synced_revisions(state)
+        candidates = {key: hit for key, hit in candidates.items() if
+                      current.get(hit["document_proof"]["repository"]) == hit["document_proof"]["revision"]}
+    except (ImportError, OSError, RuntimeError, TypeError, ValueError, KeyError):
+        return result
+    return merge_enrichment(result, candidates, limit)
+
+
+def enrichment_candidates(db, confdir, term, ctx, stem, options, hints, projects, revisions):
+    candidates = {}
+    for hint in hints:
+        path = Path(projects) / hint["repository"] / hint["path"]
+        if any(char in str(path) for char in '\r\n\\\"'):
+            continue
+        absolute = str(path)
+        expression = f'dir:"{path.parent}" filename:"{path.name}"'
+        verified = search_knowledge(
+            db, db.query(), confdir, term, 1, ctx, stem,
+            {**options, "document_proof_revisions": revisions},
+            indexed_display=True, expanded=(expression, []), include_paths={absolute},
+            discovery={absolute: hint},
+        )["hits"]
+        if not verified:
+            continue
+        hit = verified[0]
+        if hit.get("document_proof") != {"path": absolute, **{
+                key: hint[key] for key in ("repository", "revision", "sha256")}}:
+            continue
+        hit["enrichment"] = {"description": hint["description"], "keywords": hint["keywords"],
+                             "matched_keywords": [match["value"] for match in hint["matches"]],
+                             "matches": hint["matches"]}
+        candidates[(hit["path"], hit.get("ipath", ""))] = hit
+    return candidates
+
+
+def merge_enrichment(result, candidates, limit):
+    complete = []
+    partial = []
+    for hit in result["hits"]:
+        hint = candidates.pop((hit["path"], hit.get("ipath", "")), None)
+        if hint:
+            opened = {key: hint[key] for key in ("document_proof", "source_anchor") if key in hint}
+            hit = {**opened, **hit, "enrichment": hint["enrichment"]}
+        tier = partial if hit.get("match_provenance", {}).get("mode") == "partial" else complete
+        tier.append(hit)
+    discoveries = [{**hit, "match_provenance": {"mode": "enrichment", "matches": []}}
+                   for hit in candidates.values()]
+    hits = merge_knowledge_candidates(complete, [*discoveries, *partial], limit)
+    groups = [{"group": key, "shown": sum(hit["group"] == key for hit in hits)}
+              for key in KNOWLEDGE_GROUPS if any(hit["group"] == key for hit in hits)]
+    return {**result, "hits": hits, "groups": groups, "shown": len(hits),
+            "truncated": result["truncated"] or len(complete) + len(discoveries) + len(partial) > limit,
+            "total": max(result["total"], len(hits))}
+
+
 def search_knowledge(db, q, confdir, term, limit, ctx, stem, options, *,
                      experimental_ranking=False, ranking_trace=None,
                      indexed_display=False, expanded=None, exclude_paths=(), include_paths=None,
-                     match_words=(), match_mode="literal"):
+                     match_words=(), match_mode="literal", discovery=None):
     """Run both rankings over one scan for the private evaluation harness.
 
     The caller supplies an isolated Recoll database. These keyword arguments
@@ -1483,7 +1585,7 @@ def search_knowledge(db, q, confdir, term, limit, ctx, stem, options, *,
         preferred = [part_re([form]) for row in expanded[1] for form in row["alternatives"]] if expanded else []
         display_knowledge_snippets(db, expr, stem, display_rows, preferred + patterns, preferred, ctx,
                                    options.get("document_proof_revisions", {}), match_words,
-                                   expanded[1] if expanded else (), match_mode)
+                                   expanded[1] if expanded else (), match_mode, discovery)
     if match_mode == "partial":
         for hit in hits:
             provenance = hit.get("match_provenance")
@@ -1551,7 +1653,8 @@ def recoll_worker():
 
 def isolated_recoll(source, term, limit, ctx, stem, timeout=8, options=None):
     command = [sys.executable, "-c",
-               "import runpy,sys; runpy.run_path(sys.argv[1])['recoll_worker']()", __file__]
+               "import os,runpy,sys; sys.path.insert(0,os.path.dirname(os.path.realpath(sys.argv[1]))); "
+               "runpy.run_path(sys.argv[1])['recoll_worker']()", __file__]
     try:
         done = subprocess.run(command, input=json.dumps([source, term, limit, ctx, stem, options]),
                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,

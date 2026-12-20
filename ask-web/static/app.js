@@ -136,6 +136,7 @@ function matchDetails(hit) {
   if (!provenance && !enrichment) return null;
   const matches = provenance?.matches ?? [];
   const keywords = enrichment?.matched_keywords ?? [];
+  const otherKeywords = (enrichment?.keywords ?? []).filter((word) => !keywords.includes(word));
   const unconfirmed = provenance?.unconfirmed_terms ?? [];
   return el('details', { className: 'match-details' },
     el('summary', {}, 'מילות מפתח וסיבת ההתאמה'),
@@ -143,7 +144,8 @@ function matchDetails(hit) {
       el('bdi', {}, term === form ? term : `${term} → ${form}`), ' · ',
       kind === 'alias' ? 'כינוי · ' : kind === 'indexed_variant' ? 'חלופת כתיב · ' : '',
       locations.map((key) => matchLocations[key]).filter(Boolean).join(' / '))),
-    keywords.length ? el('div', {}, 'מילות מפתח מהעשרה אוטומטית · ', trail(keywords)) : '',
+    keywords.length ? el('div', {}, 'מילות מפתח מהעשרה אוטומטית שהתאימו · ', trail(keywords)) : '',
+    otherKeywords.length ? el('div', {}, 'מילות מפתח נוספות מהעשרה · ', trail(otherKeywords)) : '',
     unconfirmed.length ? el('div', {}, 'מונחים ללא התאמה מזוהה · ', trail(unconfirmed)) : '',
     !matches.length && !keywords.length ? el('div', {}, 'לא זוהו מונחים לתצוגה') : '');
 }
