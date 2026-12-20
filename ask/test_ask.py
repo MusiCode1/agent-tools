@@ -699,6 +699,27 @@ class RemoteAndSourcesTest(unittest.TestCase):
         self.assertIn("פרטי הפתיחה", omitted.stdout)
         self.assertNotIn(paths[-1], omitted.stdout)
 
+    def test_compact_combined_search_reserves_both_opening_formats(self):
+        import argparse
+        import contextlib
+        import io
+        args = argparse.Namespace(term="widget", intent=None, compact=True, json=False,
+                                  status=False, all_matches=False, max_output=500)
+        paths = [f"/fixtures/example-{i}/README.md" for i in range(3)]
+        docs = [{"path": path, "title": "Widget", "kind": "guide", "group": "documents",
+                 "space": "", "lifecycle": "current"} for path in paths]
+        session = {"session": "session-demo", "project": "demo", "cli": "codex",
+                   "role": "user", "ts": 0, "text": "widget " * 100}
+        results = [{"source": "knowledge", "total": 3, "hits": docs},
+                   {"source": "sessions", "total": 1, "hits": [session], "groups": [{"hit_index": 0}]}]
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            ask_mod.render_with_budget(argparse.ArgumentParser(), args, results,
+                                       ["knowledge", "sessions"], 12, [], [], "ok")
+        rendered = output.getvalue()
+        self.assertLessEqual(len(rendered.encode()), 500)
+        self.assertIn("ask session session-demo", rendered)
+        self.assertTrue(all(path in rendered for path in paths))
+
     def test_default_search_uses_only_open_sources(self):
         fake_recoll(self.home)
         result = self.ask('x', '--json', ASK_SOURCES='knowledge')

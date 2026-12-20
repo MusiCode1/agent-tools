@@ -1850,6 +1850,37 @@ def knowledge_explanation(hit, intent=None):
                 return {"kind": kind, "text": plain if len(plain) <= 180 else plain[:179].rstrip() + "…"}
 
 
+def visible_hits(result, all_matches):
+    hits = result["hits"]
+    if result["source"] == "sessions" and not all_matches:
+        return [group["representative"] if "representative" in group else hits[group["hit_index"]]
+                for group in result["groups"]]
+    return hits
+
+
+def compact_extras(results, intent, ctx, all_matches):
+    for result in results:
+        if result.get("error"):
+            continue
+        source = result["source"]
+        for row in visible_hits(result, all_matches):
+            prefix = "     "
+            if source == "knowledge":
+                explanation = knowledge_explanation(row, intent)
+                if explanation is None:
+                    continue
+                label = "תיאור" if explanation["kind"] == "description" else "קטע התאמה"
+                prefix += f"{label}: "
+                text = explanation["text"]
+            elif source in {"sessions", "comms"}:
+                text = row["text"][:max(240, ctx * 18) if source == "sessions" else 240]
+            else:
+                snippet = next(iter(row.get("snippets", ())), {})
+                text = snippet.get("text", "")[:max(170, ctx * 18)]
+            if text:
+                yield id(row), prefix, text
+
+
 def render(term, results, used, ctx, jsonout, warnings=(), status="ok", diagnostic=False,
            all_matches=False, warning_details=(), output_truncated=False, compact_lines=None):
     if jsonout:
@@ -1894,10 +1925,7 @@ def render(term, results, used, ctx, jsonout, warnings=(), status="ok", diagnost
     for r in results:
         if r.get("error"):
             continue
-        hits = r["hits"]
-        if r["source"] == "sessions" and not all_matches:
-            hits = [group["representative"] if "representative" in group else hits[group["hit_index"]]
-                    for group in r["groups"]]
+        hits = visible_hits(r, all_matches)
         scanned = r.get("scanned", 0)
         if not hits:
             print(f"\n— {r['source']}: {'לא הוצגו תוצאות' if r.get('truncated') else 'אין תוצאות'}"
@@ -1918,7 +1946,10 @@ def render(term, results, used, ctx, jsonout, warnings=(), status="ok", diagnost
                 head = " · ".join(x for x in (fmt_dt(h["ts"]), h["channel"], h["conv"],
                                               who if who != h["conv"] else "") if x)
                 print(f"  {head}{' ' * 4}ask msg {h['ref']}")
-                print(f"     {h['text'][:240]}")
+                if compact_lines is None:
+                    print(f"     {h['text'][:240]}")
+                elif line := compact_lines.get(id(h)):
+                    print(line)
                 print_media_download(h.get("download"), "     ")
             elif r["source"] == "sessions":
                 reference = shlex.quote(h["session"])
@@ -1926,7 +1957,8 @@ def render(term, results, used, ctx, jsonout, warnings=(), status="ok", diagnost
                     reference = "-- " + reference
                 print(f"  {fmt_ts(h['ts'])} · {h['project']} · {h['cli']} · {h['role']}"
                       f"{' ' * 4}ask session {reference}")
-                print(f"     {h['text'][:max(240, ctx * 18)]}")
+                if compact_lines is None:
+                    print(f"     {h['text'][:max(240, ctx * 18)]}")
             else:
                 group = h.get("group")
                 kind = h.get("kind")
@@ -1946,7 +1978,7 @@ def render(term, results, used, ctx, jsonout, warnings=(), status="ok", diagnost
                 path = h["path"]
                 print(f"  {title + ' · ' if title and title != Path(path).name else ''}{path}"
                       + (f"   [{tags}]" if tags else "") + dup)
-                if compact_lines is not None and r["source"] == "knowledge":
+                if compact_lines is not None:
                     if line := compact_lines.get(id(h)):
                         print(line)
                     continue
@@ -1959,6 +1991,8 @@ def render(term, results, used, ctx, jsonout, warnings=(), status="ok", diagnost
                     line = snippet["line"]
                     ln = f"L{line}" if isinstance(line, int) and line > 0 else ""
                     print(f"     {ln:<6}{snippet['text'][:max(170, ctx * 18)]}")
+            if r["source"] == "sessions" and compact_lines is not None and (line := compact_lines.get(id(h))):
+                print(line)
 
 
 def render_with_budget(parser, args, results, used, ctx, warnings, details, status, truncated=False):
@@ -1975,13 +2009,9 @@ def render_with_budget(parser, args, results, used, ctx, warnings, details, stat
     if len(value.encode("utf-8")) <= budget:
         if compact_lines is not None:
             remaining = budget - len(value.encode("utf-8"))
-            explanations = [(id(row), explanation) for result in results if result["source"] == "knowledge"
-                            for row in result.get("hits", ())
-                            if (explanation := knowledge_explanation(row, args.intent))]
-            for index, (identity, explanation) in enumerate(explanations):
-                label = "תיאור" if explanation["kind"] == "description" else "קטע התאמה"
-                prefix = f"     {label}: "
-                text = explanation["text"].encode("utf-8")
+            explanations = list(compact_extras(results, args.intent, ctx, args.all_matches))
+            for index, (identity, prefix, text) in enumerate(explanations):
+                text = text.encode("utf-8")
                 available = remaining // (len(explanations) - index) - len(prefix.encode("utf-8")) - 1
                 if available < len(text):
                     if available < 12:
@@ -1993,15 +2023,16 @@ def render_with_budget(parser, args, results, used, ctx, warnings, details, stat
         sys.stdout.write(payload(truncated))
         return
     # Shorten explanatory text first. Keep identity, open commands and error records intact.
-    for result in results:
-        for row in [*result.get("hits", []),
-                    *(g["representative"] for g in result.get("groups", []) if "representative" in g)]:
-            for key in ("text", "rbdesc", "kbdescription"):
-                if row.get(key) and len(row[key]) > 120:
-                    row[key] = row[key][:119] + "…"
-            for snippet in row.get("snippets", []):
-                if len(snippet["text"]) > 120:
-                    snippet["text"] = snippet["text"][:119] + "…"
+    if compact_lines is None:
+        for result in results:
+            for row in [*result.get("hits", []),
+                        *(g["representative"] for g in result.get("groups", []) if "representative" in g)]:
+                for key in ("text", "rbdesc", "kbdescription"):
+                    if row.get(key) and len(row[key]) > 120:
+                        row[key] = row[key][:119] + "…"
+                for snippet in row.get("snippets", []):
+                    if len(snippet["text"]) > 120:
+                        snippet["text"] = snippet["text"][:119] + "…"
     value = payload(True)
     while len(value.encode("utf-8")) > budget:
         size = len(value.encode("utf-8"))

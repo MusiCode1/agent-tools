@@ -8,7 +8,7 @@ const SOURCES = ['comms', 'diary', 'docs', 'sessions'];
 const FEW = 4;
 let searchAbort, openAbort;
 let shown = {};
-let redrawDocs;
+const redraws = new Map();
 const classifications = new Map();
 
 class ApiError extends Error {}
@@ -193,7 +193,7 @@ async function fill(bodies, s, regex, signal) {
     for (const [source, body] of bodies) {
       const part = combined ? result.parts?.[source] ?? { error: 'failed' } : result;
       const redraw = () => renderHits(body, source, part, regex, compact);
-      if (source === 'docs') redrawDocs = redraw;
+      redraws.set(source, redraw);
       redraw();
     }
   } catch (error) {
@@ -205,7 +205,7 @@ async function fill(bodies, s, regex, signal) {
 function search(s) {
   searchAbort?.abort();
   searchAbort = new AbortController();
-  redrawDocs = undefined;
+  redraws.clear();
   classifications.clear();
   const list = $('list');
   list.scrollTop = 0;
@@ -358,10 +358,14 @@ function apply() {
   shown = s;
   if (searchChanged) search(s);
   else {
-    if (displayChanged) redrawDocs?.();
+    if (displayChanged) {
+      for (const redraw of redraws.values()) redraw();
+      const back = $('reader').querySelector('.back');
+      if (back) back.href = address({ open: '' });
+    }
     for (const node of document.querySelectorAll('.hit')) node.href = address({ open: node.dataset.open });
   }
-  if (openChanged || searchChanged || (displayChanged && s.open)) read(s);
+  if (openChanged || searchChanged) read(s);
   if (openChanged && s.open && matchMedia('(max-width: 839px)').matches) $('reader').focus();
 }
 

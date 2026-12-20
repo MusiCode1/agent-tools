@@ -196,7 +196,7 @@ class Search:
         self.sessions = Sessions(load_ask(self.ask_path))
         self.knowledge_explanation = getattr(self.sessions.ask, "knowledge_explanation", None)
         if self.knowledge_explanation is None and Path(DEFAULTS["ask"]).is_file():
-            self.knowledge_explanation = load_ask(DEFAULTS["ask"]).knowledge_explanation
+            self.knowledge_explanation = getattr(load_ask(DEFAULTS["ask"]), "knowledge_explanation", None)
         self.slots = threading.BoundedSemaphore(8)
 
     def ask(self, *args):
