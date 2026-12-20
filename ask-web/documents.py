@@ -171,7 +171,7 @@ class Documents:
                 _, repo, inner = mapping
                 raw = self.verified_bytes(repo, inner, revision, digest)
                 if raw is not None:
-                    info = {"path": path, "name": Path(path).stem, "obsidian": ""}
+                    info = {"path": path, "name": Path(path).stem, "obsidian": "", "revision": revision}
                     if anchors:
                         # The signed range was checked against these exact bytes at issuance.
                         info["source_anchor"] = anchors[0]

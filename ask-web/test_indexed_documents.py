@@ -220,6 +220,21 @@ class IndexedDocumentsTest(unittest.TestCase):
                 hit, = json.loads(permitted["stdout"])["results"][0]["hits"]
                 self.assertEqual(hit["enrichment"]["matched_keywords"], [query])
                 self.assertEqual(hit["source_anchor"]["start_line"], 3)
+                self.assertNotIn("reader", hit)
+                cli = self.search.cli(["--reader-receipts", *argv], ["knowledge"])
+                self.assertEqual(cli["code"], 0, cli["stderr"])
+                hit, = json.loads(cli["stdout"])["results"][0]["hits"]
+                signed = hit["reader"]
+                reading = self.search.cli(["doc", signed], ["knowledge"])
+                self.assertIn("3: proofneedle   & text", reading["stdout"])
+                self.assertNotIn(query, reading["stdout"])
+                later = self.search.cli(["doc", signed, "--start", "3"], ["knowledge"])
+                self.assertNotIn("1: # Unique", later["stdout"])
+                self.assertIn("3: proofneedle   & text", later["stdout"])
+                for args, scope in ((["doc", signed], ["diary"]), (["doc", "indexed:/etc/passwd"], ["knowledge"])):
+                    rejected = self.search.cli(args, scope)
+                    self.assertNotEqual(rejected["code"], 0)
+                    self.assertEqual(rejected["stdout"], "")
                 result, = self.search.search("docs", query, "", 20)["hits"]
                 self.assertEqual(result["path"], target)
                 self.assertEqual(result["source_anchor"], anchor)
@@ -232,6 +247,10 @@ class IndexedDocumentsTest(unittest.TestCase):
             publish("second", self.git("rev-parse", "HEAD"))
             self.assertEqual(self.search.read_document(target)["text"].encode(), changed)
             self.assertEqual(self.search.read_document(previous)["text"].encode(), self.raw[DOCS[0]])
+            old_reading = self.search.cli(["doc", signed], ["knowledge"])
+            self.assertIn(self.old, old_reading["stdout"])
+            self.assertIn("3: proofneedle   & text", old_reading["stdout"])
+            self.assertNotIn("second version", old_reading["stdout"])
 
             publish("stale-receipt", self.old)
             with self.assertRaises(IndexedDocumentUnavailable):

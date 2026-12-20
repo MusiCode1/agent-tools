@@ -25,7 +25,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 sys.dont_write_bytecode = True
-from documents import Documents, IndexedDocumentUnavailable
+from documents import INDEXED, Documents, IndexedDocumentUnavailable
 from sessions import HIDDEN_TITLES, Sessions, load_ask, title_of
 
 HERE = Path(__file__).resolve().parent
@@ -410,6 +410,17 @@ class Search:
 
     def cli(self, argv, sources):
         """Runs ask as the client asked, without a shell. ASK_SOURCES limits what this client can read."""
+        if len(argv) > 1 and argv[0] == "doc" and (argv[1].startswith(INDEXED) or argv[1] == "--help"):
+            return self.cli_document(argv[1:], sources)
+        stop = argv.index("--") if "--" in argv else len(argv)
+        flags = argv[:stop]
+        receipts = "--reader-receipts" in flags
+        if receipts:
+            if "--json" not in flags:
+                return {"stdout": "", "stderr": "ask: --reader-receipts דורש --json\n", "code": 2}
+            if any(arg == "--max-output" or arg.startswith("--max-output=") for arg in flags):
+                return {"stdout": "", "stderr": "ask: --reader-receipts זמין בלי --max-output\n", "code": 2}
+            argv = [arg for arg in flags if arg != "--reader-receipts"] + self.documents.proof_prefixes() + argv[stop:]
         env = {key: value for key, value in os.environ.items() if not key.startswith("ASK_")}
         for key in ("ASK_REFRESH_STATE", "ASK_LANGUAGE_ALIASES", "ASK_FLEXIBLE_SEARCH",
                     "ASK_DOCUMENT_PROOF_PREFIXES", "ASK_ENRICHMENT_INDEX",
@@ -425,7 +436,62 @@ class Search:
                                       stdin=subprocess.DEVNULL, env=env)
             except subprocess.TimeoutExpired:
                 return {"stdout": "", "stderr": f"ask: no reply within {CLI_SECONDS} seconds\n", "code": 124}
-        return {"stdout": done.stdout, "stderr": done.stderr, "code": done.returncode}
+            output = done.stdout
+            if receipts and done.returncode == 0:
+                output = self.cli_reader_receipts(output)
+        return {"stdout": output, "stderr": done.stderr, "code": done.returncode}
+
+    def cli_reader_receipts(self, output):
+        try:
+            result = json.loads(output)
+        except ValueError:
+            return output
+        if not isinstance(result, dict):
+            return output
+        for source in result.get("results", ()):
+            if source.get("source") != "knowledge":
+                continue
+            for hit in source.get("hits", ())[:5]:
+                if mapping := self.documents.mapping(hit["path"]):
+                    row, verified = self.documents.indexed_hit(
+                        mapping, hit.get("document_proof", {}), hit.get("source_anchor"))
+                    if verified:
+                        hit["reader"] = row["reader"]
+        return json.dumps(result, ensure_ascii=False) + "\n"
+
+    def cli_document(self, args, sources):
+        usage = "ask doc <reader> [--start N]\n"
+        if args == ["--help"]:
+            return {"stdout": usage, "stderr": "", "code": 0}
+        if sources is not None and "knowledge" not in sources:
+            return {"stdout": "", "stderr": "ask: המקור knowledge סגור ללקוח הזה\n", "code": 2}
+        if len(args) != 1 and (len(args) != 3 or args[1] != "--start"
+                               or not re.fullmatch(r"[1-9][0-9]{0,6}", args[2])):
+            return {"stdout": "", "stderr": usage, "code": 2}
+        try:
+            with self.slots:
+                doc = self.documents.read_indexed(args[0])
+        except IndexedDocumentUnavailable:
+            return {"stdout": "", "stderr": "ask: גרסת המקור אינה זמינה\n", "code": 1}
+        anchor = doc.get("source_anchor")
+        start = max(1, anchor["start_line"] - 8) if anchor else 1
+        if len(args) == 3:
+            start = int(args[2])
+        lines = doc["text"].split("\n")
+        if start > len(lines):
+            return {"stdout": "", "stderr": "ask: שורת הפתיחה מחוץ למסמך\n", "code": 2}
+        stop = min(start + 47, len(lines))
+        heading = f'{doc["path"]} · {doc["revision"]} · שורות {start}–{stop}'
+        if not anchor:
+            heading += " · אין עוגן מאומת במקור"
+        rows = [heading]
+        for i in range(start, stop + 1):
+            text = lines[i - 1].rstrip("\r")
+            rows.append(f"{i}: {text}")
+        if stop < len(lines):
+            rows.append(f"המשך באמצעות --start {stop + 1}")
+        output = "\n".join(re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", "�", row) for row in rows) + "\n"
+        return {"stdout": output, "stderr": "", "code": 0}
 
     def message(self, ref, around):
         if not re.fullmatch(r"[0-9a-fA-F]{4,40}", ref):
