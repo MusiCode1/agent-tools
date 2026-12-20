@@ -723,6 +723,64 @@ def select_knowledge(hits, limit, intent, regs, phrase):
     return selected
 
 
+def _knowledge_identity(doc):
+    return recoll_path(doc.get("url") or ""), doc.get("ipath") or ""
+
+
+def _knowledge_authority(hit, intent):
+    kind = (hit.get("kind") or "").casefold()
+    lifecycle = hit.get("effective_lifecycle")
+    group = hit["group"]
+    if intent == "history":
+        return 6 if hit.get("classification_source") == "metadata" else 0
+    if lifecycle == "history":
+        return -10
+    authority = 4 if lifecycle == "current" else 0
+    if intent in {"howto", "troubleshoot"} and group == "runbooks":
+        authority += 10
+    if intent == "facts" and kind in {"entity", "fact", "reference"}:
+        authority += 8
+    if intent == "decisions":
+        status = (hit.get("decision_status") or "").casefold()
+        authority += {"accepted": 10, "proposed": -4, "superseded": -8}.get(status, 0)
+    return authority
+
+
+def _select_experimental_knowledge(candidates, limit, intent, regs, phrase, snippets_for):
+    """Reorder frozen (hit, Recoll doc) candidates using a fixed snippet budget."""
+    remaining = {}
+    for hit, doc in candidates:
+        identity = _knowledge_identity(doc)
+        metadata = tuple(hit.get(key) for key in
+                         ("kbtitle", "title", "kbdescription", "rbdesc", "entities"))
+        meta_phrase, meta_words = lexical_match(regs, phrase, (*metadata, Path(hit["path"]).name))
+        body = tuple(snippet["text"] for snippet in snippets_for(doc)) if regs else ()
+        body_phrase, body_words = lexical_match(regs, phrase, body)
+        # Normalize word coverage so its weight stays comparable across query lengths.
+        score = (32 * body_phrase + 4 * meta_phrase
+                 + (24 * body_words + 12 * meta_words) // max(1, len(regs))
+                 + _knowledge_authority(hit, intent))
+        remaining[identity] = (score, hit["group"], Path(identity[0]).parent, hit, doc)
+
+    selected = []
+    group_counts, directory_counts = defaultdict(int), defaultdict(int)
+
+    def rank(identity):
+        score, group, directory, _, _ = remaining[identity]
+        # Near ties leave room for complementary sources. A bounded penalty
+        # lets a much stronger result win even in a represented group.
+        penalty = min(3, group_counts[group]) + min(6, 3 * directory_counts[directory])
+        return -(score - penalty), identity
+
+    while remaining and len(selected) < limit:
+        identity = min(remaining, key=rank)
+        _, group, directory, hit, doc = remaining.pop(identity)
+        selected.append((hit, doc))
+        group_counts[group] += 1
+        directory_counts[directory] += 1
+    return selected
+
+
 def recoll_snippets(q, doc, ctx):
     return [{"line": ln, "text": " ".join(html.unescape(txt).split())[:8000]}
             for ln, _t, txt in q.getsnippets(doc, maxoccs=2, ctxwords=ctx, nohl=True)][:2]
@@ -760,7 +818,17 @@ def search_recoll(confdir, term, limit, ctx, label, stem=False, options=None):
     return search_knowledge(db, q, confdir, term, limit, ctx, stem, options or {})
 
 
-def search_knowledge(db, q, confdir, term, limit, ctx, stem, options):
+def search_knowledge(db, q, confdir, term, limit, ctx, stem, options, *,
+                     experimental_ranking=False, ranking_trace=None):
+    """Run both rankings over one scan for the private evaluation harness.
+
+    The caller supplies an isolated Recoll database. These keyword arguments
+    are deliberately separate from CLI/worker options. Pass a fresh
+    `ranking_trace={}` to record (path, ipath) pairs before filtering (scanned),
+    before deduplication (eligible), after deduplication (candidates), and in
+    each final top-limit order (baseline and experimental). The trace stays
+    outside the returned result. Exact queries always use the existing order.
+    """
     filters, intent = options.get("filters", {}), options.get("intent")
     required = {*filters, *(field for field, _, _ in recoll_fields_in(term)
                             if field in (*CLASSIFIER_FIELDS, *DECISION_FIELDS, "kbtags"))}
@@ -791,6 +859,8 @@ def search_knowledge(db, q, confdir, term, limit, ctx, stem, options):
     total = q.execute(expr, stemming=int(stem))
     cap = min(KNOWLEDGE_SCAN_MAX, max(80, limit * 12))
     candidates, seen, by_name, cache = [], set(), defaultdict(list), {}
+    if ranking_trace is not None:
+        ranking_trace.update(scanned=[], eligible=[])
     scanned, scan_capped = 0, False
     for doc in q:
         if scanned == cap:
@@ -798,6 +868,8 @@ def search_knowledge(db, q, confdir, term, limit, ctx, stem, options):
             break
         scanned += 1
         path = recoll_path(doc.get("url") or "")
+        if ranking_trace is not None:
+            ranking_trace["scanned"].append((path, doc.get("ipath") or ""))
         if not path:
             continue
         hit = knowledge_hit(doc, path)
@@ -807,6 +879,8 @@ def search_knowledge(db, q, confdir, term, limit, ctx, stem, options):
             continue
         # An internal document in a container has its own identity within that path.
         identity = path, doc.get("ipath") or ""
+        if ranking_trace is not None:
+            ranking_trace["eligible"].append(identity)
         if identity in seen:
             continue
         seen.add(identity)
@@ -824,18 +898,49 @@ def search_knowledge(db, q, confdir, term, limit, ctx, stem, options):
     hits = []
     group_counts = defaultdict(int)
     # Explicit native queries keep Recoll's order unless paired with an intent.
-    selected = (candidates[:limit] if options.get("exact_query") and not intent else
+    exact_query = options.get("exact_query")
+    baseline = (candidates[:limit] if exact_query and not intent else
                 select_knowledge(candidates, limit, intent, regs, phrase))
+    use_experimental = experimental_ranking and not exact_query
+    experimental = baseline
+    if not exact_query and (use_experimental or ranking_trace is not None):
+        experimental = _select_experimental_knowledge(
+            candidates, limit, intent, regs, phrase, lambda doc: recoll_snippets(q, doc, 24))
+
+    selected = experimental if use_experimental else baseline
+    display_snippets = {}
+
+    def snippets_for_display(doc):
+        if ranking_trace is None:
+            return recoll_snippets(q, doc, ctx)
+        identity = _knowledge_identity(doc)
+        if identity not in display_snippets:
+            display_snippets[identity] = recoll_snippets(q, doc, ctx)
+        return display_snippets[identity]
+
+    def snippet_phrase(snippets):
+        return lexical_match(regs, phrase, tuple(snippet["text"] for snippet in snippets))[0]
+
     for hit, doc in selected:
-        hit["snippets"] = recoll_snippets(q, doc, ctx)
+        hit["snippets"] = snippets_for_display(doc)
         # Optional classification is absent when Recoll has no value. Keep the
         # legacy title, space, lifecycle and media type keys for existing readers.
         hit = {key: value for key, value in hit.items() if value is not None}
         hits.append(hit)
         group_counts[hit["group"]] += 1
-    if intent == "troubleshoot" and phrase:
-        hits.sort(key=lambda hit: lexical_match(regs, phrase, tuple(
-            snippet["text"] for snippet in hit["snippets"]))[0], reverse=True)
+    if intent == "troubleshoot" and phrase and not use_experimental:
+        hits.sort(key=lambda hit: snippet_phrase(hit["snippets"]), reverse=True)
+    if ranking_trace is not None:
+        if intent == "troubleshoot" and phrase:
+            baseline = sorted(baseline, key=lambda row: snippet_phrase(snippets_for_display(row[1])),
+                              reverse=True)
+        ranking_trace.update(
+            candidates=[_knowledge_identity(doc) for _, doc in candidates],
+            baseline=[_knowledge_identity(doc) for _, doc in baseline],
+            experimental=[_knowledge_identity(doc) for _, doc in (baseline if exact_query else experimental)],
+            scan_cap=cap,
+            scan_capped=scan_capped,
+        )
     groups = [{"group": key, "shown": group_counts[key]} for key in KNOWLEDGE_GROUPS if group_counts[key]]
     return {"source": "knowledge", "total": total, "total_is_estimate": True, **health,
             "hits": hits, "groups": groups, "scanned": scanned, "shown": len(hits),
