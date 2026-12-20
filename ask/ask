@@ -744,6 +744,31 @@ def language_words(term, stem, options):
     return words
 
 
+def query_suggestion(term, stem, options, result, state_dir, confdir):
+    """Offer one lexical retry after a confirmed, fresh knowledge miss."""
+    completed = _utc_stamp(result.get("last_index_success"))
+    if (not state_dir or not completed or result.get("status") == "error"
+            or result.get("error") or result.get("text_status") != "ok"
+            or result.get("metadata") != "ok" or result.get("hits") != []
+            or result.get("scan_capped") or result.get("truncated")
+            or result.get("language", {}).get("scan_capped")
+            or result.get("language", {}).get("status") == "partial"
+            or options.get("filters") or options.get("document_since")
+            or datetime.now(timezone.utc) - datetime.fromisoformat(completed) > timedelta(days=1)
+            or not language_words(term, stem, options)):
+        return None
+    framing = re.match(
+        r"^(?:מידע על|מה ידוע על|מה זה|חיפוש אחר|information about|what is|search for)\s+(\S.*)$",
+        term, re.IGNORECASE,
+    )
+    if not framing:
+        return None
+    repos, refresh = refresh_status(state_dir, confdir, result["last_index_success"])
+    if refresh or not repos or any(row["status"] != "ready" for row in repos):
+        return None
+    return {"query": framing[1], "kind": "remove_framing"}
+
+
 def language_aliases():
     """Read operator-approved, directional aliases from a bounded service-side file."""
     filename = os.getenv("ASK_LANGUAGE_ALIASES")
@@ -1033,7 +1058,7 @@ def search_recoll(confdir, term, limit, ctx, label, stem=False, options=None, *,
             return language_partial(baseline, extra["error_code"])
     except (OSError, RuntimeError, TypeError, ValueError):
         return language_partial(baseline, "EXPANSION_FAILED")
-    hits = baseline["hits"] + extra["hits"]
+    hits = baseline["hits"] + [{**hit, "language_expanded": True} for hit in extra["hits"]]
     # Report only forms evidenced in results the caller can see.
     evidence = [text for hit in extra["hits"] for text in
                 [hit["title"], hit.get("kbtitle", ""), *(s["text"] for s in hit["snippets"]
@@ -1220,6 +1245,8 @@ def recoll_worker():
                     result["repositories"] = repos
                     if refresh:
                         result["index_refresh"] = refresh
+                elif suggestion := query_suggestion(term, stem, options or {}, result, state_dir, confdir):
+                    result["query_suggestion"] = suggestion
         else:
             result = search_recoll(CONF_DIARY, term, limit, ctx, source, stem, options)
     except PermissionError:

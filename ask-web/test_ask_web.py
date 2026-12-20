@@ -4,6 +4,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import re
 import sqlite3
 import sys
 import tempfile
@@ -97,6 +98,44 @@ class ServerTest(unittest.TestCase):
     def api(self, name, **params):
         status, body, _ = self.call(f"/api/{name}?{urlencode(params)}")
         return status, json.loads(body)
+
+    def test_query_suggestion_passes_through_only_on_a_complete_miss(self):
+        self.pair()
+        ask = self.server.app.search
+        suggestion = {"query": "Widget cache", "kind": "remove_framing"}
+        item = {"source": "knowledge", "hits": [], "query_suggestion": suggestion}
+        payload = {"status": "ok", "results": [item]}
+        ask.ask = lambda *args: payload
+        query = {"src": "docs", "q": "מידע על Widget cache", "intent": "docs"}
+        self.assertEqual(self.api("search", **query), (200, {
+            "hits": [], "stale": False, "query_suggestion": suggestion,
+        }))
+        for filters in [{"since": "2026-01-01"}, {"mode": "original"}]:
+            self.assertNotIn("query_suggestion", self.api("search", **query, **filters)[1])
+        for fields in [{"warnings": ["old"]}, {"output_truncated": True}, {"status": "partial"}]:
+            with self.subTest(fields=fields):
+                ask.ask = lambda *args: {**payload, **fields}
+                self.assertNotIn("query_suggestion", self.api("search", **query)[1])
+        technical = {**query, "src": "technical", "intent": "troubleshoot"}
+        ask.ask = lambda *args: {**payload, "results": [item, {"source": "sessions", "hits": []}]}
+        self.assertEqual(self.api("search", **technical)[1]["parts"]["docs"]["query_suggestion"], suggestion)
+        ask.ask = lambda *args: {**payload, "results": [item, {"source": "sessions", "error": "failed"}]}
+        self.assertNotIn("query_suggestion", self.api("search", **technical)[1]["parts"]["docs"])
+
+    def test_aliases_are_evidenced_by_visible_expanded_hits(self):
+        self.pair()
+        ask = self.server.app.search
+        ask.sessions.ask.part_re = lambda words: re.compile(r"\b" + re.escape(words[0]) + r"\b")
+        hit = {"path": str(self.doc), "title": "Widget cache"}
+        additions = [{"term": "מטמון", "alternatives": ["cache", "unseen"]}]
+        item = {"hits": [hit, {**hit, "path": "/not-allowed/docs/note.md", "language_expanded": True}],
+                "language": {"status": "expanded", "additions": additions}}
+        ask.ask = lambda *args: {"results": [item]}
+        query = {"src": "docs", "q": "Widget מטמון"}
+        self.assertEqual(self.api("search", **query)[1]["language"]["additions"], [])
+        item["hits"] = [{**hit, "language_expanded": True}]
+        self.assertEqual(self.api("search", **query)[1]["language"]["additions"],
+                         [{"term": "מטמון", "alternatives": ["cache"]}])
 
     def test_only_paired_devices_can_search(self):
         for name in ("search", "doc", "session", "message", "knowledge-status", "anything"):

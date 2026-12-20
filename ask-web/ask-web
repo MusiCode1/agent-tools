@@ -253,8 +253,12 @@ class Search:
         flag = "--knowledge" if source == "docs" else "--diary"
         result = self.ask("--json", flag, *KNOWLEDGE_INTENTS.get(intent, ()), "-n", str(limit),
                           "--context", "16", *document_options, "--", query)
-        return {**self.document_reply(result["results"][0], intent if source == "docs" else None),
-                "stale": bool(result.get("warnings"))}
+        item = result["results"][0]
+        reply = {**self.document_reply(item, intent if source == "docs" else None),
+                 "stale": bool(result.get("warnings"))}
+        if source == "docs" and not original and not since:
+            self.attach_suggestion(reply, item, result)
+        return reply
 
     def troubleshoot(self, term, limit, original=False):
         knowledge_query = self.sessions.ask.recoll_fields_in(term)
@@ -272,12 +276,23 @@ class Search:
             parts["sessions"] = {"error": "knowledge_query"}
         if part := parts.get("docs"):
             part["stale"] = any(w.get("source") == "knowledge" for w in result.get("warning_details", []))
+            if not original and not knowledge_query and not any(p.get("error") for p in parts.values()):
+                item = next(item for item in result["results"] if item["source"] == "knowledge")
+                self.attach_suggestion(part, item, result)
         return {"parts": parts}
+
+    @staticmethod
+    def attach_suggestion(reply, item, result):
+        if (result.get("status") == "ok" and not result.get("warnings")
+                and not result.get("output_truncated") and not reply.get("hits")
+                and not reply.get("error") and (suggestion := item.get("query_suggestion"))):
+            reply["query_suggestion"] = suggestion
 
     def document_reply(self, result, intent=None):
         if result.get("error"):
             raise SearchError("failed")
         hits = {}
+        expansion_evidence = []
         for hit in result["hits"]:
             target = self.documents.locate(hit["path"])
             if target is not None and str(target) not in hits:
@@ -292,15 +307,16 @@ class Search:
                         and (explanation := self.knowledge_explanation(hit, intent))):
                     row["explanation"] = explanation
                 hits[str(target)] = row
+                if hit.get("language_expanded"):
+                    expansion_evidence.append(row["title"])
+                    expansion_evidence.extend(s["text"] for s in row.get("snippets", ())
+                                              if s["provenance"] == "indexed")
         reply = {"hits": list(hits.values()), **({"fallback": True} if result.get("fallback") else {})}
         if language := result.get("language"):
-            evidence = [text for row in hits.values() for text in
-                        [row["title"], *(s["text"] for s in row.get("snippets", ())
-                                         if s["provenance"] == "indexed")]]
             additions = []
             for row in language.get("additions", ()):
                 forms = [form for form in row["alternatives"]
-                         if any(self.sessions.ask.part_re([form]).search(text) for text in evidence)]
+                         if any(self.sessions.ask.part_re([form]).search(text) for text in expansion_evidence)]
                 if forms:
                     additions.append({"term": row["term"], "alternatives": forms})
             reply["language"] = {**language, "additions": additions}

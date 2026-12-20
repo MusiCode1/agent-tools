@@ -276,6 +276,45 @@ ask_mod = load_script(ASK, 'ask_mod')
 comms_index = load_script(ASK.parent.parent / 'comms-index' / 'comms-index', 'comms_index_mod')
 
 
+class QuerySuggestionTest(unittest.TestCase):
+    def test_only_plain_complete_fresh_misses_get_a_retry(self):
+        from datetime import datetime, timedelta, timezone
+        from unittest.mock import patch
+
+        ask = load_script(Path(__file__).with_name("ask"), "ask_suggestion")
+        now = datetime.now(timezone.utc)
+        result = {"hits": [], "text_status": "ok", "metadata": "ok",
+                  "last_index_success": now.isoformat()}
+        term = "מידע על Widget cache"
+        with patch.object(ask, "refresh_status", return_value=([{"status": "ready"}], None)) as freshness:
+            suggest = ask.query_suggestion
+            self.assertEqual(suggest(term, False, {"intent": "docs"}, result, "/state", "/index"),
+                             {"query": "Widget cache", "kind": "remove_framing"})
+            self.assertEqual(suggest("information about Widget cache", False, {}, result, "/state", "/index"),
+                             {"query": "Widget cache", "kind": "remove_framing"})
+            for query, options in [
+                ('מידע על "Widget cache"', {}), ("מידע על Widget OR cache", {}),
+                ("מידע על kind:guide Widget", {}), (term, {"document_since": "2026-01-01"}),
+                (term, {"filters": {"space": "wiki"}}), (term, {"original": True}),
+                (term, {"intent": "code"}), ("Widget cache", {}),
+            ]:
+                with self.subTest(query=query, options=options):
+                    self.assertIsNone(suggest(query, False, options, result, "/state", "/index"))
+            for change in [
+                {"hits": [{}]}, {"scan_capped": True}, {"truncated": True}, {"error": "failed"},
+                {"last_index_success": None},
+                {"last_index_success": (now - timedelta(days=2)).isoformat()},
+                {"language": {"status": "partial"}},
+                {"language": {"status": "expanded", "scan_capped": True}},
+            ]:
+                with self.subTest(change=change):
+                    self.assertIsNone(suggest(term, False, {}, {**result, **change}, "/state", "/index"))
+            for state in [([], None), ([{"status": "pending"}], None),
+                          ([{"status": "ready"}], {"status": "running"})]:
+                freshness.return_value = state
+                self.assertIsNone(suggest(term, False, {}, result, "/state", "/index"))
+
+
 class WordFilterTest(unittest.TestCase):
     def test_hebrew_prefixes(self):
         ok = ask_mod.word_filter('פגישה', need_all=True)
