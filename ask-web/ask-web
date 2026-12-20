@@ -412,7 +412,8 @@ class Search:
         """Runs ask as the client asked, without a shell. ASK_SOURCES limits what this client can read."""
         env = {key: value for key, value in os.environ.items() if not key.startswith("ASK_")}
         for key in ("ASK_REFRESH_STATE", "ASK_LANGUAGE_ALIASES", "ASK_FLEXIBLE_SEARCH",
-                    "ASK_DOCUMENT_PROOF_PREFIXES"):
+                    "ASK_DOCUMENT_PROOF_PREFIXES", "ASK_ENRICHMENT_INDEX",
+                    "ASK_ENRICHMENT_POLICY", "ASK_ENRICHMENT_PROJECTS"):
             if value := os.environ.get(key):
                 env[key] = value
         if sources is not None:

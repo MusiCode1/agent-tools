@@ -190,6 +190,41 @@ class IndexedDocumentsTest(unittest.TestCase):
             self.assertEqual(anchor, {"start_line": 3, "end_line": 3})
             self.assertEqual(self.search.read_document(target)["text"].encode(), self.raw[DOCS[0]])
 
+            policy = self.home / "policy.json"
+            policy.write_text(json.dumps({"schema": 1, "repositories": {"source": [DOCS[0]]}}))
+            snapshot = self.home / "enrichment.json"
+            raw = self.raw[DOCS[0]]
+            query = "cedardiscovery"
+            start = raw.index(b"proofneedle")
+            snapshot.write_text(json.dumps({
+                "schema": 1,
+                "policy_sha256": hashlib.sha256(policy.read_bytes()).hexdigest(),
+                "documents": [{"repository": "source", "path": DOCS[0], "revision": self.old,
+                               "sha256": hashlib.sha256(raw).hexdigest(),
+                               "metadata": {"description": "Generated metadata", "keywords_he": ["תרגול"],
+                                            "keywords_en": [query], "aliases": [], "symptoms": [], "questions": [],
+                                            "entities": [], "intents": [], "source_offsets": {query: [start, start + 11]}}}],
+            }))
+            enrichment_env = {"ASK_ENRICHMENT_INDEX": str(snapshot), "ASK_ENRICHMENT_POLICY": str(policy),
+                              "ASK_ENRICHMENT_PROJECTS": str(self.projects)}
+            argv = ["--knowledge", "--json", "--", query]
+            with patch.dict(os.environ, enrichment_env):
+                (state / "repos.json").write_text(json.dumps({"schema": 1, "repositories": {
+                    "source": {"sync_status": "ok", "synced_revision": self.old},
+                }}))
+                denied = self.search.cli(argv, ["diary"])
+                self.assertNotEqual(denied["code"], 0)
+                self.assertNotIn(query, denied["stdout"])
+                permitted = self.search.cli(argv, ["knowledge"])
+                self.assertEqual(permitted["code"], 0, permitted["stderr"])
+                hit, = json.loads(permitted["stdout"])["results"][0]["hits"]
+                self.assertEqual(hit["enrichment"]["matched_keywords"], [query])
+                self.assertEqual(hit["source_anchor"]["start_line"], 3)
+                result, = self.search.search("docs", query, "", 20)["hits"]
+                self.assertEqual(result["path"], target)
+                self.assertEqual(result["source_anchor"], anchor)
+                self.assertEqual(self.search.read_document(result["reader"])["text"].encode(), raw)
+
             changed = b"# New generation\n\nproofneedle in second version\n"
             for root in (self.repo, self.origin):
                 (root / DOCS[0]).write_bytes(changed)
