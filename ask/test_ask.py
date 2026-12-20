@@ -924,7 +924,7 @@ class FlexibleSearchUnitTest(unittest.TestCase):
     def test_only_plain_queries_get_a_relaxed_expression(self):
         for query in ('"widget reset"', 'widget AND reset', 'widget OR reset',
                       'widget -reset', 'dir:widget reset', 'widget error reset',
-                      'HTTP500 reset', 'reset widget-id', 'reset widget.py', '', 'widget'):
+                      'HTTP500 reset', 'reset widget.py', '', 'widget'):
             with self.subTest(query=query):
                 self.assertEqual(ask_mod.flexible_words(query, False, {}), [])
         self.assertEqual(ask_mod.flexible_words("reset widget", False, {"original": True}), [])
@@ -934,6 +934,15 @@ class FlexibleSearchUnitTest(unittest.TestCase):
                          '(reset (מערכת OR "system"))')
         self.assertEqual(ask_mod.flexible_query(["RAM", "reset", "widget"], []),
                          "(RAM widget) OR (RAM reset)")
+
+    def test_bounded_recovery_preserves_identifiers(self):
+        words = ask_mod.flexible_words("heavy-run queue memory limits parallel", False, {})
+        clauses = ask_mod.flexible_query(words, []).split(" OR ")
+        self.assertEqual(len(clauses), 4)
+        self.assertTrue(all('"heavy-run"' in clause for clause in clauses))
+        words = ask_mod.flexible_words("איך אפשר לדעת אם המידע במאגר מעודכן אחרי דחיפה", False, {})
+        self.assertEqual(ask_mod.flexible_query(words, []), "(המידע במאגר מעודכן דחיפה)")
+        self.assertFalse(ask_mod.flexible_words(" ".join(["please"] * 23 + ["widget", "reset"]), False, {}))
 
     def test_provenance_fields_and_unique_source_line(self):
         hit = {"path": "repo/readme.md", "tags": "label", "title": "Widget"}

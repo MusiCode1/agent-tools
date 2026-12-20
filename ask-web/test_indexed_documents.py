@@ -154,6 +154,12 @@ class IndexedDocumentsTest(unittest.TestCase):
             import recoll.recoll  # noqa: F401
         except ImportError:
             self.skipTest("Recoll Python bindings unavailable")
+        for relative, heading in ((DOCS[0], b"cedar-relay"), (DOCS[2], b"granite-relay calibration procedure")):
+            self.raw[relative] = b"# " + heading + b"\r\n\r\nproofneedle   & text\n"
+            (self.repo / relative).write_bytes(self.raw[relative])
+        (self.repo / "split-identifier.txt").write_text("granite relay calibration procedure")
+        self.commit("recovery fixtures")
+        self.old = self.git("rev-parse", "HEAD")
         state = self.home / "refresh"
         state.mkdir()
         shutil.copytree(self.repo, self.origin, ignore=shutil.ignore_patterns(".git", ".env", "alias.md"))
@@ -240,11 +246,53 @@ class IndexedDocumentsTest(unittest.TestCase):
                 self.assertEqual(result["source_anchor"], anchor)
                 self.assertEqual(self.search.read_document(result["reader"])["text"].encode(), raw)
 
+            flexible_query = "how can i find information about the granite-relay calibration procedure"
+            enrichment_query = "cedar-relay cedardiscovery"
+
+            def cli_result(query, *flags):
+                call = self.search.cli(["--knowledge", "--json", *flags, "--", query], ["knowledge"])
+                self.assertEqual(call["code"], 0, call)
+                return json.loads(call["stdout"])["results"][0]
+
+            def cli_paths(result):
+                return [str(self.home / row["path"]) for row in result["hits"]]
+
+            for flexible, enriched in ((False, False), (False, True), (True, False), (True, True)):
+                controls = {key: value if enriched else "" for key, value in enrichment_env.items()}
+                controls.update(ASK_FLEXIBLE_SEARCH=str(int(flexible)), ASK_SEARCH_TELEMETRY="1")
+                with self.subTest(flexible=flexible, enriched=enriched), patch.dict(os.environ, controls):
+                    recovered = cli_result(flexible_query)
+                    discovered = cli_result(enrichment_query)
+                    self.assertEqual(cli_paths(recovered),
+                                     [str(self.origin / DOCS[2])] if flexible else [])
+                    self.assertEqual(cli_paths(discovered), [target] if enriched else [])
+                    self.assertEqual(recovered["search_telemetry"]["flexible"]["new_candidates"], int(flexible))
+                    self.assertEqual(discovered["search_telemetry"]["enrichment"]["new_candidates"], int(enriched))
+                    for query in (flexible_query, enrichment_query):
+                        self.assertEqual(cli_result(query, "--original")["hits"], [])
+                        self.assertEqual(cli_result(query, "--document-since", "2099-01-01")["hits"], [])
+                    self.assertEqual(cli_result("unrelated-relay cedardiscovery")["hits"], [])
+                    if enriched:
+                        row, = self.search.search("docs", enrichment_query, "", 5)["hits"]
+                        self.assertEqual(row["enrichment"]["matched_keywords"], ["cedardiscovery"])
+                        self.assertEqual(row["match_provenance"]["matches"][0]["term"], "cedar-relay")
+                        self.assertEqual(row["source_anchor"], anchor)
+                        self.assertEqual(self.search.read_document(row["reader"])["text"].encode(), raw)
+                    if flexible:
+                        row, = recovered["hits"]
+                        self.assertEqual(row["match_provenance"]["mode"], "partial")
+                        self.assertEqual(self.search.search("docs", flexible_query, "", 5)["hits"][0]["path"],
+                                         str(self.origin / DOCS[2]))
+
             changed = b"# New generation\n\nproofneedle in second version\n"
             for root in (self.repo, self.origin):
                 (root / DOCS[0]).write_bytes(changed)
             self.commit("new generation")
             publish("second", self.git("rev-parse", "HEAD"))
+            with patch.dict(os.environ, {**enrichment_env, "ASK_SEARCH_TELEMETRY": "1"}):
+                result = cli_result(enrichment_query)
+                self.assertEqual(result["hits"], [])
+                self.assertEqual(result["search_telemetry"]["enrichment"]["reason"], "generation_unavailable")
             self.assertEqual(self.search.read_document(target)["text"].encode(), changed)
             self.assertEqual(self.search.read_document(previous)["text"].encode(), self.raw[DOCS[0]])
             old_reading = self.search.cli(["doc", signed], ["knowledge"])

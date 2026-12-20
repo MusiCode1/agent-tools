@@ -6,6 +6,7 @@ import unicodedata
 from pathlib import Path
 
 MAX_DOCUMENTS = 600
+MAX_CANDIDATES = 12
 MAX_DOCUMENT_BYTES = 64_000
 MAX_SNAPSHOT_BYTES = 8_000_000
 WORD = re.compile(r"[^\W_]+(?:[-_.][^\W_]+)*", re.UNICODE)
@@ -124,7 +125,7 @@ def ranked_matches(snapshot, policy, policy_hash, indexed, synced, words):
     if snapshot.get("schema") != 1 or snapshot.get("policy_sha256") != policy_hash:
         return []
     query = tuple(word for word in tokens(" ".join(words)) if word not in GENERIC)
-    if not query or len(query) != len(words):
+    if not query:
         return []
     permitted = approved_paths(policy)
     documents = snapshot.get("documents")
@@ -157,25 +158,41 @@ def ranked_matches(snapshot, policy, policy_hash, indexed, synced, words):
                     hits[(field, value)] = found
         else:
             covered = set().union(*hits.values())
-            if covered != set(query):
+            if not covered:
                 continue
             explanations = [{"field": field, "value": value, "terms": sorted(found)}
                             for (field, value), found in hits.items()]
             phrase = " ".join(query)
-            exact = [entry for entry in explanations if normalized(entry["value"]) == phrase]
-            anchor_item = (exact or explanations)[0]
-            anchors = metadata.get("source_offsets", {})
             score = (
-                max((normalized(item["value"]) == phrase for item in explanations), default=False),
-                sum(len(hits[key]) for key in hits if key[0] in {"keywords_he", "keywords_en", "aliases"}),
+                len(covered),
+                any(normalized(item["value"]) == phrase for item in explanations),
+                len(set().union(*(hits[key] for key in hits if key[0] in
+                                  {"keywords_he", "keywords_en", "aliases"}))),
             )
             matches.append((score, repo, path, {
                 "repository": repo, "path": path, "revision": revision, "sha256": digest,
-                "description": metadata["description"], "matches": explanations[:10],
-                "source_offsets": anchors.get(normalized(anchor_item["value"])) if isinstance(anchors, dict) else None,
+                "description": metadata["description"], "matches": explanations,
+                "source_offsets": metadata.get("source_offsets"),
                 "keywords": [value for field in ("keywords_he", "keywords_en")
                              for value in metadata[field]
                              if isinstance(value, str) and len(value) <= 110],
             }))
-    matches.sort(key=lambda hit: (-hit[0][0], -hit[0][1], hit[1], hit[2]))
-    return [hit[3] for hit in matches[:6]]
+    matches.sort(key=lambda hit: (tuple(-value for value in hit[0]), hit[1], hit[2]))
+    return [hit[3] for hit in matches[:MAX_CANDIDATES]]
+
+
+def complementary_matches(hint, words, source_terms):
+    """Require full coverage, with at least one term supplied by enrichment."""
+    missing = {word.casefold() for word in words} - source_terms
+    matches = [{**entry, "terms": [term for term in entry["terms"] if term in missing]}
+               for entry in hint["matches"] if missing.intersection(entry["terms"])]
+    if not matches or set().union(*(entry["terms"] for entry in matches)) != missing:
+        return []
+    # Keep one explanation per newly covered term first, before repeated witnesses.
+    # This leaves at most the query length of entries and retains complete coverage.
+    needed, selected = set(missing), []
+    for entry in matches:
+        if needed.intersection(entry["terms"]):
+            selected.append(entry)
+            needed.difference_update(entry["terms"])
+    return selected

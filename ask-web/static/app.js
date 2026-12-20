@@ -136,6 +136,7 @@ function matchDetails(hit) {
   if (!provenance && !enrichment) return null;
   const matches = provenance?.matches ?? [];
   const keywords = enrichment?.matched_keywords ?? [];
+  const generated = (enrichment?.matches ?? []).filter(({ value }) => !keywords.includes(value));
   const otherKeywords = (enrichment?.keywords ?? []).filter((word) => !keywords.includes(word));
   const unconfirmed = provenance?.unconfirmed_terms ?? [];
   return el('details', { className: 'match-details' },
@@ -145,9 +146,11 @@ function matchDetails(hit) {
       kind === 'alias' ? 'כינוי · ' : kind === 'indexed_variant' ? 'חלופת כתיב · ' : '',
       locations.map((key) => matchLocations[key]).filter(Boolean).join(' / '))),
     keywords.length ? el('div', {}, 'מילות מפתח מהעשרה אוטומטית שהתאימו · ', trail(keywords)) : '',
+    ...generated.map(({ value, terms }) => el('div', {}, 'מונח מהעשרה אוטומטית · ',
+      el('bdi', {}, value), ' · ', trail(terms))),
     otherKeywords.length ? el('div', {}, 'מילות מפתח נוספות מהעשרה · ', trail(otherKeywords)) : '',
     unconfirmed.length ? el('div', {}, 'מונחים ללא התאמה מזוהה · ', trail(unconfirmed)) : '',
-    !matches.length && !keywords.length ? el('div', {}, 'לא זוהו מונחים לתצוגה') : '');
+    !matches.length && !keywords.length && !generated.length ? el('div', {}, 'לא זוהו מונחים לתצוגה') : '');
 }
 
 function hit(source, h, concise = false) {
@@ -190,6 +193,7 @@ function hit(source, h, concise = false) {
       : el('span', { className: 'snippet', dir: direction(text) }, text);
   const mode = h.match_provenance?.mode;
   const matchLabel = mode === 'partial' ? 'התאמה חלקית' :
+    mode === 'enrichment' ? 'התאמה בעזרת העשרה אוטומטית' :
     ['expanded', 'language'].includes(mode) ? 'התאמה בחיפוש מורחב' : '';
   const reading = h.source_anchor ? `עוגן מאומת בשורה ${h.source_anchor.start_line}` : 'אין עוגן מאומת במקור';
   const node = el('a', { className: 'hit', href: address({ open }) },

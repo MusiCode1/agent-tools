@@ -848,6 +848,9 @@ def expand_language(db, words, *, explain=False):
     clauses, additions = [], []
     room = LANGUAGE_ALTERNATIVES
     for word in words:
+        if explain and recovery_identifier(word):
+            clauses.append(recovery_clause(word))
+            continue
         key = word.casefold()
         scoped = [alias for row in aliases if row["term"].casefold() == key
                   and all(context.casefold() in folded for context in row["context"])
@@ -868,34 +871,58 @@ def expand_language(db, words, *, explain=False):
 FLEXIBLE_FRAMING = frozenset(
     "a an the of about how what where when why is are do does did can could should i we to for in "
     "with and please find show me information search על איך כיצד מה זה איפה מתי למה האם מידע חיפוש "
-    "אחר אפשר צריך של את עם אני לי יש".split())
+    "אחר אפשר צריך של את עם אני לי יש לדעת אם אחרי".split())
 FLEXIBLE_ERROR_WORDS = frozenset(
     "error exception traceback fatal panic failed failure timeout errno warning stack trace "
     "שגיאה שגיאת נכשל כשל תקלה תסמין".split())
 
 
-def flexible_words(term, stem, options):
-    words = language_words(term, stem, options)
-    # Technical literals stay on the current query path, including explicitly
-    # quoted/fielded expressions, error prose and code-shaped tokens.
-    if (len(words) < 2 or recoll_fields_in(term) or options.get("status")
-            or any(word.casefold() in FLEXIBLE_ERROR_WORDS
-                   or len(word) < 2 and word.casefold() not in FLEXIBLE_FRAMING
-                   or any(char.isdigit() for char in word) or "-" in word or "־" in word
-                   for word in words)):
+def recovery_identifier(word):
+    return "-" in word or "־" in word
+
+
+def recovery_words(term, stem, options):
+    """Bound recovery to plain prose, retaining hyphenated identifiers intact."""
+    if stem or options.get("original") or options.get("intent") == "code" or options.get("status"):
         return []
-    return words
+    words = term.split()
+    if not 1 <= len(words) <= 24 or any(
+        len(word) > 48 or not LANGUAGE_WORD.fullmatch(word)
+        or word.upper() in LANGUAGE_OPERATORS
+        or word.casefold() in CODE_BASENAMES | FLEXIBLE_ERROR_WORDS
+        or len(word) < 2 and word.casefold() not in FLEXIBLE_FRAMING
+        or any(char.isdigit() for char in word) and not recovery_identifier(word)
+        for word in words
+    ):
+        return []
+    # Preserve the first spelling, but repeated words do not add coverage.
+    unique = {}
+    for word in words:
+        unique.setdefault(word.casefold(), word)
+    return list(unique.values())
+
+
+def content_words(words):
+    return [word for word in words if word.casefold() not in FLEXIBLE_FRAMING]
+
+
+def flexible_words(term, stem, options):
+    words = recovery_words(term, stem, options)
+    return words if 2 <= len(content_words(words)) <= 12 else []
+
+
+def recovery_clause(word):
+    return f'"{word}"' if recovery_identifier(word) else word
 
 
 def flexible_query(words, additions):
     """One bounded union of near-full conjunctions, with aliases in each clause."""
     by_word = {row["term"]: row["alternatives"] for row in additions}
-    terms = list(dict.fromkeys(word.casefold() for word in words))
-    clauses = ["(" + " OR ".join([word, *(f'"{form}"' for form in by_word[word])]) + ")"
-               if word in by_word else word for word in words]
-    content = [index for index, word in enumerate(words) if word.casefold() not in FLEXIBLE_FRAMING]
-    if len(terms) != len(words) or len(content) < 2:
-        return None
+    clauses = {
+        word: "(" + " OR ".join([recovery_clause(word), *(f'"{form}"' for form in by_word[word])]) + ")"
+        if word in by_word else recovery_clause(word) for word in words
+    }
+    content = content_words(words)
     if len(content) < len(words):
         # Remove framing as a unit. A framed retry keeps every content term.
         attempts = [content]
@@ -903,12 +930,12 @@ def flexible_query(words, additions):
         if len(content) < 3:
             return None
         # Identifiers that look like acronyms or have internal capitals are mandatory.
-        optional = [i for i in content if words[i].islower() or
-                    re.fullmatch(rf"[{HEB}]+", words[i])]
-        attempts = [[i for i in content if i != omitted] for omitted in optional]
+        optional = [word for word in content if not recovery_identifier(word) and (
+            word.islower() or re.fullmatch(rf"[{HEB}]+", word))]
+        attempts = [[word for word in content if word != omitted] for omitted in optional[:8]]
     if not attempts:
         return None
-    return " OR ".join("(" + " ".join(clauses[i] for i in attempt) + ")" for attempt in attempts)
+    return " OR ".join("(" + " ".join(clauses[word] for word in attempt) + ")" for attempt in attempts)
 
 
 def match_evidence(hit, words, additions, body="", preview=()):
@@ -926,7 +953,8 @@ def match_evidence(hit, words, additions, body="", preview=()):
     for term in words:
         alternatives = by_word.get(term, {})
         for form in dict.fromkeys((term, *alternatives.get("alternatives", ()))):
-            pattern = part_re([form])
+            pattern = (re.compile(rf"(?<![\w־-]){re.escape(form)}(?![\w־-])", re.I)
+                       if recovery_identifier(term) else part_re([form]))
             # A preview can only attest preview text. Do not duplicate verified body evidence.
             locations = []
             for name, values in fields.items():
@@ -1201,18 +1229,55 @@ def display_knowledge_snippets(db, expr, stem, rows, patterns, preferred, ctx, p
                     hit["snippets"] = [excerpt]
                     if source_position and (anchor := source_anchor(text, source_position)):
                         hit["source_anchor"] = anchor
-                if discovery and "source_anchor" not in hit and (
-                        entry := discovery.get(_knowledge_identity(doc)[0])):
+                if discovery and (entry := discovery.get(_knowledge_identity(doc)[0])):
                     proof = hit.get("document_proof", {})
-                    offsets = entry.get("source_offsets")
-                    if (proof.get("sha256") == entry["sha256"] and isinstance(offsets, list)
-                            and len(offsets) == 2 and all(type(value) is int for value in offsets)
-                            and (anchor := raw_source_anchor(text, *offsets))):
-                        hit["source_anchor"] = anchor
-                        hit["snippets"] = [{"text": anchor["text"], "line": anchor["start_line"],
-                                            "provenance": "indexed"}]
+                    if proof.get("sha256") == entry["sha256"]:
+                        display_enrichment_match(hit, text, entry)
         except (AttributeError, RuntimeError, TypeError, ValueError):
             continue
+
+
+def display_enrichment_match(hit, text, hint):
+    from enrichment import complementary_matches, normalized
+
+    words = hint["words"]
+    evidence = [match for match in match_evidence(hit, words, (), text)
+                if set(match["locations"]) & {"path", "source_text"}]
+    source_terms = {match["term"].casefold() for match in evidence}
+    if any(recovery_identifier(word) and word.casefold() not in source_terms for word in words):
+        return
+    matches = complementary_matches(hint, words, source_terms)
+    if not matches:
+        return
+    # The generic excerpt may center on a framing word. A discovery instead
+    # opens a source quote grounding a contributing item, if one is available.
+    hit.pop("source_anchor", None)
+    hit["snippets"] = []
+    anchors = hint.get("source_offsets")
+    for match in matches:
+        offsets = anchors.get(normalized(match["value"])) if isinstance(anchors, dict) else None
+        if (isinstance(offsets, list) and len(offsets) == 2 and
+                all(type(value) is int for value in offsets) and (anchor := raw_source_anchor(text, *offsets))):
+            hit["source_anchor"] = anchor
+            hit["snippets"] = [{"text": anchor["text"], "line": anchor["start_line"], "provenance": "indexed"}]
+            break
+    hit["match_provenance"] = {"mode": "enrichment", "matches": evidence}
+    hit["enrichment"] = {"description": hint["description"], "keywords": hint["keywords"],
+                         "matched_keywords": [match["value"] for match in matches
+                                              if match["field"] in {"keywords_he", "keywords_en"}],
+                         "matches": matches}
+
+
+def search_stage(telemetry, stage, reason, before=(), after=(), *, attempted=False):
+    if telemetry is None:
+        return
+    def order(hits):
+        return [(hit["path"], hit.get("ipath", "")) for hit in hits]
+
+    previous, current = order(before), order(after)
+    telemetry[stage] = {"reason": reason, "attempted": attempted,
+                        "new_candidates": len(set(current) - set(previous)),
+                        "ranking_changed": previous != current}
 
 
 def search_recoll(confdir, term, limit, ctx, label, stem=False, options=None, *, checkpoint=None):
@@ -1245,32 +1310,50 @@ def search_recoll(confdir, term, limit, ctx, label, stem=False, options=None, *,
                 break
         return {"source": label, "total": total, "hits": hits, "scanned": scanned}
     options = options or {}
-    result = lexical_knowledge(db, q, confdir, term, limit, ctx, stem, options, checkpoint)
-    if result.get("error") or options.get("status"):
+    telemetry = {} if os.getenv("ASK_SEARCH_TELEMETRY") == "1" else None
+    result = lexical_knowledge(db, q, confdir, term, limit, ctx, stem, options, checkpoint, telemetry)
+    if options.get("status"):
         return result
-    words = language_words(term, stem, options)
-    if not words or not os.getenv("ASK_ENRICHMENT_INDEX"):
-        return result
-    if checkpoint is not None and result["shown"] >= limit:
-        checkpoint(result)
-    return with_enrichment(db, confdir, term, limit, ctx, stem, options, result, words)
+    words = content_words(recovery_words(term, stem, options))
+    if not os.getenv("ASK_ENRICHMENT_INDEX"):
+        search_stage(telemetry, "enrichment", "disabled")
+    elif result.get("error"):
+        search_stage(telemetry, "enrichment", "search_error")
+    elif not 1 <= len(words) <= 12:
+        search_stage(telemetry, "enrichment", "ineligible")
+    else:
+        if checkpoint is not None:
+            search_stage(telemetry, "enrichment", "timeout", attempted=True)
+            checkpoint({**result, "search_telemetry": telemetry} if telemetry is not None else result)
+        result = with_enrichment(db, confdir, term, limit, ctx, stem, options, result, words, telemetry)
+    return {**result, "search_telemetry": telemetry} if telemetry is not None else result
 
 
-def lexical_knowledge(db, q, confdir, term, limit, ctx, stem, options, checkpoint):
-    flex = (flexible_words(term, stem, options) if os.getenv("ASK_FLEXIBLE_SEARCH") == "1" else [])
+def lexical_knowledge(db, q, confdir, term, limit, ctx, stem, options, checkpoint, telemetry=None):
+    enabled = os.getenv("ASK_FLEXIBLE_SEARCH") == "1"
+    flex = flexible_words(term, stem, options) if enabled else []
     baseline = search_knowledge(db, q, confdir, term, limit, ctx, stem, options,
                                 indexed_display=True, match_words=flex)
+    search_stage(telemetry, "flexible", "ineligible" if enabled else "disabled")
     words = language_words(term, stem, options)
-    if (not words or options.get("status") or baseline.get("error")
-            or baseline["shown"] >= limit):
+    if options.get("status") or baseline.get("error"):
+        return baseline
+    if baseline["shown"] >= limit:
+        if flex:
+            search_stage(telemetry, "flexible", "limit_reached")
+        return baseline
+    if not words and not flex:
         return baseline
     if checkpoint is not None:
-        checkpoint(baseline)
+        if flex:
+            search_stage(telemetry, "flexible", "timeout", attempted=True)
+        checkpoint({**baseline, "search_telemetry": telemetry} if telemetry is not None else baseline)
     try:
-        expanded, additions = expand_language(db, words, explain=bool(flex))
+        alias_words = words or content_words(flex)
+        expanded, additions = expand_language(db, alias_words, explain=bool(flex))
         if flex:
             return flexible_search(db, confdir, term, limit, ctx, stem, options,
-                                   baseline, flex, expanded, additions)
+                                   baseline, flex, expanded, additions, telemetry)
         if not additions:
             return baseline
         extra = search_knowledge(
@@ -1280,6 +1363,8 @@ def lexical_knowledge(db, q, confdir, term, limit, ctx, stem, options, checkpoin
         if extra.get("error"):
             return language_partial(baseline, extra["error_code"])
     except (OSError, RuntimeError, TypeError, ValueError):
+        if flex:
+            search_stage(telemetry, "flexible", "expansion_error")
         return language_partial(baseline, "EXPANSION_FAILED")
     hits = baseline["hits"] + [{**hit, "language_expanded": True} for hit in extra["hits"]]
     # Report only forms evidenced in results the caller can see.
@@ -1296,7 +1381,7 @@ def lexical_knowledge(db, q, confdir, term, limit, ctx, stem, options, checkpoin
                          "scanned": extra["scanned"], "scan_capped": extra["scan_capped"]}}
 
 
-def flexible_search(db, confdir, term, limit, ctx, stem, options, baseline, words, expanded, additions):
+def flexible_search(db, confdir, term, limit, ctx, stem, options, baseline, words, expanded, additions, telemetry):
     """Rank bilingual candidates together within each tier, then fill open slots."""
     hits = baseline["hits"]
     attempts = []
@@ -1312,20 +1397,32 @@ def flexible_search(db, confdir, term, limit, ctx, stem, options, baseline, word
             attempts.append(result)
         return result
 
-    if additions:
+    if additions and len(words) <= 8:
         extra = collect(expanded, "expanded")
         if extra.get("error"):
+            search_stage(telemetry, "flexible", "search_error", attempted=True)
             return language_partial(baseline, extra["error_code"])
         hits = merge_knowledge_candidates(hits, extra["hits"], limit)
 
     # A full-result scan that could have missed eligible rows does not justify relaxation.
-    if (len(hits) < min(3, limit) and not baseline["scan_capped"]
-            and not any(attempt["scan_capped"] for attempt in attempts)
-            and (retry := flexible_query(words, additions))):
+    capped = baseline["scan_capped"] or any(attempt["scan_capped"] for attempt in attempts)
+    enough = len(hits) >= min(3, limit) or (len(words) > 8 and bool(hits))
+    retry = None if capped or enough else flexible_query(words, additions)
+    before_retry = hits
+    if retry:
         extra = collect(retry, "partial")
         if extra.get("error"):
+            search_stage(telemetry, "flexible", "search_error", attempted=True)
             return language_partial(baseline, extra["error_code"])
         hits = merge_knowledge_candidates(hits, extra["hits"], limit)
+    search_stage(telemetry, "partial_retry",
+                 ("matched" if hits != before_retry else "no_match") if retry else
+                 "scan_capped" if capped else "enough_hits" if enough else "no_retry",
+                 before_retry, hits, attempted=bool(retry))
+    search_stage(telemetry, "flexible",
+                 "matched" if hits != baseline["hits"] else "no_match" if attempts else
+                 "scan_capped" if capped else "enough_hits" if enough else "no_retry",
+                 baseline["hits"], hits, attempted=bool(attempts))
     if not attempts:
         return baseline
 
@@ -1356,12 +1453,14 @@ def language_partial(baseline, code):
     return {**baseline, "language": {"status": "partial", "error_code": code}}
 
 
-def with_enrichment(db, confdir, term, limit, ctx, stem, options, result, words):
+def with_enrichment(db, confdir, term, limit, ctx, stem, options, result, words, telemetry):
     """Resolve discovery candidates through the primary source scope and proof."""
     snapshot, policy, projects, state = (os.environ.get(name, "") for name in
         ("ASK_ENRICHMENT_INDEX", "ASK_ENRICHMENT_POLICY", "ASK_ENRICHMENT_PROJECTS", "ASK_REFRESH_STATE"))
     if not all(map(os.path.isabs, (snapshot, policy, projects, state))):
+        search_stage(telemetry, "enrichment", "invalid_configuration")
         return result
+    search_stage(telemetry, "enrichment", "unavailable", attempted=True)
     try:
         import enrichment
 
@@ -1371,19 +1470,29 @@ def with_enrichment(db, confdir, term, limit, ctx, stem, options, result, words)
         revisions = document_proof_revisions(confdir, roots)
         indexed = {Path(root).name: revision for root, revision in revisions.items()}
         synced = enrichment.synced_revisions(state)
+        if sidecar.get("policy_sha256") != policy_hash:
+            search_stage(telemetry, "enrichment", "policy_changed")
+            return result
+        if not any(synced.get(repo) == revision for repo, revision in indexed.items()):
+            search_stage(telemetry, "enrichment", "generation_unavailable")
+            return result
         hints = enrichment.ranked_matches(sidecar, approved, policy_hash, indexed, synced, words)
-        candidates = enrichment_candidates(db, confdir, term, ctx, stem, options, hints, projects, revisions)
-        if not candidates or enrichment.read_json(policy)[1] != policy_hash:
+        candidates = enrichment_candidates(db, confdir, term, ctx, stem, options, hints, projects, revisions, words)
+        if enrichment.read_json(policy)[1] != policy_hash:
+            search_stage(telemetry, "enrichment", "policy_changed", attempted=True)
             return result
         current = enrichment.synced_revisions(state)
         candidates = {key: hit for key, hit in candidates.items() if
                       current.get(hit["document_proof"]["repository"]) == hit["document_proof"]["revision"]}
     except (ImportError, OSError, RuntimeError, TypeError, ValueError, KeyError):
         return result
-    return merge_enrichment(result, candidates, limit)
+    merged = merge_enrichment(result, candidates, limit)
+    search_stage(telemetry, "enrichment", "matched" if candidates else "no_match",
+                 result["hits"], merged["hits"], attempted=True)
+    return merged
 
 
-def enrichment_candidates(db, confdir, term, ctx, stem, options, hints, projects, revisions):
+def enrichment_candidates(db, confdir, term, ctx, stem, options, hints, projects, revisions, words):
     candidates = {}
     for hint in hints:
         path = Path(projects) / hint["repository"] / hint["path"]
@@ -1395,33 +1504,40 @@ def enrichment_candidates(db, confdir, term, ctx, stem, options, hints, projects
             db, db.query(), confdir, term, 1, ctx, stem,
             {**options, "document_proof_revisions": revisions},
             indexed_display=True, expanded=(expression, []), include_paths={absolute},
-            discovery={absolute: hint},
+            discovery={absolute: {**hint, "words": words}},
         )["hits"]
-        if not verified:
+        if not verified or "enrichment" not in verified[0]:
             continue
         hit = verified[0]
         if hit.get("document_proof") != {"path": absolute, **{
                 key: hint[key] for key in ("repository", "revision", "sha256")}}:
             continue
-        hit["enrichment"] = {"description": hint["description"], "keywords": hint["keywords"],
-                             "matched_keywords": [match["value"] for match in hint["matches"]],
-                             "matches": hint["matches"]}
         candidates[(hit["path"], hit.get("ipath", ""))] = hit
+        if len(candidates) >= 6:
+            break
     return candidates
 
 
 def merge_enrichment(result, candidates, limit):
     complete = []
     partial = []
+    existing = set()
     for hit in result["hits"]:
-        hint = candidates.pop((hit["path"], hit.get("ipath", "")), None)
-        if hint:
+        identity = hit["path"], hit.get("ipath", "")
+        existing.add(identity)
+        existing.update((path, "") for path in hit.get("copies", ()))
+        if hit.get("match_provenance", {}).get("mode") == "partial":
+            if identity not in candidates:
+                partial.append(hit)
+            else:
+                # A verified complementary match supplies the terms the retry omitted.
+                existing.remove(identity)
+            continue
+        if hint := candidates.get(identity):
             opened = {key: hint[key] for key in ("document_proof", "source_anchor") if key in hint}
             hit = {**opened, **hit, "enrichment": hint["enrichment"]}
-        tier = partial if hit.get("match_provenance", {}).get("mode") == "partial" else complete
-        tier.append(hit)
-    discoveries = [{**hit, "match_provenance": {"mode": "enrichment", "matches": []}}
-                   for hit in candidates.values()]
+        complete.append(hit)
+    discoveries = [hit for identity, hit in candidates.items() if identity not in existing]
     hits = merge_knowledge_candidates(complete, [*discoveries, *partial], limit)
     groups = [{"group": key, "shown": sum(hit["group"] == key for hit in hits)}
               for key in KNOWLEDGE_GROUPS if any(hit["group"] == key for hit in hits)]
@@ -1586,6 +1702,14 @@ def search_knowledge(db, q, confdir, term, limit, ctx, stem, options, *,
         display_knowledge_snippets(db, expr, stem, display_rows, preferred + patterns, preferred, ctx,
                                    options.get("document_proof_revisions", {}), match_words,
                                    expanded[1] if expanded else (), match_mode, discovery)
+    identifiers = {word for word in match_words if recovery_identifier(word)}
+    if identifiers and match_mode in {"expanded", "partial"}:
+        hits = [hit for hit in hits if identifiers <= {
+            match["term"] for match in hit["match_provenance"]["matches"] if match["form"] == match["term"]
+        }]
+        group_counts = defaultdict(int)
+        for hit in hits:
+            group_counts[hit["group"]] += 1
     if match_mode == "partial":
         for hit in hits:
             provenance = hit.get("match_provenance")
@@ -1665,10 +1789,10 @@ def isolated_recoll(source, term, limit, ctx, stem, timeout=8, options=None):
                               encoding="utf-8", timeout=timeout)
     except subprocess.TimeoutExpired as exc:
         # A terminated expansion can leave only the flushed original reply.
-        first, separator, _ = (exc.stdout or b"").partition(b"\n")
+        complete, separator, _ = (exc.stdout or b"").rpartition(b"\n")
         if source == "knowledge" and separator:
             try:
-                return language_partial(json.loads(first), "EXPANSION_TIMEOUT")
+                return language_partial(json.loads(complete.rsplit(b"\n", 1)[-1]), "EXPANSION_TIMEOUT")
             except ValueError:
                 pass
         return failure(source, "TIMEOUT", "שאילתת Recoll חרגה ממגבלת הזמן")
@@ -2658,6 +2782,8 @@ def knowledge_result_notes(hit, *, compact=False):
     evidence = provenance.get("matches", ())
     if mode == "partial":
         yield "התאמה חלקית"
+    elif mode == "enrichment":
+        yield "התאמה בעזרת העשרה אוטומטית"
     elif mode in {"expanded", "language"}:
         yield "התאמה בחיפוש מורחב"
     if evidence:
@@ -2676,6 +2802,9 @@ def knowledge_result_notes(hit, *, compact=False):
             yield "תיאור מהעשרה אוטומטית · " + clip_excerpt(" ".join(description.split()), 180)
         if keywords := enrichment.get("matched_keywords"):
             yield "מילות מפתח מהעשרה אוטומטית · " + " / ".join(keywords)
+        for match in enrichment.get("matches", ()):
+            if match["field"] not in {"keywords_he", "keywords_en"}:
+                yield "מונח מהעשרה אוטומטית · " + match["value"] + " · " + " / ".join(match["terms"])
     if anchor := hit.get("source_anchor"):
         revision = hit["document_proof"]["revision"]
         yield f'עוגן במקור המאונדקס · שורות {anchor["start_line"]}–{anchor["end_line"]} · {revision}'

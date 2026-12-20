@@ -424,7 +424,7 @@ class Search:
         env = {key: value for key, value in os.environ.items() if not key.startswith("ASK_")}
         for key in ("ASK_REFRESH_STATE", "ASK_LANGUAGE_ALIASES", "ASK_FLEXIBLE_SEARCH",
                     "ASK_DOCUMENT_PROOF_PREFIXES", "ASK_ENRICHMENT_INDEX",
-                    "ASK_ENRICHMENT_POLICY", "ASK_ENRICHMENT_PROJECTS"):
+                    "ASK_ENRICHMENT_POLICY", "ASK_ENRICHMENT_PROJECTS", "ASK_SEARCH_TELEMETRY"):
             if value := os.environ.get(key):
                 env[key] = value
         if sources is not None:
