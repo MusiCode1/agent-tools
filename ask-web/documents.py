@@ -122,7 +122,7 @@ class Documents:
         return None
 
     def signature(self, payload):
-        return hmac.digest(self.key.encode(), b"ask-web indexed document v1\0" + payload, "sha256").hex()
+        return hmac.digest(self.key, b"ask-web indexed document v1\0" + payload, "sha256").hex()
 
     def indexed_hit(self, mapping, proof):
         rid, repo, inner = mapping

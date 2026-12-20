@@ -43,7 +43,7 @@ class IndexedDocumentsTest(unittest.TestCase):
         self.config = {**self.web.DEFAULTS, "roots": [str(self.projects)], "ask": str(ASK),
                        "indexed_repositories": {"source": {"index_root": str(self.origin),
                                                           "git_root": str(self.repo), "remote": REMOTE}}}
-        self.search = self.web.Search(self.config, "fixture key")
+        self.search = self.web.Search(self.config, b"fixture key")
 
     def git(self, *args):
         return subprocess.check_output(["git", "-C", str(self.repo), *args], text=True).strip()
@@ -118,7 +118,7 @@ class IndexedDocumentsTest(unittest.TestCase):
 
     def test_unauthorized_config_and_legacy_paths(self):
         with self.assertRaises(ValueError):
-            self.web.Search({**self.config, "roots": [str(self.home / "elsewhere")]}, "fixture key")
+            self.web.Search({**self.config, "roots": [str(self.home / "elsewhere")]}, b"fixture key")
         legacy = self.projects / "plain.md"
         legacy.write_text("unmapped")
         self.assertEqual(self.search.read_document(str(legacy))["text"], "unmapped")
