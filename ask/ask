@@ -1642,6 +1642,10 @@ def recoll_worker():
                         result["index_refresh"] = refresh
                 elif suggestion := query_suggestion(term, stem, options or {}, result, state_dir, confdir):
                     result["query_suggestion"] = suggestion
+                if os.getenv("ASK_STUDY_VERIFY_INDEX") == "1":
+                    receipt = (Path(confdir) / "ask-index-status.json").read_bytes()
+                    result["index_identity"] = {"generation": Path(confdir).name,
+                                                "receipt_sha256": hashlib.sha256(receipt).hexdigest()}
         else:
             result = search_recoll(CONF_DIARY, term, limit, ctx, source, stem, options)
     except PermissionError:
