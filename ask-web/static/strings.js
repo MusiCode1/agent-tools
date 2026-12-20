@@ -7,7 +7,12 @@ export const t = {
   intentLabel: 'מטרת חיפוש',
   displayLabel: 'תצוגת מסמכים',
   displays: { '': 'תצוגה מפורטת', compact: 'תצוגה קצרה' },
-  explanation: { description: 'תיאור', match: 'קטע התאמה' },
+  modeLabel: 'מצב חיפוש מסמכים',
+  modes: { '': 'חיפוש מותאם', original: 'שאילתה מקורית בלבד' },
+  expanded: 'בוצע חיפוש מורחב.',
+  partial: 'החיפוש המורחב לא הושלם. מוצגות התאמות לשאילתה המקורית.',
+  scanCapped: 'מגבלת הסריקה הושגה.',
+  explanation: { description: 'תיאור', match: 'קטע התאמה', index_preview: 'תצוגה מהאינדקס' },
   intents: {
     '': 'חיפוש כללי', howto: 'נוהל בתוקף', runbooks: 'רנבוקים בלבד', troubleshoot: 'איתור תקלה',
     facts: 'עובדות', decisions: 'הכרעות', docs: 'איתור מסמכים', code: 'איתור קוד',

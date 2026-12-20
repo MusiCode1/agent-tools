@@ -8,6 +8,8 @@ const SOURCES = ['comms', 'diary', 'docs', 'sessions'];
 const FEW = 4;
 let searchAbort, openAbort;
 let shown = {};
+let documentTerms = [];
+let documentBody;
 const redraws = new Map();
 const classifications = new Map();
 
@@ -48,6 +50,7 @@ function state() {
     since: Object.hasOwn(t.since, since) ? since : '',
     intent: Object.hasOwn(t.intents, intent) ? intent : '',
     display: params.get('display') === 'compact' ? 'compact' : '',
+    mode: params.get('mode') === 'original' ? 'original' : '',
     open: params.get('open') ?? '',
   };
 }
@@ -128,7 +131,13 @@ function hit(source, h, concise = false) {
     ? label && explanation.text && el('span', { className: 'explanation' },
       el('span', { className: 'explanation-label' }, `${label}:`),
       el('bdi', { className: 'snippet', title: explanation.text }, explanation.text))
-    : el('span', { className: 'snippet', dir: direction(text) }, text);
+    : h.snippets
+      ? el('span', {}, ...h.snippets.map((snippet) =>
+        el('span', { className: 'snippet', dir: direction(snippet.text) },
+          snippet.provenance === 'index_preview'
+            ? el('span', { className: 'explanation-label' }, t.explanation.index_preview, ' · ') : '',
+          snippet.text)))
+      : el('span', { className: 'snippet', dir: direction(text) }, text);
   const node = el('a', { className: 'hit', href: address({ open }) },
     el('span', { className: 'row' }, el('bdi', { className: 'name' }, title),
       typeof date === 'string' ? el('time', {}, date) : date),
@@ -155,18 +164,27 @@ function renderHits(body, source, result, regex, overview) {
   const few = overview ? hits.slice(0, FEW) : hits;
   const concise = source === 'docs' && state().display === 'compact';
   body.replaceChildren();
+  const { language } = result;
+  if (language?.status === 'expanded') {
+    const forms = language.additions.flatMap((row) => row.alternatives);
+    body.append(el('p', { className: 'hint' }, t.expanded, ' ',
+      forms.length ? el('bdi', {}, forms.join(' · ')) : '', ' ',
+      el('a', { href: address({ mode: 'original', open: '' }) }, t.modes.original)));
+  }
+  if (language?.status === 'partial') body.append(el('p', { className: 'hint' }, t.partial));
+  if (result.scan_capped || language?.scan_capped) body.append(el('p', { className: 'hint' }, t.scanCapped));
   if (fallback) body.append(el('p', { className: 'hint' }, t.fallback));
   if (source === 'docs' && !concise) {
-    // The detailed view inserts groups in the order of their first result.
-    const groups = new Map();
+    // Keep result order, including when a group reappears later in the ranking.
+    let group, key;
     for (const h of few) {
-      const key = Object.hasOwn(t.groups, h.group) ? h.group : 'unclassified';
-      if (!groups.has(key)) groups.set(key, []);
-      groups.get(key).push(hit(source, h));
-    }
-    for (const [key, children] of groups) {
-      body.append(el('section', { className: 'result-group' },
-        el('h3', {}, t.groups[key], el('bdi', {}, ` (${children.length})`)), ...children));
+      const current = Object.hasOwn(t.groups, h.group) ? h.group : 'unclassified';
+      if (current !== key) {
+        key = current;
+        group = el('section', { className: 'result-group' }, el('h3', {}, t.groups[key]));
+        body.append(group);
+      }
+      group.append(hit(source, h));
     }
   } else body.append(...few.map((h) => hit(source, h, concise)));
   for (const snippet of body.querySelectorAll('.snippet, .name')) highlight(snippet, regex);
@@ -183,6 +201,7 @@ async function fill(bodies, s, regex, signal) {
   const combined = sources.length > 1;
   try {
     const params = { src: combined ? 'technical' : sources[0], q: s.q, n: compact ? FEW + 1 : 50 };
+    if (s.mode && sources.includes('docs')) params.mode = s.mode;
     if (s.intent) params.intent = s.intent;
     if (s.since) {
       const from = new Date(Date.now() - s.since * 864e5);
@@ -192,7 +211,16 @@ async function fill(bodies, s, regex, signal) {
     if (signal.aborted) return;
     for (const [source, body] of bodies) {
       const part = combined ? result.parts?.[source] ?? { error: 'failed' } : result;
-      const redraw = () => renderHits(body, source, part, regex, compact);
+      if (source === 'docs') {
+        documentTerms = part.language?.additions.flatMap((row) => row.alternatives) ?? [];
+        if (documentBody && documentTerms.length) {
+          const hadMatch = documentBody.querySelector('mark');
+          highlight(documentBody, matcher('', documentTerms));
+          if (!hadMatch) documentBody.querySelector('mark')?.scrollIntoView({ block: 'center' });
+        }
+      }
+      const hitMatcher = source === 'docs' ? matcher(s.q, documentTerms) : regex;
+      const redraw = () => renderHits(body, source, part, hitMatcher, compact);
       redraws.set(source, redraw);
       redraw();
     }
@@ -207,6 +235,7 @@ function search(s) {
   searchAbort = new AbortController();
   redraws.clear();
   classifications.clear();
+  documentTerms = [];
   const list = $('list');
   list.scrollTop = 0;
   document.title = s.q ? `${s.q} · ${t.title}` : t.title;
@@ -302,6 +331,7 @@ async function read(s, around = 10) {
   openAbort = new AbortController();
   const { signal } = openAbort;
   const pane = $('reader');
+  documentBody = null;
   document.body.classList.toggle('reading', Boolean(s.open));
   select(s.open);
   if (!s.open) return pane.replaceChildren();
@@ -317,7 +347,7 @@ async function read(s, around = 10) {
       const doc = await api('doc', { path: id }, signal);
       pane.replaceChildren(back, el('div', { id: 'doc-classification' }));
       readerClassification();
-      showDoc(pane, doc, regex, {
+      documentBody = showDoc(pane, doc, matcher(s.q, documentTerms), {
         onDoc: (path) => go({ open: `doc:${path}` }),
         onSearch: (q) => go({ q, src: 'docs', intent: '', open: '' }),
       });
@@ -347,12 +377,13 @@ function apply() {
   $('since').value = s.since;
   $('intent').value = s.intent;
   $('display').value = s.display;
-  $('display').hidden = !searchSources(s).includes('docs');
+  $('mode').value = s.mode;
+  $('mode').hidden = $('display').hidden = !searchSources(s).includes('docs');
   for (const chip of $('sources').children) {
     chip.href = address({ src: chip.dataset.source, open: '' });
     chip.toggleAttribute('aria-current', chip.dataset.source === s.src);
   }
-  const searchChanged = ['q', 'src', 'since', 'intent'].some((key) => shown[key] !== s[key]);
+  const searchChanged = ['q', 'src', 'since', 'intent', 'mode'].some((key) => shown[key] !== s[key]);
   const openChanged = shown.open !== s.open;
   const displayChanged = shown.display !== s.display;
   shown = s;
@@ -376,11 +407,13 @@ function start() {
   $('since').ariaLabel = t.sinceLabel;
   $('intent').ariaLabel = t.intentLabel;
   $('display').ariaLabel = t.displayLabel;
+  $('mode').ariaLabel = t.modeLabel;
   $('sources').ariaLabel = t.sourceLabel;
   // Object keys that look like numbers come first, so the empty choice is added explicitly.
   for (const value of ['', '7', '30', '365']) $('since').append(el('option', { value }, t.since[value]));
   for (const [value, label] of Object.entries(t.intents)) $('intent').append(el('option', { value }, label));
   for (const [value, label] of Object.entries(t.displays)) $('display').append(el('option', { value }, label));
+  for (const [value, label] of Object.entries(t.modes)) $('mode').append(el('option', { value }, label));
   for (const source of ['all', ...SOURCES]) {
     const chip = el('a', { className: 'chip' }, t.sources[source]);
     chip.dataset.source = source;
@@ -395,6 +428,7 @@ function start() {
   $('since').addEventListener('change', () => go({ since: $('since').value, open: '' }));
   $('intent').addEventListener('change', () => go({ intent: $('intent').value, open: '' }));
   $('display').addEventListener('change', () => go({ display: $('display').value }));
+  $('mode').addEventListener('change', () => go({ mode: $('mode').value, open: '' }));
   addEventListener('hashchange', apply);
   addEventListener('keydown', (event) => {
     if (event.ctrlKey || event.metaKey || event.altKey) return;

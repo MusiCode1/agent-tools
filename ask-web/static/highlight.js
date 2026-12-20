@@ -2,10 +2,20 @@
 // attach to the word, and מע"מ is the same word as מע״מ.
 const EDGE = '[\\p{L}\\p{M}\\p{N}_]';
 
-export function matcher(query) {
-  const words = [...query.matchAll(/(?<!\S)"([^"]+)"(?!\S)|(\S+)/g)]
-    .map((m) => (m[1] ?? m[2]).replace(/^\*+|\*+$/g, '').trim())
-    .filter(Boolean);
+export function matcher(query, alternatives = []) {
+  const marked = query.replace(/(?<=[א-ת])"(?=[א-ת])/g, '״');
+  const words = [...alternatives];
+  if (!/(?:^|[\s(])(?:-|NOT\s*)\(/i.test(marked)) {
+    let negate = false;
+    for (const [token] of marked.matchAll(/-?(?:[a-zA-Z_]\w*:)?(?:"(?:\\.|[^"\\])*"|[^\s()"]+)/g)) {
+      if (token === 'NOT') { negate = true; continue; }
+      if (!negate && !/^(?:-[^-]|[a-zA-Z_]\w*:|AND$|OR$|NEAR$|EXCL$|ADJ$)/.test(token)) {
+        const word = token.replace(/^"|"$|^\*+|\*+$/g, '').trim();
+        if (word) words.push(word);
+      }
+      negate = false;
+    }
+  }
   const bodies = words.map((word) => {
     const body = word
       .replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')
@@ -27,7 +37,9 @@ export function highlight(root, regex) {
   if (!regex) return;
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
   const nodes = [];
-  while (walker.nextNode()) nodes.push(walker.currentNode);
+  while (walker.nextNode()) {
+    if (!walker.currentNode.parentElement?.closest('mark')) nodes.push(walker.currentNode);
+  }
   for (const node of nodes) {
     const text = node.data;
     const out = document.createDocumentFragment();

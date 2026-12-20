@@ -123,6 +123,7 @@ export function showDoc(pane, doc, regex, { onDoc, onSearch }) {
   });
   highlight(body, regex);
   toFirstMark(body);
+  return body;
 }
 
 export function showSession(pane, session, regex) {

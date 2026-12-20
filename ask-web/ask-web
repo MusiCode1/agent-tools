@@ -210,7 +210,7 @@ class Search:
             raise SearchError("failed")
         return json.loads(done.stdout)
 
-    def search(self, source, term, since, limit, intent=""):
+    def search(self, source, term, since, limit, intent="", original=False):
         if (intent or source == "technical") and source not in INTENT_SOURCES.get(intent, ()):
             raise UnsupportedSearch("unsupported")
         if source == "technical":
@@ -218,7 +218,7 @@ class Search:
             # be sent to the sessions database. The page handles dates per source.
             if since:
                 raise UnsupportedSearch("unsupported")
-            return self.troubleshoot(term, limit)
+            return self.troubleshoot(term, limit, original)
         if source == "sessions" and intent != "troubleshoot":
             try:
                 return {"hits": self.sessions.search(term, since, limit)}
@@ -237,20 +237,31 @@ class Search:
         if source not in ("docs", "diary"):
             raise SearchError("failed")
         query = term
-        if since:
-            query = f"({term}) date:{since}/" if intent else f"{term} date:{since}/"
-        if source == "docs" and not intent:
-            query += "".join(f" mime:{kind}" for kind in DOCUMENT_TYPES)
+        document_options = []
+        if source == "docs" and hasattr(self.sessions.ask, "language_words"):
+            if since:
+                document_options += ["--document-since", since]
+            if not intent:
+                document_options.append("--document-media")
+            if original:
+                document_options.append("--original")
+        else:
+            if since:
+                query = f"({term}) date:{since}/" if intent else f"{term} date:{since}/"
+            if source == "docs" and not intent:
+                query += "".join(f" mime:{kind}" for kind in DOCUMENT_TYPES)
         flag = "--knowledge" if source == "docs" else "--diary"
         result = self.ask("--json", flag, *KNOWLEDGE_INTENTS.get(intent, ()), "-n", str(limit),
-                          "--context", "16", "--", query)
+                          "--context", "16", *document_options, "--", query)
         return {**self.document_reply(result["results"][0], intent if source == "docs" else None),
                 "stale": bool(result.get("warnings"))}
 
-    def troubleshoot(self, term, limit):
+    def troubleshoot(self, term, limit, original=False):
         knowledge_query = self.sessions.ask.recoll_fields_in(term)
         scope = "knowledge" if knowledge_query else "knowledge,sessions"
-        result = self.ask("--json", "--src", scope, "--troubleshoot", "-n", str(limit), "--context", "16", "--", term)
+        mode = ["--original"] if original and hasattr(self.sessions.ask, "language_words") else []
+        result = self.ask("--json", "--src", scope, "--troubleshoot", "-n", str(limit), "--context", "16",
+                          *mode, "--", term)
         parts = {}
         for item in result["results"]:
             docs = item["source"] == "knowledge"
@@ -274,11 +285,28 @@ class Search:
                        **{key: hit[key] for key in HIT_FIELDS if key in hit},
                        "title": hit.get("kbtitle") or hit["title"],
                        "text": " … ".join(s["text"] for s in hit.get("snippets", ()))}
+                if any("provenance" in s for s in hit.get("snippets", ())):
+                    row["snippets"] = [{"text": s["text"], "provenance": s.get("provenance")}
+                                       for s in hit["snippets"]]
                 if (intent is not None and self.knowledge_explanation is not None
                         and (explanation := self.knowledge_explanation(hit, intent))):
                     row["explanation"] = explanation
                 hits[str(target)] = row
-        return {"hits": list(hits.values()), **({"fallback": True} if result.get("fallback") else {})}
+        reply = {"hits": list(hits.values()), **({"fallback": True} if result.get("fallback") else {})}
+        if language := result.get("language"):
+            evidence = [text for row in hits.values() for text in
+                        [row["title"], *(s["text"] for s in row.get("snippets", ())
+                                         if s["provenance"] == "indexed")]]
+            additions = []
+            for row in language.get("additions", ()):
+                forms = [form for form in row["alternatives"]
+                         if any(self.sessions.ask.part_re([form]).search(text) for text in evidence)]
+                if forms:
+                    additions.append({"term": row["term"], "alternatives": forms})
+            reply["language"] = {**language, "additions": additions}
+        if result.get("scan_capped"):
+            reply["scan_capped"] = True
+        return reply
 
     @staticmethod
     def session_reply(result):
@@ -314,8 +342,9 @@ class Search:
     def cli(self, argv, sources):
         """Runs ask as the client asked, without a shell. ASK_SOURCES limits what this client can read."""
         env = {key: value for key, value in os.environ.items() if not key.startswith("ASK_")}
-        if state := os.environ.get("ASK_REFRESH_STATE"):
-            env["ASK_REFRESH_STATE"] = state
+        for key in ("ASK_REFRESH_STATE", "ASK_LANGUAGE_ALIASES"):
+            if value := os.environ.get(key):
+                env[key] = value
         if sources is not None:
             env["ASK_SOURCES"] = ",".join(sources)
         with self.slots:
@@ -413,10 +442,13 @@ class Handler(BaseHTTPRequestHandler):
             return min(top, max(1, int(value))) if re.fullmatch(r"\d{1,6}", value) else default
 
         if name == "search":
-            term, since = clean_term(query.get("q", "")), query.get("since", "")
+            source = query.get("src", "")
+            raw, since = query.get("q", ""), query.get("since", "")
+            term = raw.strip()[:500] if source in {"docs", "technical"} else clean_term(raw)
             if not term or (since and not re.fullmatch(r"\d{4}-\d\d-\d\d", since)):
                 return {"hits": []}
-            return search.search(query.get("src", ""), term, since, number("n", 30, 60), query.get("intent", ""))
+            return search.search(source, term, since, number("n", 30, 60), query.get("intent", ""),
+                                 query.get("mode") == "original")
         if name == "knowledge-status":
             return search.knowledge_status()
         if name == "doc":

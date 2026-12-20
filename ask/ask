@@ -347,6 +347,15 @@ CODE_SUFFIXES = {".c", ".h", ".cc", ".cpp", ".cs", ".py", ".rb", ".rs", ".go", "
 CODE_BASENAMES = {"makefile", "dockerfile", "containerfile", "procfile", "jenkinsfile"}
 KNOWLEDGE_GROUPS = ("runbooks", "knowledge", "documents", "code", "unclassified", "history")
 KNOWLEDGE_SCAN_MAX = 800
+DOCUMENT_TYPES = ("text/markdown", "text/html", "application/pdf", "application/msword",
+                  "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                  "application/vnd.oasis.opendocument.text")
+LANGUAGE_WORD = re.compile(rf"[A-Za-z{HEB}][A-Za-z0-9{HEB}]*(?:[-־][A-Za-z0-9{HEB}]+)*")
+LANGUAGE_OPERATORS = FTS_OPS | {"EXCL", "ADJ"}
+LANGUAGE_PREFIXES = "ובהלמשכ"
+LANGUAGE_ALTERNATIVES = 8
+INDEXED_TEXT_LIMIT = 256_000
+INDEXED_TEXT_RESULTS = 24
 
 
 def recoll_fields_in(term):
@@ -723,6 +732,84 @@ def select_knowledge(hits, limit, intent, regs, phrase):
     return selected
 
 
+def language_words(term, stem, options):
+    """Only expand plain document queries. A single opaque token protects the whole query."""
+    words = term.split()
+    if (stem or options.get("original") or options.get("intent") == "code" or
+            not 1 <= len(words) <= 8 or any(
+                len(word) > 48 or not LANGUAGE_WORD.fullmatch(word)
+                or word.upper() in LANGUAGE_OPERATORS or word.casefold() in CODE_BASENAMES
+                for word in words)):
+        return []
+    return words
+
+
+def language_aliases():
+    """Read operator-approved, directional aliases from a bounded service-side file."""
+    filename = os.getenv("ASK_LANGUAGE_ALIASES")
+    if not filename:
+        return []
+    with open(filename, encoding="utf-8") as file:
+        payload = file.read(32769)
+    if len(payload) > 32768:
+        raise ValueError("language aliases exceed limit")
+    rows = json.loads(payload)
+    if not isinstance(rows, list) or len(rows) > 64:
+        raise ValueError("invalid language aliases")
+    for row in rows:
+        if (not isinstance(row, dict) or set(row) != {"context", "term", "aliases"} or
+                any(not isinstance(row[key], list) or not 1 <= len(row[key]) <= 4
+                    for key in ("context", "aliases")) or
+                any(not isinstance(word, str) or len(word) > 48 or not LANGUAGE_WORD.fullmatch(word)
+                    or word.upper() in LANGUAGE_OPERATORS
+                    for word in [row["term"], *row["context"], *row["aliases"]]) or
+                row["term"].casefold() in {word.casefold() for word in row["context"]}):
+            raise ValueError("invalid language alias")
+    return rows
+
+
+def indexed_variants(db, word):
+    """Only use attestations with recognized boundaries, never arbitrary substrings."""
+    if not hasattr(db, "termMatch") or re.fullmatch(r"[A-Z0-9]+", word):
+        return []
+    word = word.casefold()
+    base = re.sub(rf"^[{LANGUAGE_PREFIXES}]{{1,3}}[-־](?=[a-z])", "", word)
+    ascii_base = re.fullmatch(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*", base)
+    if ascii_base and len(base) >= 4:
+        pattern = rf"(?:[{LANGUAGE_PREFIXES}]{{1,3}}[-־])?{re.escape(base)}"
+        wildcard = "[" + LANGUAGE_PREFIXES + "]*" + base if base == word else "*" + base
+    elif re.fullmatch(rf"[{HEB}]{{4,}}", word):
+        pattern = rf"[{LANGUAGE_PREFIXES}]{{1,2}}[-־]?{re.escape(word)}"
+        wildcard = "[" + LANGUAGE_PREFIXES + "]*" + word
+    elif re.search(rf"[{HEB}]", word) and ("־" in word or "-" in word):
+        return [word.replace("־", "-") if "־" in word else word.replace("-", "־")]
+    else:
+        return []
+    return sorted({candidate for candidate in db.termMatch("wildcard", wildcard, maxlen=32)
+                   if candidate != word and re.fullmatch(pattern, candidate)},
+                  key=lambda candidate: (len(candidate), candidate))
+
+
+def expand_language(db, words):
+    folded = {word.casefold() for word in words}
+    aliases = language_aliases()
+    clauses, additions = [], []
+    room = LANGUAGE_ALTERNATIVES
+    for word in words:
+        key = word.casefold()
+        scoped = [alias for row in aliases if row["term"].casefold() == key
+                  and all(context.casefold() in folded for context in row["context"])
+                  for alias in row["aliases"]]
+        variants = [value for value in dict.fromkeys([*scoped, *indexed_variants(db, word)])
+                    if value.casefold() != key][:min(3, room)] if room else []
+        clauses.append("(" + " OR ".join([word, *(f'"{value}"' for value in variants)]) + ")"
+                       if variants else word)
+        if variants:
+            additions.append({"term": word, "alternatives": variants})
+            room -= len(variants)
+    return " ".join(clauses), additions
+
+
 def _knowledge_identity(doc):
     return recoll_path(doc.get("url") or ""), doc.get("ipath") or ""
 
@@ -786,7 +873,118 @@ def recoll_snippets(q, doc, ctx):
             for ln, _t, txt in q.getsnippets(doc, maxoccs=2, ctxwords=ctx, nohl=True)][:2]
 
 
-def search_recoll(confdir, term, limit, ctx, label, stem=False, options=None):
+def excerpt_patterns(term):
+    """Positive literal evidence for the display, independent of Recoll's tokenizer."""
+    marked = mark_gershayim(term)
+    if re.search(r'(?:^|[\s(])(?:-|NOT\s*)\(', marked, re.I):
+        return []
+    tokens = re.findall(rf'-?{RECOLL_QUOTED}|[^\s()]+', RECOLL_FIELD.sub(
+        lambda match: " " if match["field"] else match[0], marked))
+    patterns = []
+    negate = False
+    for token in tokens:
+        if token == "NOT":
+            negate = True
+            continue
+        if not negate and not (token.startswith("-") and not token.startswith("--")) and (
+                token not in LANGUAGE_OPERATORS and (words := token.strip('"').split())):
+            if pattern := part_re(words):
+                patterns.append(pattern)
+        negate = False
+    return patterns
+
+
+def clip_excerpt(text, maximum, match=None):
+    if len(text) <= maximum:
+        return text
+    start = max(0, match[0] - maximum // 3) if match else 0
+    end = start + maximum - 2
+    if start:
+        space = text.find(" ", start, match[0])
+        start = space + 1 if space >= 0 else start
+    if end < len(text):
+        space = text.rfind(" ", match[1] if match else 0, end)
+        end = space if space >= 0 else end
+    return ("…" if start else "") + text[start:end] + ("…" if end < len(text) else "")
+
+
+def byte_excerpt(text, available, anchor):
+    encoded = text.encode("utf-8")
+    mark = "…".encode()
+    if len(encoded) <= available:
+        return text
+    if anchor and len(anchor.encode("utf-8")) <= available < len(anchor.encode("utf-8")) + 2 * len(mark):
+        return anchor
+    available -= 2 * len(mark)
+    if available < 6:
+        return ""
+    start = end = 0
+    if anchor and (at := text.find(anchor)) >= 0:
+        start = len(text[:at].encode("utf-8"))
+        end = start + len(anchor.encode("utf-8"))
+    if end - start > available:
+        return ""
+    left = max(0, start - min((available - (end - start)) // 3, 24))
+    right = left + available
+    return ((mark if left else b"") + encoded[left:right] +
+            (mark if right < len(encoded) else b"")).decode("utf-8", errors="ignore")
+
+
+def indexed_excerpt(text, patterns, preferred, native, ctx):
+    flat = " ".join(text[:INDEXED_TEXT_LIMIT].split())
+    matches = [match for pattern in patterns if (match := pattern.search(flat))]
+    if not matches:
+        return None
+    # Native snippets suggest the relevant area. The match and its surroundings
+    # come from the stored body, including punctuation absent from the hint.
+    hint = " ".join(snippet["text"] for snippet in native)
+    span = min(matches, key=lambda match: (
+        not any(pattern.fullmatch(match[0]) for pattern in preferred),
+        flat[max(0, match.start() - 2):match.start()] != "--" and not match[0].startswith("--"),
+        not any(pattern.search(hint) and pattern.fullmatch(match[0]) for pattern in patterns),
+        match.start())).span()
+    start, end = span
+    while start and flat[start - 1] == "-":
+        start -= 1
+    before = flat[:start].rsplit(" ", ctx + 1)
+    after = flat[end:].split(" ", ctx + 1)
+    left = "" if len(before) <= ctx + 1 else "…"
+    right = "" if len(after) <= ctx + 1 else "…"
+    prefix = " ".join(before[-(ctx + 1):])
+    suffix = " ".join(after[:ctx + 1])
+    text = left + prefix + flat[start:end] + suffix + right
+    at = len(left) + len(prefix)
+    # Keep the match addressable for compact and byte-budgeted renderers.
+    if len(text) > 8000:
+        text = clip_excerpt(text, 8000, (at, at + end - start))
+        at = text.find(flat[start:end])
+    return {"line": 0, "text": text, "provenance": "indexed",
+            "match": [at, at + end - start]}
+
+
+def display_knowledge_snippets(db, expr, stem, rows, patterns, preferred, ctx):
+    """Fetch text for selected rows by position, never by opening their paths."""
+    text_query = db.query()
+    try:
+        text_query.execute(expr, stemming=int(stem), fetchtext=True)
+    except (AttributeError, RuntimeError, TypeError, ValueError):
+        text_query = None
+    for index, (hit, doc, position) in enumerate(rows):
+        fallback = [{**snippet, "provenance": "index_preview"} for snippet in hit["snippets"]]
+        hit["snippets"] = fallback
+        if text_query is None or index >= INDEXED_TEXT_RESULTS or not patterns:
+            continue
+        try:
+            text_query.scroll(position, "absolute")
+            stored = text_query.fetchone()
+            if stored is not None and _knowledge_identity(stored) == _knowledge_identity(doc):
+                if excerpt := indexed_excerpt(stored.get("text") or "", patterns, preferred, fallback, ctx):
+                    hit["snippets"] = [excerpt]
+        except (AttributeError, RuntimeError, TypeError, ValueError):
+            continue
+
+
+def search_recoll(confdir, term, limit, ctx, label, stem=False, options=None, *, checkpoint=None):
     try:
         from recoll import recoll
     except ImportError:
@@ -815,11 +1013,48 @@ def search_recoll(confdir, term, limit, ctx, label, stem=False, options=None):
             if len(hits) >= limit or scanned >= cap:
                 break
         return {"source": label, "total": total, "hits": hits, "scanned": scanned}
-    return search_knowledge(db, q, confdir, term, limit, ctx, stem, options or {})
+    options = options or {}
+    baseline = search_knowledge(db, q, confdir, term, limit, ctx, stem, options, indexed_display=True)
+    words = language_words(term, stem, options)
+    if (not words or options.get("status") or baseline.get("error")
+            or baseline["shown"] >= limit):
+        return baseline
+    if checkpoint is not None:
+        checkpoint(baseline)
+    try:
+        expanded, additions = expand_language(db, words)
+        if not additions:
+            return baseline
+        extra = search_knowledge(
+            db, db.query(), confdir, term, limit - baseline["shown"], ctx, stem, options,
+            indexed_display=True, expanded=(expanded, additions),
+            exclude_paths={path for hit in baseline["hits"] for path in [hit["path"], *hit.get("copies", [])]})
+        if extra.get("error"):
+            return language_partial(baseline, extra["error_code"])
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return language_partial(baseline, "EXPANSION_FAILED")
+    hits = baseline["hits"] + extra["hits"]
+    # Report only forms evidenced in results the caller can see.
+    evidence = [text for hit in extra["hits"] for text in
+                [hit["title"], hit.get("kbtitle", ""), *(s["text"] for s in hit["snippets"]
+                                                       if s.get("provenance") == "indexed")]]
+    visible = [{"term": row["term"], "alternatives": [form for form in row["alternatives"]
+                if any(part_re([form]).search(text) for text in evidence)]} for row in additions]
+    return {**baseline, "hits": hits, "shown": len(hits), "total": max(baseline["total"], extra["total"]),
+            "groups": [{"group": key, "shown": sum(hit["group"] == key for hit in hits)}
+                       for key in KNOWLEDGE_GROUPS if any(hit["group"] == key for hit in hits)],
+            "truncated": baseline["truncated"] or extra["truncated"],
+            "language": {"status": "expanded", "additions": [row for row in visible if row["alternatives"]],
+                         "scanned": extra["scanned"], "scan_capped": extra["scan_capped"]}}
+
+
+def language_partial(baseline, code):
+    return {**baseline, "language": {"status": "partial", "error_code": code}}
 
 
 def search_knowledge(db, q, confdir, term, limit, ctx, stem, options, *,
-                     experimental_ranking=False, ranking_trace=None):
+                     experimental_ranking=False, ranking_trace=None,
+                     indexed_display=False, expanded=None, exclude_paths=()):
     """Run both rankings over one scan for the private evaluation harness.
 
     The caller supplies an isolated Recoll database. These keyword arguments
@@ -850,15 +1085,21 @@ def search_knowledge(db, q, confdir, term, limit, ctx, stem, options, *,
     # Python also checks exact stored values after native token matching.
     native = [f'{key}:"{value}"' for key, value in filters.items()
               if key != "lifecycle" or value != "history"]
-    expr = " ".join(([f"({term})"] if term and native else [term] if term else []) + native)
+    if options.get("document_since"):
+        native.append(f'date:{options["document_since"]}/')
+    if options.get("document_media"):
+        native.append("(" + " OR ".join(f"mime:{kind}" for kind in DOCUMENT_TYPES) + ")")
+    query = expanded[0] if expanded else term
+    expr = " ".join(([f"({query})"] if query and native else [query] if query else []) + native)
     if not expr:
         expr = "lifecycle:*"  # field-only history can also select recognized archive paths below
         if intent == "history" or options.get("allow_history"):
             expr = ("lifecycle:history OR ext:md OR ext:markdown OR ext:mdx OR ext:rst"
                     " OR ext:adoc OR ext:html OR ext:htm OR ext:txt OR ext:pdf")
     total = q.execute(expr, stemming=int(stem))
-    cap = min(KNOWLEDGE_SCAN_MAX, max(80, limit * 12))
+    cap = min(120 if expanded else KNOWLEDGE_SCAN_MAX, max(80, limit * 12))
     candidates, seen, by_name, cache = [], set(), defaultdict(list), {}
+    positions = {}
     if ranking_trace is not None:
         ranking_trace.update(scanned=[], eligible=[])
     scanned, scan_capped = 0, False
@@ -877,6 +1118,8 @@ def search_knowledge(db, q, confdir, term, limit, ctx, stem, options, *,
             hit["group"] = "knowledge"
         if not eligible_knowledge(hit, path, options):
             continue
+        if expanded and (hit["path"] in exclude_paths or hit["group"] in {"code", "unclassified"}):
+            continue
         # An internal document in a container has its own identity within that path.
         identity = path, doc.get("ipath") or ""
         if ranking_trace is not None:
@@ -893,6 +1136,8 @@ def search_knowledge(db, q, confdir, term, limit, ctx, stem, options, *,
         if not identity[1]:
             same_name.append((path, hit))
         candidates.append((hit, doc))
+        if indexed_display:
+            positions[identity] = scanned - 1
 
     regs, phrase = search_words(term)
     hits = []
@@ -921,15 +1166,22 @@ def search_knowledge(db, q, confdir, term, limit, ctx, stem, options, *,
     def snippet_phrase(snippets):
         return lexical_match(regs, phrase, tuple(snippet["text"] for snippet in snippets))[0]
 
+    display_rows = []
     for hit, doc in selected:
         hit["snippets"] = snippets_for_display(doc)
         # Optional classification is absent when Recoll has no value. Keep the
         # legacy title, space, lifecycle and media type keys for existing readers.
         hit = {key: value for key, value in hit.items() if value is not None}
         hits.append(hit)
+        if indexed_display:
+            display_rows.append((hit, doc, positions[_knowledge_identity(doc)]))
         group_counts[hit["group"]] += 1
     if intent == "troubleshoot" and phrase and not use_experimental:
         hits.sort(key=lambda hit: snippet_phrase(hit["snippets"]), reverse=True)
+    if display_rows:
+        patterns = excerpt_patterns(term)
+        preferred = [part_re([form]) for row in expanded[1] for form in row["alternatives"]] if expanded else []
+        display_knowledge_snippets(db, expr, stem, display_rows, preferred + patterns, preferred, ctx)
     if ranking_trace is not None:
         if intent == "troubleshoot" and phrase:
             baseline = sorted(baseline, key=lambda row: snippet_phrase(snippets_for_display(row[1])),
@@ -961,7 +1213,8 @@ def recoll_worker():
     try:
         if source == "knowledge":
             with knowledge_generation() as (confdir, state_dir):
-                result = search_recoll(confdir, term, limit, ctx, source, stem, options)
+                result = search_recoll(confdir, term, limit, ctx, source, stem, options,
+                                       checkpoint=lambda baseline: print(json.dumps(baseline), flush=True))
                 if state_dir and options and options.get("status") and result.get("source") == "knowledge":
                     repos, refresh = refresh_status(state_dir, confdir, result.get("last_index_success"))
                     result["repositories"] = repos
@@ -983,12 +1236,19 @@ def isolated_recoll(source, term, limit, ctx, stem, timeout=8, options=None):
         done = subprocess.run(command, input=json.dumps([source, term, limit, ctx, stem, options]),
                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                               encoding="utf-8", timeout=timeout)
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as exc:
+        # A terminated expansion can leave only the flushed original reply.
+        first, separator, _ = (exc.stdout or b"").partition(b"\n")
+        if source == "knowledge" and separator:
+            try:
+                return language_partial(json.loads(first), "EXPANSION_TIMEOUT")
+            except ValueError:
+                pass
         return failure(source, "TIMEOUT", "שאילתת Recoll חרגה ממגבלת הזמן")
     if done.returncode:
         return failure(source, "WORKER_FAILED", "תהליך Recoll הופסק")
     try:
-        return json.loads(done.stdout)
+        return json.loads(done.stdout.strip().rsplit("\n", 1)[-1])
     except ValueError:
         return failure(source, "WORKER_FAILED", "תהליך Recoll החזיר פלט לא תקין")
 
@@ -1944,15 +2204,21 @@ def knowledge_explanation(hit, intent=None):
 
     title = normalized(hit.get("kbtitle") or hit.get("title") or Path(hit["path"]).name)
     descriptions = (hit.get("kbdescription"), hit.get("rbdesc"))
-    snippets = tuple(snippet.get("text") for snippet in hit.get("snippets", ()))
-    choices = (("description", descriptions), ("match", snippets))
+    snippets = hit.get("snippets", ())
+    matches = tuple(s for s in snippets if s.get("provenance") != "index_preview")
+    choices = (("description", descriptions), ("match", matches))
     if intent in {"facts", "troubleshoot", "code", "decisions"}:
         choices = choices[::-1]
+    choices += (("index_preview", tuple(s for s in snippets if s.get("provenance") == "index_preview")),)
     for kind, texts in choices:
-        for text in texts:
+        for value in texts:
+            text = value.get("text") if isinstance(value, dict) else value
             if text and (meaning := normalized(text)) and meaning != title:
-                plain = " ".join(text.split())
-                return {"kind": kind, "text": plain if len(plain) <= 180 else plain[:179].rstrip() + "…"}
+                match = value.get("match") if isinstance(value, dict) else None
+                return {"kind": kind, "text": clip_excerpt(" ".join(text.split()), 180, match)}
+
+
+EXPLANATION_LABELS = {"description": "תיאור", "match": "קטע התאמה", "index_preview": "תצוגה מהאינדקס"}
 
 
 def visible_hits(result, all_matches):
@@ -1970,20 +2236,24 @@ def compact_extras(results, intent, ctx, all_matches):
         source = result["source"]
         for row in visible_hits(result, all_matches):
             prefix = "     "
+            anchor = None
             if source == "knowledge":
                 explanation = knowledge_explanation(row, intent)
                 if explanation is None:
                     continue
-                label = "תיאור" if explanation["kind"] == "description" else "קטע התאמה"
+                label = EXPLANATION_LABELS[explanation["kind"]]
                 prefix += f"{label}: "
                 text = explanation["text"]
+                if explanation["kind"] == "match":
+                    anchor = next((s["text"][s["match"][0]:s["match"][1]]
+                                   for s in row.get("snippets", ()) if s.get("match")), None)
             elif source in {"sessions", "comms"}:
                 text = row["text"][:max(240, ctx * 18) if source == "sessions" else 240]
             else:
                 snippet = next(iter(row.get("snippets", ())), {})
                 text = snippet.get("text", "")[:max(170, ctx * 18)]
             if text:
-                yield id(row), prefix, text
+                yield id(row), prefix, text, anchor
 
 
 def render(term, results, used, ctx, jsonout, warnings=(), status="ok", diagnostic=False,
@@ -2030,6 +2300,16 @@ def render(term, results, used, ctx, jsonout, warnings=(), status="ok", diagnost
     for r in results:
         if r.get("error"):
             continue
+        language = r.get("language", {})
+        if language.get("status") == "partial":
+            print("  חיפוש מורחב חלקי. מוצגות התאמות השאילתה המקורית.")
+        elif language.get("status") == "expanded":
+            forms = ", ".join(f'{row["term"]} → {" / ".join(row["alternatives"])}'
+                              for row in language["additions"])
+            print("  בוצע חיפוש מורחב" + (f" · {forms}" if forms else "") +
+                  " · לחיפוש בשאילתה המקורית בלבד השתמשו ב־--original")
+            if language.get("scan_capped"):
+                print("  מגבלת הסריקה לחיפוש המורחב הושגה.")
         hits = visible_hits(r, all_matches)
         scanned = r.get("scanned", 0)
         if not hits:
@@ -2095,7 +2375,9 @@ def render(term, results, used, ctx, jsonout, warnings=(), status="ok", diagnost
                 for snippet in snippets:
                     line = snippet["line"]
                     ln = f"L{line}" if isinstance(line, int) and line > 0 else ""
-                    print(f"     {ln:<6}{snippet['text'][:max(170, ctx * 18)]}")
+                    preview = EXPLANATION_LABELS["index_preview"] + " · " if (
+                        snippet.get("provenance") == "index_preview") else ""
+                    print(f"     {ln:<6}{preview}{clip_excerpt(snippet['text'], max(170, ctx * 18), snippet.get('match'))}")
             if r["source"] == "sessions" and compact_lines is not None and (line := compact_lines.get(id(h))):
                 print(line)
 
@@ -2115,14 +2397,11 @@ def render_with_budget(parser, args, results, used, ctx, warnings, details, stat
         if compact_lines is not None:
             remaining = budget - len(value.encode("utf-8"))
             explanations = list(compact_extras(results, args.intent, ctx, args.all_matches))
-            for index, (identity, prefix, text) in enumerate(explanations):
-                text = text.encode("utf-8")
+            for index, (identity, prefix, text, anchor) in enumerate(explanations):
                 available = remaining // (len(explanations) - index) - len(prefix.encode("utf-8")) - 1
-                if available < len(text):
-                    if available < 12:
-                        continue
-                    text = text[:available - 3].decode("utf-8", errors="ignore").rstrip().encode("utf-8") + "…".encode()
-                line = prefix + text.decode("utf-8")
+                if not (text := byte_excerpt(text, available, anchor)):
+                    continue
+                line = prefix + text
                 compact_lines[identity] = line
                 remaining -= len(line.encode("utf-8")) + 1
         sys.stdout.write(payload(truncated))
@@ -2137,7 +2416,7 @@ def render_with_budget(parser, args, results, used, ctx, warnings, details, stat
                         row[key] = row[key][:119] + "…"
                 for snippet in row.get("snippets", []):
                     if len(snippet["text"]) > 120:
-                        snippet["text"] = snippet["text"][:119] + "…"
+                        snippet["text"] = clip_excerpt(snippet["text"], 120, snippet.pop("match", None))
     value = payload(True)
     while len(value.encode("utf-8")) > budget:
         size = len(value.encode("utf-8"))
@@ -2181,6 +2460,7 @@ FILTER_SOURCES = {
     "include_tools": ("sessions",), "all_matches": ("sessions",),
     "kind": ("knowledge",), "space": ("knowledge",), "entity": ("knowledge",),
     "lifecycle": ("knowledge",), "runbooks": ("knowledge",),
+    "document_media": ("knowledge",), "document_since": ("knowledge",),
 }
 FILTER_FLAG = {"sender": "--from", "include_tools": "--include-tools", "all_matches": "--all-matches"}
 
@@ -2258,9 +2538,16 @@ def knowledge_options(parser, args, fields):
                     parser.error(f"מסנן {field} סותר את שאילתת השדות")
             if field == "lifecycle" and not neg and val == "current" and args.intent == "history":
                 parser.error("--history סותר את lifecycle:current")
+    if args.document_since:
+        try:
+            if date.fromisoformat(args.document_since).isoformat() != args.document_since:
+                raise ValueError
+        except ValueError:
+            parser.error("--document-since דורש תאריך YYYY-MM-DD")
     return {"intent": args.intent, "filters": filters, "status": args.status,
+            "original": args.original, "document_media": args.document_media, "document_since": args.document_since,
             "allow_history": args.intent == "history" or args.lifecycle == "history" or explicit_history,
-            "exact_query": bool(fields)}
+            "exact_query": bool(fields or args.document_media or args.document_since)}
 
 
 def applied_filters(parser, args, used):
@@ -2337,6 +2624,9 @@ def main():
     p.add_argument("--space", choices=("wiki", "library", "agents"), help="מרחב הידע")
     p.add_argument("--entity", metavar="ID", help="מזהה ישות מדויק בידע")
     p.add_argument("--lifecycle", choices=("current", "history"), help="מעמד מסמך בידע")
+    p.add_argument("--original", action="store_true", help="חיפוש ידע לפי השאילתה המקורית בלבד")
+    p.add_argument("--document-media", action="store_true", help="סוגי המדיה של מקור המסמכים באתר")
+    p.add_argument("--document-since", metavar="YYYY-MM-DD", help="מסמכים מתאריך זה והלאה")
     p.add_argument("--include-tools", action="store_true", help="כולל פלט כלים בסשנים")
     p.add_argument("--all-matches", action="store_true", help="הצגת הודעות תואמות בנפרד בפלט הטקסט")
     p.add_argument("--max-output", "--max-output-bytes", type=int, default=320000, metavar="BYTES",
@@ -2436,7 +2726,8 @@ def main():
     ctx = min(120, max(1, args.context))
     results = [run_source(source, args, ctx, bounds) for source in used]
     healthy = [r["source"] for r in results if r["status"] == "ok"]
-    status = "ok" if len(healthy) == len(results) else ("partial" if healthy else "error")
+    incomplete = any(r.get("language", {}).get("status") == "partial" for r in results)
+    status = "ok" if len(healthy) == len(results) and not incomplete else ("partial" if healthy else "error")
     warnings = [f"{r['source']}: {r['error']}" for r in results if r.get("error")]
     details = [{"source": r["source"], "code": r["error_code"], "message": r["error"]}
                for r in results if r.get("error")]
