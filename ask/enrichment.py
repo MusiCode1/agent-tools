@@ -9,8 +9,8 @@ MAX_DOCUMENTS = 600
 MAX_DOCUMENT_BYTES = 64_000
 MAX_SNAPSHOT_BYTES = 8_000_000
 WORD = re.compile(r"[^\W_]+(?:[-_.][^\W_]+)*", re.UNICODE)
-REPO_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,80}\Z")
-REVISION = re.compile(r"[0-9a-f]{40}\Z")
+REPO_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}\Z")
+REVISION = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 FIELDS = ("description", "keywords_he", "keywords_en", "aliases", "symptoms",
           "questions", "entities", "intents")
@@ -18,6 +18,10 @@ SEARCH_FIELDS = FIELDS[1:]
 GENERIC = frozenset(("guide", "documentation", "readme", "overview", "setup", "information",
                      "help", "troubleshooting", "technical", "מדריך", "תיעוד", "עזרה", "מידע",
                      "הגדרות", "הוראות", "כללי", "תקלה"))
+ALIAS_WORDING = re.compile(
+    r"\b(?:also (?:called|known as)|a\.?k\.?a\.?|aliases?|נקרא גם|מכונה גם|כינוי)\b",
+    re.IGNORECASE,
+)
 
 
 def read_json(path, limit=MAX_SNAPSHOT_BYTES):
@@ -99,6 +103,9 @@ def validated_metadata(response, body):
             if field == "keywords_he" and not re.search("[א-ת]", value):
                 continue
             if field == "keywords_en" and (not re.search("[A-Za-z]", value) or re.search("[א-ת]", value)):
+                continue
+            if field == "aliases" and (
+                    not ALIAS_WORDING.search(quote) or f" {key} " not in f" {normalized(quote)} "):
                 continue
             seen.add(key)
             clean.append(value)
