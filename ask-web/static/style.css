@@ -31,7 +31,8 @@ time { color: var(--dim); font-size: 13px; white-space: nowrap; }
 #top { padding: 14px 16px 10px; border-block-end: 1px solid var(--line); background: var(--card); position: sticky; inset-block-start: 0; z-index: 1; }
 #form { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 8px; }
 #q { flex: 1; min-width: 0; font-size: 18px; padding: 9px 14px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg); }
-#form select { min-width: 0; border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg); padding: 5px 10px; }
+#form select, #display { min-width: 0; border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg); padding: 5px 10px; }
+#display { padding-block: 3px; font-size: 14px; }
 .search-options { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 6px 18px; margin-block-start: 10px; }
 #sources { display: flex; flex-wrap: wrap; gap: 6px; }
 .chip { flex: none; padding: 3px 13px; border: 1px solid var(--line); border-radius: 999px; color: var(--dim); text-decoration: none; font-size: 14px; }
@@ -65,6 +66,9 @@ time { color: var(--dim); font-size: 13px; white-space: nowrap; }
 .hit .name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .hit .sub { display: block; font-size: 13px; color: var(--dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .hit .snippet { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; font-size: 14px; text-align: start; }
+.hit .explanation { display: flex; gap: .35em; min-width: 0; font-size: 14px; }
+.hit .explanation-label { flex: none; color: var(--dim); }
+.hit .explanation .snippet { min-width: 0; white-space: nowrap; text-overflow: ellipsis; display: block; }
 .badges { display: inline-flex; flex-wrap: wrap; gap: 4px; margin-block: 3px; }
 .badges span { border: 1px solid var(--line); border-radius: 5px; padding-inline: 6px; color: var(--dim); font-size: 12px; }
 #doc-classification:empty { display: none; }

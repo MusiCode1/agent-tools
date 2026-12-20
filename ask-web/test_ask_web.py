@@ -109,6 +109,34 @@ class ServerTest(unittest.TestCase):
             self.cookie = bad
             self.assertEqual(self.api("search", src="docs", q="x")[0], 401, bad)
 
+    def test_compact_explanations_follow_cli_contract_even_with_an_old_backend(self):
+        self.pair()
+        search = self.server.app.search
+        engine = load_ask(self.web.DEFAULTS["ask"])
+        twin = self.doc.parent / "other" / self.doc.name
+        twin.parent.mkdir()
+        twin.write_text("# Note", encoding="utf-8")
+        common = {"title": "שחזור Widget", "kind": "entity", "effective_lifecycle": "current",
+                  "snippets": [{"text": "Widget מופיע בגוף."}]}
+        records = [
+            {**common, "path": str(self.doc), "kbdescription": "תיאור לסוכן"},
+            {**common, "path": str(twin), "kbdescription": "שחזור widget."},
+            {**common, "path": "/outside/note.md", "kbdescription": "must not appear"},
+        ]
+        search.ask = lambda *args: {"results": [{"hits": records}]}
+        for intent in ("", "facts"):
+            status, reply = self.api("search", src="docs", q="widget", intent=intent)
+            self.assertEqual(status, 200)
+            hits = reply["hits"]
+            self.assertEqual(len(hits), 2)
+            self.assertNotEqual(hits[0]["path"], hits[1]["path"])
+            self.assertEqual([hit["explanation"] for hit in hits],
+                             [engine.knowledge_explanation(record, intent) for record in records[:2]])
+            for hit in hits:
+                self.assertEqual(self.api("doc", path=hit["path"])[0], 200)
+        records[1]["snippets"] = [{"text": "שחזור Widget"}]
+        self.assertNotIn("explanation", self.api("search", src="docs", q="widget")[1]["hits"][1])
+
     def test_pair_code_expires_and_is_required(self):
         code = self.web.new_pair_code()
         for body in (b"", b"[]", b'{"code": ""}', b'{"code": "wrong"}'):

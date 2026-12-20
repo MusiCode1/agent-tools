@@ -5,11 +5,12 @@
 ```
 ask "מונח" [--knowledge] [--sessions] [--comms] [--diary] [--src a,b]
            [-n 8] [--context 12] [--project X] [--cli Y] [--role R] [--since D]
-           [--channel wa,sms,rcs] [--chat X] [--stem] [--no-word] [--json]
+           [--channel wa,sms,rcs] [--chat X] [--stem] [--no-word] [--json | --compact]
 ask --howto '"widget reset"'
 ask --history '"previous widget setup"'
 ask --troubleshoot '"widget failed"' --max-output 6000
 ask --knowledge 'filename:README.md widget' --json
+ask --knowledge --compact 'widget reset'
 
 ask session <short>              # קיצור מפלט החיפוש
 ask session --json -- <full-id>  # מזהה מלא, גם אם הוא מתחיל במקף; כל שדות ה-DB
@@ -87,6 +88,11 @@ ask contacts --comms <שם|מספר> [--json]
 `--context` מרחיב את הקטע סביב ההתאמה. `--max-output BYTES` מגביל את פלט החיפוש
 בבתי UTF-8 ויכול לקצר קטעים ולהפחית את מספר התוצאות. נתיב או פקודת פתיחה נשמרים
 בכל תוצאה שמוצגת. ב־JSON, ‏`output_truncated` מופיע כאשר תקציב הפלט קיצר את התשובה.
+
+`--compact` מציג תוצאות ידע עם נתיב, סוג, תוקף ושורת הסבר מהאינדקס כשהיא זמינה.
+בחיפוש כללי מוצג תיאור מובחן, ובחיפוש עובדות, הכרעות, תקלה או קוד מקבל
+קטע ההתאמה קדימות. תקציב הפלט שומר מקום לפרטי הפתיחה לפני שורות ההסבר
+ומדווח אם הושמטו פרטים אלה. להסיר את הדגל כדי לחזור לפירוט הרגיל.
 
 **‏`comms`:** התוצאות ממוינות מהחדשה לישנה, עם תאריך, ערוץ, שיחה ושולח.
 ‏`--channel` מצמצם לערוץ, ו־`--chat` לחלק משם השיחה או השולח. ‏`--since` חל גם כאן.

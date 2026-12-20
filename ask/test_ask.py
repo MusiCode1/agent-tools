@@ -680,6 +680,25 @@ class RemoteAndSourcesTest(unittest.TestCase):
                 self.assertTrue(report["output_truncated"])
                 self.assertTrue(report["results"][0]["hits"][0]["snippets"])
 
+    def test_compact_reserves_bytes_for_distinct_paths_before_explanations(self):
+        fake_recoll(self.home)
+        paths = [f"/fixtures/example-{i}/README.md" for i in range(3)]
+        docs = [{"url": "file://" + path, "mtype": "text/markdown", "title": "Widget",
+                 "kbdescription": "גרסה מעורבת English " * 20} for path in paths]
+        env = {"FIXTURE_DOCS": json.dumps(docs)}
+        args = ("widget", "--knowledge", "-n", "3", "--compact")
+        full = self.ask(*args, **env)
+        self.assertEqual(full.returncode, 0, full.stderr)
+        self.assertEqual(full.stdout.count("תיאור:"), 3)
+        compact = self.ask(*args, "--max-output", "480", **env)
+        self.assertEqual(compact.returncode, 0, compact.stderr)
+        self.assertLessEqual(len(compact.stdout.encode()), 480)
+        self.assertTrue(all(path in compact.stdout for path in paths))
+        omitted = self.ask(*args, "--max-output", "440", **env)
+        self.assertEqual(omitted.returncode, 0, omitted.stderr)
+        self.assertIn("פרטי הפתיחה", omitted.stdout)
+        self.assertNotIn(paths[-1], omitted.stdout)
+
     def test_default_search_uses_only_open_sources(self):
         fake_recoll(self.home)
         result = self.ask('x', '--json', ASK_SOURCES='knowledge')
@@ -796,7 +815,15 @@ class RemoteAndSourcesTest(unittest.TestCase):
                 seen['path'] = self.path
                 seen['auth'] = self.headers['Authorization']
                 seen['argv'] = json.loads(self.rfile.read(int(self.headers['Content-Length'])))['argv']
-                body = json.dumps({'stdout': 'תוצאה\n', 'stderr': 'אזהרה\n', 'code': 3}).encode()
+                if "--json" in seen["argv"]:
+                    hit = {"path": "/fixtures/note.md", "title": "Widget", "space": "", "lifecycle": "",
+                           "kbdescription": "Widget.", "snippets": [{"line": 7, "text": "widget התאמה"}]}
+                    data = {"status": "ok", "context": 12, "sources": ["knowledge"], "warnings": [],
+                            "results": [{"source": "knowledge", "total": 1, "hits": [hit]}]}
+                    reply = {"stdout": json.dumps(data), "stderr": "", "code": 0}
+                else:
+                    reply = {"stdout": "תוצאה\n", "stderr": "אזהרה\n", "code": 3}
+                body = json.dumps(reply).encode()
                 self.send_response(200)
                 self.send_header('Content-Length', str(len(body)))
                 self.end_headers()
@@ -812,6 +839,13 @@ class RemoteAndSourcesTest(unittest.TestCase):
         result = self.ask('מונח', '--comms', '-n', '3', ASK_REMOTE=base, ASK_REMOTE_TOKEN_FILE=str(token))
         self.assertEqual((result.returncode, result.stdout, result.stderr), (3, 'תוצאה\n', 'אזהרה\n'))
         self.assertEqual(seen, {'path': '/api/cli', 'auth': 'Bearer secret-token', 'argv': ['מונח', '--comms', '-n', '3']})
+        result = self.ask("--knowledge", "--compact", "--max-output=280", "--", "widget",
+                          ASK_REMOTE=base, ASK_REMOTE_TOKEN_FILE=str(token))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("/fixtures/note.md", result.stdout)
+        self.assertIn("קטע התאמה: widget התאמה", result.stdout)
+        self.assertEqual(seen["argv"],
+                         ["--knowledge", "--max-output=280", "--json", "--max-output=2000000", "--", "widget"])
         result = self.ask('x', ASK_REMOTE=base, ASK_REMOTE_TOKEN_FILE=str(self.home / 'missing'))
         self.assertEqual(result.returncode, 2)
         self.assertIn('ASK_REMOTE_TOKEN_FILE', result.stderr)

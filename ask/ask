@@ -5,6 +5,7 @@
 🛑 diary ו-comms לעולם אינם בברירת-מחדל — ראו agents-config .../rules/80-text-search.md.
 """
 import argparse, base64, hashlib, html, io, json, os, re, shlex, sqlite3, stat, subprocess, sys, time
+import unicodedata
 from collections import defaultdict, deque
 from contextlib import closing, contextmanager, nullcontext, redirect_stdout
 from datetime import date, datetime, timedelta, timezone
@@ -65,8 +66,7 @@ def require(source):
         die(f"המקור {source} סגור ללקוח הזה")
 
 
-def remote(base, argv):
-    """לקוח דק: שולח את הארגומנטים לשרת ומדפיס את מה שחזר, כאילו ask רץ כאן."""
+def remote_request(base, argv):
     try:
         with open(os.path.expanduser(os.environ.get("ASK_REMOTE_TOKEN_FILE", "")), encoding="utf-8") as f:
             token = f.read().strip()
@@ -83,6 +83,12 @@ def remote(base, argv):
         die(f"שרת ask החזיר HTTP {e.code}")
     except (URLError, OSError, ValueError):
         die("אין חיבור לשרת ask")
+    return result
+
+
+def remote(base, argv):
+    """לקוח דק: שולח את הארגומנטים לשרת ומדפיס את מה שחזר, כאילו ask רץ כאן."""
+    result = remote_request(base, argv)
     sys.stdout.write(result.get("stdout", ""))
     sys.stderr.write(result.get("stderr", ""))
     sys.stdout.flush()
@@ -1826,8 +1832,26 @@ def run_source(source, args, ctx, bounds):
     return result
 
 
+def knowledge_explanation(hit, intent=None):
+    """One indexed description or matching excerpt, shared by the CLI and web."""
+    def normalized(text):
+        return " ".join(re.sub(r"[\W_]+", " ", unicodedata.normalize("NFKC", text).casefold()).split())
+
+    title = normalized(hit.get("kbtitle") or hit.get("title") or Path(hit["path"]).name)
+    descriptions = (hit.get("kbdescription"), hit.get("rbdesc"))
+    snippets = tuple(snippet.get("text") for snippet in hit.get("snippets", ()))
+    choices = (("description", descriptions), ("match", snippets))
+    if intent in {"facts", "troubleshoot", "code", "decisions"}:
+        choices = choices[::-1]
+    for kind, texts in choices:
+        for text in texts:
+            if text and (meaning := normalized(text)) and meaning != title:
+                plain = " ".join(text.split())
+                return {"kind": kind, "text": plain if len(plain) <= 180 else plain[:179].rstrip() + "…"}
+
+
 def render(term, results, used, ctx, jsonout, warnings=(), status="ok", diagnostic=False,
-           all_matches=False, warning_details=(), output_truncated=False):
+           all_matches=False, warning_details=(), output_truncated=False, compact_lines=None):
     if jsonout:
         output = {"term": term, "status": status, "sources": used, "context": ctx,
                   "results": results, "warnings": list(warnings)}
@@ -1865,7 +1889,8 @@ def render(term, results, used, ctx, jsonout, warnings=(), status="ok", diagnost
     for w in warnings:
         print(f"⚠️  {w}")
     if output_truncated:
-        print("⚠️  הפלט קוצר בהתאם לתקציב הבתים")
+        print("⚠️  חלק מפרטי הפתיחה לא נכנסו בתקציב הבתים" if compact_lines is not None
+              else "⚠️  הפלט קוצר בהתאם לתקציב הבתים")
     for r in results:
         if r.get("error"):
             continue
@@ -1907,8 +1932,13 @@ def render(term, results, used, ctx, jsonout, warnings=(), status="ok", diagnost
                 kind = h.get("kind")
                 if group == "runbooks" and kind == "runbook":
                     kind = None
+                lifecycle = h.get("effective_lifecycle", h["lifecycle"])
+                if compact_lines is not None and r["source"] == "knowledge":
+                    kind = h.get("kind") or group or "סוג לא ידוע"
+                    group = None
+                    lifecycle = lifecycle or "תוקף לא ידוע"
                 tags = " · ".join(x for x in (group, kind, h["space"],
-                                             h.get("effective_lifecycle", h["lifecycle"]), h.get("audience"),
+                                             lifecycle, h.get("audience"),
                                              h.get("decision_status"), h.get("decided_on") or h.get("verified_on"))
                                   if x)
                 dup = f"  (+{h['dupes']} עותקים)" if h.get("dupes") else ""
@@ -1916,6 +1946,10 @@ def render(term, results, used, ctx, jsonout, warnings=(), status="ok", diagnost
                 path = h["path"]
                 print(f"  {title + ' · ' if title and title != Path(path).name else ''}{path}"
                       + (f"   [{tags}]" if tags else "") + dup)
+                if compact_lines is not None and r["source"] == "knowledge":
+                    if line := compact_lines.get(id(h)):
+                        print(line)
+                    continue
                 description = h.get("kbdescription") or (
                     h.get("rbdesc") if h.get("rbdesc") != title else None)
                 if description:
@@ -1927,17 +1961,36 @@ def render(term, results, used, ctx, jsonout, warnings=(), status="ok", diagnost
                     print(f"     {ln:<6}{snippet['text'][:max(170, ctx * 18)]}")
 
 
-def render_with_budget(parser, args, results, used, ctx, warnings, details, status):
+def render_with_budget(parser, args, results, used, ctx, warnings, details, status, truncated=False):
+    compact_lines = {} if getattr(args, "compact", False) and not args.json else None
+
     def payload(truncated=False):
         with redirect_stdout(io.StringIO()) as output:
             render(args.term, results, used, ctx, args.json, warnings, status, args.status,
-                   args.all_matches, details, truncated)
+                   args.all_matches, details, truncated, compact_lines)
         return output.getvalue()
 
-    value = payload()
+    value = payload(truncated)
     budget = args.max_output
     if len(value.encode("utf-8")) <= budget:
-        sys.stdout.write(value)
+        if compact_lines is not None:
+            remaining = budget - len(value.encode("utf-8"))
+            explanations = [(id(row), explanation) for result in results if result["source"] == "knowledge"
+                            for row in result.get("hits", ())
+                            if (explanation := knowledge_explanation(row, args.intent))]
+            for index, (identity, explanation) in enumerate(explanations):
+                label = "תיאור" if explanation["kind"] == "description" else "קטע התאמה"
+                prefix = f"     {label}: "
+                text = explanation["text"].encode("utf-8")
+                available = remaining // (len(explanations) - index) - len(prefix.encode("utf-8")) - 1
+                if available < len(text):
+                    if available < 12:
+                        continue
+                    text = text[:available - 3].decode("utf-8", errors="ignore").rstrip().encode("utf-8") + "…".encode()
+                line = prefix + text.decode("utf-8")
+                compact_lines[identity] = line
+                remaining -= len(line.encode("utf-8")) + 1
+        sys.stdout.write(payload(truncated))
         return
     # Shorten explanatory text first. Keep identity, open commands and error records intact.
     for result in results:
@@ -1958,6 +2011,8 @@ def render_with_budget(parser, args, results, used, ctx, warnings, details, stat
         if not lists:
             for warning in warnings:
                 print(warning, file=sys.stderr)
+            if compact_lines is not None:
+                parser.error("--max-output קטן מכדי להציג פרטי פתיחה")
             parser.error("--max-output קטן מכדי להציג את מצב הבקשה")
         result, key, rows = max(lists, key=lambda row: len(row[2]))
         keep = min(len(rows) - 1, int(len(rows) * budget / size))
@@ -2086,8 +2141,11 @@ def applied_filters(parser, args, used):
 
 
 def main():
-    if os.environ.get("ASK_REMOTE"):
-        return remote(os.environ["ASK_REMOTE"], sys.argv[1:])
+    remote_base = os.environ.get("ASK_REMOTE")
+    argv = sys.argv[1:]
+    split = argv.index("--") if "--" in argv else len(argv)
+    if remote_base and "--compact" not in argv[:split]:
+        return remote(remote_base, argv)
     # ‏`ask session <id>` כתת-פקודה; -- מאפשר מזהה מלא שמתחיל במקף.
     # 🛑 המרכאות של ה-shell אינן מבדילות: `ask "session" -n 1` מגיע כ-
     # ['ask','session','-n','1'] בדיוק כמו בלעדיהן. לכן ההבחנה היא על
@@ -2166,7 +2224,10 @@ def main():
                    help="בלי סינון מילה-שלמה בשיחות (ה-FTS הוא trigram: rust⊂trust)")
     p.add_argument("--stem", action="store_true",
                    help="הרחבת גזירה (inotify→notify/notifier). כבוי — recoll הוא צורה מדויקת")
-    p.add_argument("--json", action="store_true")
+    output_format = p.add_mutually_exclusive_group()
+    output_format.add_argument("--json", action="store_true")
+    output_format.add_argument("--compact", action="store_true",
+                               help="תוצאות ידע עם פרטי פתיחה ושורת הסבר אחת")
     p.add_argument("--status", action="store_true", help="בדיקת זמינות המקורות שנבחרו ומועד סנכרון הסשנים")
     args = p.parse_args()
     args.term = args.term.strip() if args.term is not None else None
@@ -2177,6 +2238,8 @@ def main():
         p.error("--max-output חייב להיות חיובי")
     if args.limit is not None and args.limit < 1:
         p.error("-n חייב להיות חיובי")
+    if args.compact and args.status:
+        p.error("--compact מיועד לחיפוש תוצאות")
 
     fields = recoll_fields_in(args.term)
     used, excluded = search_sources(p, args, fields)
@@ -2185,6 +2248,25 @@ def main():
     no_term = not args.term
     field_only = bool(args.knowledge_options["filters"] or args.intent == "history") and used == ["knowledge"]
     reading_comms = no_term and not args.status and not field_only
+    if args.compact and reading_comms:
+        p.error("--compact מיועד לחיפוש תוצאות")
+    if remote_base:
+        # Render the ordinary JSON contract in the client. A remote engine can
+        # keep serving the same requests, including before this option existed.
+        request = [arg for arg in argv[:split] if arg != "--compact"]
+        request += ["--json", "--max-output=2000000", *argv[split:]]
+        reply = remote_request(remote_base, request)
+        sys.stderr.write(reply.get("stderr", ""))
+        raw = reply.get("stdout", "")
+        if raw:
+            try:
+                data = json.loads(raw)
+            except ValueError:
+                die("שרת ask לא החזיר פלט JSON לתצוגה הקצרה")
+            render_with_budget(p, args, data["results"], data["sources"], data["context"],
+                               data.get("warnings", []), data.get("warning_details", []), data["status"],
+                               truncated=bool(data.get("output_truncated")))
+        return int(reply.get("code", 1))
     bounds = (None, None)
     if args.since or args.until:
         bounds = timestamp_limits(args.since, args.until)

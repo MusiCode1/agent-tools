@@ -194,6 +194,9 @@ class Search:
         self.ask_path = os.path.expanduser(config["ask"])
         self.documents = Documents(config["roots"], config["obsidian"])
         self.sessions = Sessions(load_ask(self.ask_path))
+        self.knowledge_explanation = getattr(self.sessions.ask, "knowledge_explanation", None)
+        if self.knowledge_explanation is None and Path(DEFAULTS["ask"]).is_file():
+            self.knowledge_explanation = load_ask(DEFAULTS["ask"]).knowledge_explanation
         self.slots = threading.BoundedSemaphore(8)
 
     def ask(self, *args):
@@ -241,7 +244,8 @@ class Search:
         flag = "--knowledge" if source == "docs" else "--diary"
         result = self.ask("--json", flag, *KNOWLEDGE_INTENTS.get(intent, ()), "-n", str(limit),
                           "--context", "16", "--", query)
-        return {**self.document_reply(result["results"][0]), "stale": bool(result.get("warnings"))}
+        return {**self.document_reply(result["results"][0], intent if source == "docs" else None),
+                "stale": bool(result.get("warnings"))}
 
     def troubleshoot(self, term, limit):
         knowledge_query = self.sessions.ask.recoll_fields_in(term)
@@ -250,26 +254,30 @@ class Search:
         parts = {}
         for item in result["results"]:
             docs = item["source"] == "knowledge"
-            reply = self.document_reply if docs else self.session_reply
             parts["docs" if docs else "sessions"] = (
-                {"error": "failed" if docs else "unreachable"} if item.get("error") else reply(item))
+                {"error": "failed" if docs else "unreachable"} if item.get("error") else
+                self.document_reply(item, "troubleshoot") if docs else self.session_reply(item))
         if knowledge_query:
             parts["sessions"] = {"error": "knowledge_query"}
         if part := parts.get("docs"):
             part["stale"] = any(w.get("source") == "knowledge" for w in result.get("warning_details", []))
         return {"parts": parts}
 
-    def document_reply(self, result):
+    def document_reply(self, result, intent=None):
         if result.get("error"):
             raise SearchError("failed")
         hits = {}
         for hit in result["hits"]:
             target = self.documents.locate(hit["path"])
             if target is not None and str(target) not in hits:
-                hits[str(target)] = {**self.documents.describe(target),
-                                     **{key: hit[key] for key in HIT_FIELDS if key in hit},
-                                     "title": hit.get("kbtitle") or hit["title"],
-                                     "text": " … ".join(s["text"] for s in hit["snippets"])}
+                row = {**self.documents.describe(target),
+                       **{key: hit[key] for key in HIT_FIELDS if key in hit},
+                       "title": hit.get("kbtitle") or hit["title"],
+                       "text": " … ".join(s["text"] for s in hit.get("snippets", ()))}
+                if (intent is not None and self.knowledge_explanation is not None
+                        and (explanation := self.knowledge_explanation(hit, intent))):
+                    row["explanation"] = explanation
+                hits[str(target)] = row
         return {"hits": list(hits.values()), **({"fallback": True} if result.get("fallback") else {})}
 
     @staticmethod

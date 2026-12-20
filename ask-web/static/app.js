@@ -8,6 +8,7 @@ const SOURCES = ['comms', 'diary', 'docs', 'sessions'];
 const FEW = 4;
 let searchAbort, openAbort;
 let shown = {};
+let redrawDocs;
 const classifications = new Map();
 
 class ApiError extends Error {}
@@ -46,6 +47,7 @@ function state() {
     src: SOURCES.includes(src) ? src : 'all',
     since: Object.hasOwn(t.since, since) ? since : '',
     intent: Object.hasOwn(t.intents, intent) ? intent : '',
+    display: params.get('display') === 'compact' ? 'compact' : '',
     open: params.get('open') ?? '',
   };
 }
@@ -70,9 +72,10 @@ function notice(title, text, ...more) {
 const lifecycle = (h) => Object.hasOwn(t.lifecycle, h.effective_lifecycle)
   ? h.effective_lifecycle : 'unknown';
 
-function badges(h) {
+function badges(h, concise = false) {
   const status = lifecycle(h);
-  const labels = [t.kinds[h.kind], t.lifecycle[status], t.decisions[h.decision_status]];
+  const kind = t.kinds[h.kind] ?? (concise ? t.groups[h.group] ?? t.groups.unclassified : null);
+  const labels = [kind, t.lifecycle[status], t.decisions[h.decision_status]];
   return el('span', { className: 'badges' },
     ...labels.filter((label) => typeof label === 'string').map((label) => el('span', {}, label)));
 }
@@ -94,7 +97,7 @@ function readerClassification() {
     lifecycle(h) === 'history' ? el('p', { className: 'hint' }, t.historical) : '');
 }
 
-function hit(source, h) {
+function hit(source, h, concise = false) {
   let open, title, meta, date, text;
   if (source === 'comms') {
     const who = h.from_me ? t.me : h.sender;
@@ -119,12 +122,19 @@ function hit(source, h) {
       date = indexedDate(h.decided_on || h.verified_on);
     }
   }
+  const explanation = h.explanation;
+  const label = Object.hasOwn(t.explanation, explanation?.kind) ? t.explanation[explanation.kind] : '';
+  const excerpt = concise
+    ? label && explanation.text && el('span', { className: 'explanation' },
+      el('span', { className: 'explanation-label' }, `${label}:`),
+      el('bdi', { className: 'snippet', title: explanation.text }, explanation.text))
+    : el('span', { className: 'snippet', dir: direction(text) }, text);
   const node = el('a', { className: 'hit', href: address({ open }) },
     el('span', { className: 'row' }, el('bdi', { className: 'name' }, title),
       typeof date === 'string' ? el('time', {}, date) : date),
     el('span', { className: 'sub' }, trail(meta, source === 'docs' || source === 'diary' ? ' ‹ ' : ' · ')),
-    source === 'docs' ? badges(h) : '',
-    el('span', { className: 'snippet', dir: direction(text) }, text));
+    source === 'docs' ? badges(h, concise) : '',
+    excerpt || '');
   node.dataset.open = open;
   return node;
 }
@@ -136,17 +146,18 @@ function searchSources(s) {
   return s.src === 'all' ? supported : supported.filter((source) => source === s.src);
 }
 
-function renderHits(body, source, result, regex, compact) {
+function renderHits(body, source, result, regex, overview) {
   if (result.error) {
     body.replaceChildren(el('p', { className: 'hint error' }, sentence(new ApiError(result.error))));
     return;
   }
   const { hits, stale, fallback } = result;
-  const few = compact ? hits.slice(0, FEW) : hits;
+  const few = overview ? hits.slice(0, FEW) : hits;
+  const concise = source === 'docs' && state().display === 'compact';
   body.replaceChildren();
   if (fallback) body.append(el('p', { className: 'hint' }, t.fallback));
-  if (source === 'docs') {
-    // Keep the order returned by the engine, including the first group in ranked results.
+  if (source === 'docs' && !concise) {
+    // The detailed view inserts groups in the order of their first result.
     const groups = new Map();
     for (const h of few) {
       const key = Object.hasOwn(t.groups, h.group) ? h.group : 'unclassified';
@@ -157,7 +168,7 @@ function renderHits(body, source, result, regex, compact) {
       body.append(el('section', { className: 'result-group' },
         el('h3', {}, t.groups[key], el('bdi', {}, ` (${children.length})`)), ...children));
     }
-  } else body.append(...few.map((h) => hit(source, h)));
+  } else body.append(...few.map((h) => hit(source, h, concise)));
   for (const snippet of body.querySelectorAll('.snippet, .name')) highlight(snippet, regex);
   if (!few.length) body.append(el('p', { className: 'hint' }, t.empty));
   if (few.length < hits.length) body.append(el('a', { className: 'more', href: address({ src: source, open: '' }) }, t.more));
@@ -180,7 +191,10 @@ async function fill(bodies, s, regex, signal) {
     const result = await api('search', params, signal);
     if (signal.aborted) return;
     for (const [source, body] of bodies) {
-      renderHits(body, source, combined ? result.parts?.[source] ?? { error: 'failed' } : result, regex, compact);
+      const part = combined ? result.parts?.[source] ?? { error: 'failed' } : result;
+      const redraw = () => renderHits(body, source, part, regex, compact);
+      if (source === 'docs') redrawDocs = redraw;
+      redraw();
     }
   } catch (error) {
     if (error.name === 'AbortError') return;
@@ -191,6 +205,7 @@ async function fill(bodies, s, regex, signal) {
 function search(s) {
   searchAbort?.abort();
   searchAbort = new AbortController();
+  redrawDocs = undefined;
   classifications.clear();
   const list = $('list');
   list.scrollTop = 0;
@@ -331,16 +346,22 @@ function apply() {
   if (shown.q !== s.q || document.activeElement !== $('q')) $('q').value = s.q;
   $('since').value = s.since;
   $('intent').value = s.intent;
+  $('display').value = s.display;
+  $('display').hidden = !searchSources(s).includes('docs');
   for (const chip of $('sources').children) {
     chip.href = address({ src: chip.dataset.source, open: '' });
     chip.toggleAttribute('aria-current', chip.dataset.source === s.src);
   }
   const searchChanged = ['q', 'src', 'since', 'intent'].some((key) => shown[key] !== s[key]);
   const openChanged = shown.open !== s.open;
+  const displayChanged = shown.display !== s.display;
   shown = s;
   if (searchChanged) search(s);
-  else for (const node of document.querySelectorAll('.hit')) node.href = address({ open: node.dataset.open });
-  if (openChanged || searchChanged) read(s);
+  else {
+    if (displayChanged) redrawDocs?.();
+    for (const node of document.querySelectorAll('.hit')) node.href = address({ open: node.dataset.open });
+  }
+  if (openChanged || searchChanged || (displayChanged && s.open)) read(s);
   if (openChanged && s.open && matchMedia('(max-width: 839px)').matches) $('reader').focus();
 }
 
@@ -350,10 +371,12 @@ function start() {
   Object.assign($('q'), { placeholder: t.placeholder, ariaLabel: t.placeholder });
   $('since').ariaLabel = t.sinceLabel;
   $('intent').ariaLabel = t.intentLabel;
+  $('display').ariaLabel = t.displayLabel;
   $('sources').ariaLabel = t.sourceLabel;
   // Object keys that look like numbers come first, so the empty choice is added explicitly.
   for (const value of ['', '7', '30', '365']) $('since').append(el('option', { value }, t.since[value]));
   for (const [value, label] of Object.entries(t.intents)) $('intent').append(el('option', { value }, label));
+  for (const [value, label] of Object.entries(t.displays)) $('display').append(el('option', { value }, label));
   for (const source of ['all', ...SOURCES]) {
     const chip = el('a', { className: 'chip' }, t.sources[source]);
     chip.dataset.source = source;
@@ -367,6 +390,7 @@ function start() {
   });
   $('since').addEventListener('change', () => go({ since: $('since').value, open: '' }));
   $('intent').addEventListener('change', () => go({ intent: $('intent').value, open: '' }));
+  $('display').addEventListener('change', () => go({ display: $('display').value }));
   addEventListener('hashchange', apply);
   addEventListener('keydown', (event) => {
     if (event.ctrlKey || event.metaKey || event.altKey) return;

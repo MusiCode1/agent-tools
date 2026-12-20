@@ -5,6 +5,9 @@ export const t = {
   sources: { all: 'הכול', comms: 'הודעות', diary: 'יומן', docs: 'מסמכים', sessions: 'שיחות עם סוכנים' },
   sourceLabel: 'מקור חיפוש',
   intentLabel: 'מטרת חיפוש',
+  displayLabel: 'תצוגת מסמכים',
+  displays: { '': 'תצוגה מפורטת', compact: 'תצוגה קצרה' },
+  explanation: { description: 'תיאור', match: 'קטע התאמה' },
   intents: {
     '': 'חיפוש כללי', howto: 'נוהל בתוקף', runbooks: 'רנבוקים בלבד', troubleshoot: 'איתור תקלה',
     facts: 'עובדות', decisions: 'הכרעות', docs: 'איתור מסמכים', code: 'איתור קוד',
