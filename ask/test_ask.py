@@ -286,7 +286,8 @@ class QuerySuggestionTest(unittest.TestCase):
         result = {"hits": [], "text_status": "ok", "metadata": "ok",
                   "last_index_success": now.isoformat()}
         term = "מידע על Widget cache"
-        with patch.object(ask, "refresh_status", return_value=([{"status": "ready"}], None)) as freshness:
+        ready = {"status": "ready", "last_checked_at": now.isoformat()}
+        with patch.object(ask, "refresh_status", return_value=([ready], None)) as freshness:
             suggest = ask.query_suggestion
             self.assertEqual(suggest(term, False, {"intent": "docs"}, result, "/state", "/index"),
                              {"query": "Widget cache", "kind": "remove_framing"})
@@ -310,7 +311,10 @@ class QuerySuggestionTest(unittest.TestCase):
                 with self.subTest(change=change):
                     self.assertIsNone(suggest(term, False, {}, {**result, **change}, "/state", "/index"))
             for state in [([], None), ([{"status": "pending"}], None),
-                          ([{"status": "ready"}], {"status": "running"})]:
+                          ([ready], {"status": "running"}),
+                          ([{"status": "ready"}], None),
+                          ([{**ready, "last_checked_at": (now - timedelta(days=7)).isoformat()}], None),
+                          ([{**ready, "last_checked_at": (now + timedelta(hours=1)).isoformat()}], None)]:
                 freshness.return_value = state
                 self.assertIsNone(suggest(term, False, {}, result, "/state", "/index"))
 

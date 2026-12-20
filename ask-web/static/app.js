@@ -214,7 +214,7 @@ function renderHits(body, source, result, regex, overview) {
   } else body.append(...few.map((h) => hit(source, h, concise)));
   for (const snippet of body.querySelectorAll('.snippet, .name')) highlight(snippet, regex);
   if (!few.length) body.append(el('p', { className: 'hint' }, t.empty));
-  if (few.length < hits.length) body.append(el('a', { className: 'more', href: address({ src: source, open: '' }) }, t.more));
+  if (few.length < hits.length) body.append(el('a', { className: 'more', href: address({ src: source, retry: '', open: '' }) }, t.more));
   if (stale) body.append(el('p', { className: 'hint' }, t.stale));
   select(state().open);
   readerClassification();
@@ -421,7 +421,7 @@ function apply() {
   $('mode').value = s.mode;
   $('mode').hidden = $('display').hidden = !searchSources(s).includes('docs');
   for (const chip of $('sources').children) {
-    chip.href = address({ src: chip.dataset.source, open: '' });
+    chip.href = address({ src: chip.dataset.source, retry: '', open: '' });
     chip.toggleAttribute('aria-current', chip.dataset.source === s.src);
   }
   const searchChanged = ['q', 'retry', 'src', 'since', 'intent', 'mode'].some((key) => shown[key] !== s[key]);
