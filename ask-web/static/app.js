@@ -139,7 +139,7 @@ function hit(source, h, concise = false) {
     date = when(h.ts);
     text = h.text;
   } else {
-    open = `doc:${h.path}`;
+    open = `doc:${h.reader ?? h.path}`;
     title = h.title || h.name;
     meta = h.where;
     text = h.text;

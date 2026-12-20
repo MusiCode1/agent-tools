@@ -356,6 +356,7 @@ LANGUAGE_PREFIXES = "ובהלמשכ"
 LANGUAGE_ALTERNATIVES = 8
 INDEXED_TEXT_LIMIT = 256_000
 INDEXED_TEXT_RESULTS = 24
+DOCUMENT_PROOF_BYTES = 2_000_000  # ask-web's document reader limit
 
 
 def recoll_fields_in(term):
@@ -492,6 +493,23 @@ def knowledge_generation():
             if target.parent == base / "ask-generations" and target.is_dir():
                 base = target
         yield str(base), state
+
+
+def document_proof_revisions(confdir, prefixes):
+    """Use only the completed receipt in the locked, published generation."""
+    generation = Path(confdir)
+    if (generation.parent != Path(CONF_KNOW).resolve() / "ask-generations"
+            or not generation.name.startswith("generation-")):
+        return {}
+    marker, completed = index_cycle(confdir)
+    if marker != "ok" or not completed:
+        return {}
+    receipt = _read_json(generation / "ask-index-status.json")
+    revisions = receipt.get("repositories") if isinstance(receipt, dict) else None
+    if not isinstance(revisions, dict):
+        return {}
+    return {prefix: revisions[Path(prefix).name] for prefix in prefixes
+            if _valid_sha(revisions.get(Path(prefix).name))}
 
 
 def recoll_metadata(db, confdir, needed):
@@ -987,7 +1005,23 @@ def indexed_excerpt(text, patterns, preferred, native, ctx):
             "match": [at, at + end - start]}
 
 
-def display_knowledge_snippets(db, expr, stem, rows, patterns, preferred, ctx):
+def document_proof(doc, text, revisions):
+    """For plain UTF-8 documents, fingerprint the complete stored body."""
+    url = doc.get("url") or ""
+    if (not url.startswith("file://") or doc.get("ipath")
+            or doc.get("mtype") not in {"text/markdown", "text/plain"} or not text):
+        return None
+    path = Path(recoll_path(url))
+    for prefix, revision in revisions.items():
+        if path != Path(prefix) and path.is_relative_to(prefix):
+            raw = text.encode("utf-8")
+            if len(raw) <= DOCUMENT_PROOF_BYTES and doc.get("dbytes") == str(len(raw)):
+                return {"path": str(path), "repository": Path(prefix).name, "revision": revision,
+                        "sha256": hashlib.sha256(raw).hexdigest()}
+    return None
+
+
+def display_knowledge_snippets(db, expr, stem, rows, patterns, preferred, ctx, proof_revisions):
     """Fetch text for selected rows by position, never by opening their paths."""
     text_query = db.query()
     try:
@@ -997,13 +1031,19 @@ def display_knowledge_snippets(db, expr, stem, rows, patterns, preferred, ctx):
     for index, (hit, doc, position) in enumerate(rows):
         fallback = [{**snippet, "provenance": "index_preview"} for snippet in hit["snippets"]]
         hit["snippets"] = fallback
-        if text_query is None or index >= INDEXED_TEXT_RESULTS or not patterns:
+        excerpt_requested = index < INDEXED_TEXT_RESULTS and patterns
+        proof_requested = any(Path(_knowledge_identity(doc)[0]).is_relative_to(prefix)
+                              for prefix in proof_revisions)
+        if text_query is None or not (excerpt_requested or proof_requested):
             continue
         try:
             text_query.scroll(position, "absolute")
             stored = text_query.fetchone()
             if stored is not None and _knowledge_identity(stored) == _knowledge_identity(doc):
-                if excerpt := indexed_excerpt(stored.get("text") or "", patterns, preferred, fallback, ctx):
+                text = stored.get("text") or ""
+                if proof_requested and (proof := document_proof(stored, text, proof_revisions)):
+                    hit["document_proof"] = proof
+                if excerpt_requested and (excerpt := indexed_excerpt(text, patterns, preferred, fallback, ctx)):
                     hit["snippets"] = [excerpt]
         except (AttributeError, RuntimeError, TypeError, ValueError):
             continue
@@ -1206,7 +1246,8 @@ def search_knowledge(db, q, confdir, term, limit, ctx, stem, options, *,
     if display_rows:
         patterns = excerpt_patterns(term)
         preferred = [part_re([form]) for row in expanded[1] for form in row["alternatives"]] if expanded else []
-        display_knowledge_snippets(db, expr, stem, display_rows, preferred + patterns, preferred, ctx)
+        display_knowledge_snippets(db, expr, stem, display_rows, preferred + patterns, preferred, ctx,
+                                   options.get("document_proof_revisions", {}))
     if ranking_trace is not None:
         if intent == "troubleshoot" and phrase:
             baseline = sorted(baseline, key=lambda row: snippet_phrase(snippets_for_display(row[1])),
@@ -1238,6 +1279,9 @@ def recoll_worker():
     try:
         if source == "knowledge":
             with knowledge_generation() as (confdir, state_dir):
+                if state_dir and options and options.get("document_proof_prefix"):
+                    options["document_proof_revisions"] = document_proof_revisions(
+                        confdir, options["document_proof_prefix"])
                 result = search_recoll(confdir, term, limit, ctx, source, stem, options,
                                        checkpoint=lambda baseline: print(json.dumps(baseline), flush=True))
                 if state_dir and options and options.get("status") and result.get("source") == "knowledge":
@@ -2573,6 +2617,7 @@ def knowledge_options(parser, args, fields):
             parser.error("--document-since דורש תאריך YYYY-MM-DD")
     return {"intent": args.intent, "filters": filters, "status": args.status,
             "original": args.original, "document_media": args.document_media, "document_since": args.document_since,
+            "document_proof_prefix": args.document_proof_prefix,
             "allow_history": args.intent == "history" or args.lifecycle == "history" or explicit_history,
             "exact_query": bool(fields or args.document_media or args.document_since)}
 
@@ -2654,6 +2699,7 @@ def main():
     p.add_argument("--original", action="store_true", help="חיפוש ידע לפי השאילתה המקורית בלבד")
     p.add_argument("--document-media", action="store_true", help="סוגי המדיה של מקור המסמכים באתר")
     p.add_argument("--document-since", metavar="YYYY-MM-DD", help="מסמכים מתאריך זה והלאה")
+    p.add_argument("--document-proof-prefix", action="append", default=[], help=argparse.SUPPRESS)
     p.add_argument("--include-tools", action="store_true", help="כולל פלט כלים בסשנים")
     p.add_argument("--all-matches", action="store_true", help="הצגת הודעות תואמות בנפרד בפלט הטקסט")
     p.add_argument("--max-output", "--max-output-bytes", type=int, default=320000, metavar="BYTES",

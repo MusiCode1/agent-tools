@@ -25,7 +25,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 sys.dont_write_bytecode = True
-from documents import Documents
+from documents import Documents, IndexedDocumentUnavailable
 from sessions import HIDDEN_TITLES, Sessions, load_ask, title_of
 
 HERE = Path(__file__).resolve().parent
@@ -37,6 +37,7 @@ DEFAULTS = {
     "ask": str(HERE.parent / "ask" / "ask"),
     "roots": ["~/Projects"],
     "obsidian": {},
+    "indexed_repositories": {},
     "access": None,
     "clients": [],
 }
@@ -190,9 +191,10 @@ def valid_argv(argv):
 # Search -------------------------------------------------------------------------
 
 class Search:
-    def __init__(self, config):
+    def __init__(self, config, document_key=None):
         self.ask_path = os.path.expanduser(config["ask"])
-        self.documents = Documents(config["roots"], config["obsidian"])
+        self.documents = Documents(config["roots"], config["obsidian"], config.get("indexed_repositories"),
+                                   document_key)
         self.sessions = Sessions(load_ask(self.ask_path))
         self.knowledge_explanation = getattr(self.sessions.ask, "knowledge_explanation", None)
         if self.knowledge_explanation is None and Path(DEFAULTS["ask"]).is_file():
@@ -250,6 +252,8 @@ class Search:
                 query = f"({term}) date:{since}/" if intent else f"{term} date:{since}/"
             if source == "docs" and not intent:
                 query += "".join(f" mime:{kind}" for kind in DOCUMENT_TYPES)
+        if source == "docs":
+            document_options += self.documents.proof_prefixes()
         flag = "--knowledge" if source == "docs" else "--diary"
         result = self.ask("--json", flag, *KNOWLEDGE_INTENTS.get(intent, ()), "-n", str(limit),
                           "--context", "16", *document_options, "--", query)
@@ -265,7 +269,7 @@ class Search:
         scope = "knowledge" if knowledge_query else "knowledge,sessions"
         mode = ["--original"] if original and hasattr(self.sessions.ask, "language_words") else []
         result = self.ask("--json", "--src", scope, "--troubleshoot", "-n", str(limit), "--context", "16",
-                          *mode, "--", term)
+                          *mode, *self.documents.proof_prefixes(), "--", term)
         parts = {}
         for item in result["results"]:
             docs = item["source"] == "knowledge"
@@ -294,9 +298,20 @@ class Search:
         hits = {}
         expansion_evidence = []
         for hit in result["hits"]:
-            target = self.documents.locate(hit["path"])
-            if target is not None and str(target) not in hits:
-                row = {**self.documents.describe(target),
+            mapping = self.documents.mapping(hit["path"])
+            if mapping:
+                if result.get("source") != "knowledge":
+                    continue
+                description, verified = self.documents.indexed_hit(mapping, hit.get("document_proof", {}))
+                if not verified:
+                    if description is not None:
+                        hits.setdefault(description["path"], {**description, "title": description["name"], "text": ""})
+                    continue
+            else:
+                target = self.documents.locate(hit["path"])
+                description = self.documents.describe(target) if target is not None else None
+            if description is not None and description["path"] not in hits:
+                row = {**description,
                        **{key: hit[key] for key in HIT_FIELDS if key in hit},
                        "title": hit.get("kbtitle") or hit["title"],
                        "text": " … ".join(s["text"] for s in hit.get("snippets", ()))}
@@ -306,7 +321,7 @@ class Search:
                 if (intent is not None and self.knowledge_explanation is not None
                         and (explanation := self.knowledge_explanation(hit, intent))):
                     row["explanation"] = explanation
-                hits[str(target)] = row
+                hits[description["path"]] = row
                 if hit.get("language_expanded"):
                     expansion_evidence.append(row["title"])
                     expansion_evidence.extend(s["text"] for s in row.get("snippets", ())
@@ -323,6 +338,33 @@ class Search:
         if result.get("scan_capped"):
             reply["scan_capped"] = True
         return reply
+
+    def read_document(self, path):
+        mapping = self.documents.mapping(path)
+        if not mapping:
+            return self.documents.read(path)
+        # A legacy path or relative link initiates a new lookup in the current index.
+        # An indexed search link always uses its signed reference and skips this lookup.
+        _, repo, inner = mapping
+        if inner is None:
+            raise IndexedDocumentUnavailable
+        target = repo.index_root / inner
+        filename = json.dumps(target.name, ensure_ascii=False)
+        directory = json.dumps(str(target.parent), ensure_ascii=False)
+        query = f"filename:{filename} dir:{directory}"
+        try:
+            reply = self.ask("--json", "--knowledge", "--original", "-n", "60",
+                             *self.documents.proof_prefixes(), "--", query)
+        except SearchError:
+            raise IndexedDocumentUnavailable from None
+        for result in reply["results"]:
+            if result.get("source") == "knowledge":
+                for hit in result.get("hits", ()):
+                    proof = hit.get("document_proof", {})
+                    if proof.get("path") == str(target):
+                        row, _ = self.documents.indexed_hit(mapping, proof)
+                        return self.documents.read(row["reader"])
+        raise IndexedDocumentUnavailable
 
     @staticmethod
     def session_reply(result):
@@ -438,6 +480,8 @@ class Handler(BaseHTTPRequestHandler):
         query = {k: v[0] for k, v in parse_qs(url.query).items()}
         try:
             result = self.api(url.path[len("/api/"):], query)
+        except IndexedDocumentUnavailable:
+            return self.send(404, {"error": "indexed_document_unavailable"})
         except UnsupportedSearch as error:
             return self.send(400, {"error": str(error)})
         except SearchError as error:
@@ -468,7 +512,7 @@ class Handler(BaseHTTPRequestHandler):
         if name == "knowledge-status":
             return search.knowledge_status()
         if name == "doc":
-            return search.documents.read(query.get("path", ""))
+            return search.read_document(query.get("path", ""))
         if name == "session":
             return search.sessions.read(query.get("id", ""))
         if name == "message":
@@ -528,7 +572,7 @@ class Server(ThreadingHTTPServer):
 class App:
     def __init__(self, config):
         self.key = signing_key()
-        self.search = Search(config)
+        self.search = Search(config, self.key)
         self.hosts = set(config["listen"])
         self.access = Access(config["access"]) if config["access"] else None
         self.clients = Clients(config["clients"])
