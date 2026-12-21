@@ -59,9 +59,13 @@ KNOWLEDGE_INTENTS = {
 INTENT_SOURCES = {intent: {"docs"} for intent in KNOWLEDGE_INTENTS}
 INTENT_SOURCES.update(troubleshoot={"docs", "sessions", "technical"}, sessions={"sessions"})
 HIT_FIELDS = ("group", "kind", "effective_lifecycle", "decision_status", "verified_on", "decided_on")
+SEARCH_STATUS_FIELDS = ("search_status", "search_checked_at")
 STATUS_FIELDS = ("text_status", "metadata", "last_index_success")
+UPDATE_FIELDS = ("update_status", "last_outcome", "last_checked_at", "last_success_at",
+                 "check_age_seconds", "success_age_seconds", "warning_after_seconds")
 REPO_FIELDS = ("id", "status", "sync_status", "last_checked_at", "last_synced_at",
-               "synced_revision", "indexed_revision")
+               "synced_revision", "indexed_revision", "last_indexed_at", "index_age_seconds", *UPDATE_FIELDS)
+SESSION_STATUS_ENV = ("ASK_SESSIONS_STATUS_FILE", "ASK_SESSIONS_STATUS_SOURCES")
 TYPES = {".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml"}
 HEADERS = {
     "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
@@ -208,9 +212,14 @@ class Search:
                                       timeout=30, stdin=subprocess.DEVNULL)
             except subprocess.TimeoutExpired:
                 raise SearchError("timeout") from None
-        if done.returncode:
+        flags = args[:args.index("--")] if "--" in args else args
+        # A structured failure can still carry update observations or other hits.
+        if done.returncode and not (done.returncode in (1, 2) and "--json" in flags and done.stdout.strip()):
             raise SearchError("failed")
-        return json.loads(done.stdout)
+        try:
+            return json.loads(done.stdout)
+        except ValueError:
+            raise SearchError("failed") from None
 
     def search(self, source, term, since, limit, intent="", original=False):
         if (intent or source == "technical") and source not in INTENT_SOURCES.get(intent, ()):
@@ -223,15 +232,18 @@ class Search:
             return self.troubleshoot(term, limit, original)
         if source == "sessions" and intent != "troubleshoot":
             try:
-                return {"hits": self.sessions.search(term, since, limit)}
-            except self.sessions.ask.SessionsConnectionError:
-                raise SearchError("unreachable") from None
+                hits = self.sessions.search(term, since, limit)
+            except self.sessions.ask.SessionsConnectionError as error:
+                denied = getattr(self.sessions.ask, "SessionsPermissionError", ())
+                raise SearchError("denied" if isinstance(error, denied) else "unreachable") from None
+            delayed = getattr(self.sessions.ask, "delayed_session_sources", None)
+            return {"hits": hits, **({"stale": True} if delayed and delayed() else {})}
         if source == "sessions":
             if self.sessions.ask.recoll_fields_in(term):
                 raise UnsupportedSearch("knowledge_query")
             extra = ["--since", since] if since else []
             result = self.ask("--json", "--sessions", "--troubleshoot", "-n", str(limit), *extra, "--", term)
-            return self.session_reply(result["results"][0])
+            return {**self.session_reply(result["results"][0]), "stale": self.update_warning(result, "sessions")}
         if source == "comms":
             extra = ["--since", since] if since else []
             result = self.ask("--json", "--comms", "-n", str(limit), *extra, "--", term)
@@ -258,8 +270,8 @@ class Search:
         result = self.ask("--json", flag, *KNOWLEDGE_INTENTS.get(intent, ()), "-n", str(limit),
                           "--context", "16", *document_options, "--", query)
         item = result["results"][0]
-        reply = {**self.document_reply(item, intent if source == "docs" else None),
-                 "stale": bool(result.get("warnings"))}
+        stale = self.update_warning(result, "knowledge") if source == "docs" else bool(result.get("warnings"))
+        reply = {**self.document_reply(item, intent if source == "docs" else None), "stale": stale}
         if source == "docs" and not original and not since:
             self.attach_suggestion(reply, item, result)
         return reply
@@ -273,17 +285,27 @@ class Search:
         parts = {}
         for item in result["results"]:
             docs = item["source"] == "knowledge"
-            parts["docs" if docs else "sessions"] = (
-                {"error": "failed" if docs else "unreachable"} if item.get("error") else
-                self.document_reply(item, "troubleshoot") if docs else self.session_reply(item))
+            if item.get("error"):
+                message = "failed" if docs else "unreachable"
+                part = {"error": "denied" if item.get("error_code") == "PERMISSION_DENIED" else message}
+            else:
+                part = self.document_reply(item, "troubleshoot") if docs else self.session_reply(item)
+            parts["docs" if docs else "sessions"] = part
         if knowledge_query:
             parts["sessions"] = {"error": "knowledge_query"}
-        if part := parts.get("docs"):
-            part["stale"] = any(w.get("source") == "knowledge" for w in result.get("warning_details", []))
+        if (part := parts.get("sessions")) and "hits" in part:
+            part["stale"] = self.update_warning(result, "sessions")
+        if (part := parts.get("docs")) and "hits" in part:
+            part["stale"] = self.update_warning(result, "knowledge")
             if not original and not knowledge_query and not any(p.get("error") for p in parts.values()):
                 item = next(item for item in result["results"] if item["source"] == "knowledge")
                 self.attach_suggestion(part, item, result)
         return {"parts": parts}
+
+    @staticmethod
+    def update_warning(result, source):
+        return any(row.get("source") == source and row.get("code") == "UPDATE_DELAYED"
+                   for row in result.get("warning_details", []))
 
     @staticmethod
     def attach_suggestion(reply, item, result):
@@ -294,7 +316,7 @@ class Search:
 
     def document_reply(self, result, intent=None):
         if result.get("error"):
-            raise SearchError("failed")
+            raise SearchError("denied" if result.get("error_code") == "PERMISSION_DENIED" else "failed")
         hits = {}
         expansion_evidence = []
         for hit in result["hits"]:
@@ -380,7 +402,7 @@ class Search:
     @staticmethod
     def session_reply(result):
         if result.get("error"):
-            raise SearchError("unreachable")
+            raise SearchError("denied" if result.get("error_code") == "PERMISSION_DENIED" else "unreachable")
         hits = []
         seen = set()
         for group in result.get("groups", []):
@@ -392,15 +414,35 @@ class Search:
         return {"hits": hits}
 
     def knowledge_status(self):
-        result = self.ask("--json", "--knowledge", "--status")["results"][0]
-        if result.get("error"):
-            raise SearchError("failed")
-        status = {key: result.get(key) for key in STATUS_FIELDS}
+        result = self.status_result("knowledge")
+        status = {**self.search_status(result), **{key: result.get(key) for key in STATUS_FIELDS}}
         status["repositories"] = [{key: row.get(key) for key in REPO_FIELDS}
                                   for row in result.get("repositories", [])]
+        if index := result.get("index_update"):
+            status["index_update"] = {key: index.get(key) for key in UPDATE_FIELDS}
         if refresh := result.get("index_refresh"):
             status["index_refresh"] = {"status": refresh.get("status"), "at": refresh.get("at")}
         return status
+
+    def sessions_status(self):
+        result = self.status_result("sessions")
+        status = self.search_status(result)
+        status["machines"] = [{key: row.get(key) for key in ("id", *UPDATE_FIELDS)}
+                              for row in result.get("machines", [])]
+        return status
+
+    def status_result(self, source):
+        payload = self.ask("--json", "--" + source, "--status")
+        result = next((row for row in payload["results"] if row["source"] == source), {})
+        if result.get("search_status") == "denied" or result.get("error_code") == "PERMISSION_DENIED":
+            return {key: result.get(key) for key in SEARCH_STATUS_FIELDS} | {"search_status": "denied"}
+        return result
+
+    @staticmethod
+    def search_status(result):
+        legacy = "error" if result.get("error") else result.get("status", result.get("text_status"))
+        return {"search_status": result.get("search_status", legacy) or "unknown",
+                "search_checked_at": result.get("search_checked_at")}
 
     @staticmethod
     def reply(result, hits):
@@ -427,6 +469,10 @@ class Search:
                     "ASK_ENRICHMENT_POLICY", "ASK_ENRICHMENT_PROJECTS", "ASK_SEARCH_TELEMETRY"):
             if value := os.environ.get(key):
                 env[key] = value
+        if sources is None or "sessions" in sources:
+            for key in SESSION_STATUS_ENV:
+                if value := os.environ.get(key):
+                    env[key] = value
         if sources is not None:
             env["ASK_SOURCES"] = ",".join(sources)
         with self.slots:
@@ -590,6 +636,8 @@ class Handler(BaseHTTPRequestHandler):
                                  query.get("mode") == "original")
         if name == "knowledge-status":
             return search.knowledge_status()
+        if name == "sessions-status":
+            return search.sessions_status()
         if name == "doc":
             return search.read_document(query.get("path", ""))
         if name == "session":

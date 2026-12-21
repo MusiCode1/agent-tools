@@ -11,10 +11,12 @@ import tempfile
 import threading
 import time
 import unittest
+import subprocess
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
+from unittest.mock import patch
 
 sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
@@ -29,8 +31,15 @@ if sys.argv[1] == "env":
     sys.exit(5)
 elif sys.argv[1] == "refresh-env":
     print(os.environ.get("ASK_REFRESH_STATE", "-"))
+elif sys.argv[1] == "sessions-status-env":
+    print(os.environ.get("ASK_SESSIONS_STATUS_FILE", "-"))
 elif sys.argv[1] == "msg":
     print(json.dumps({"conversation": {"name": "Example"}, "messages": [{"ref": sys.argv[2], "text": "hi"}]}))
+elif "--status" in sys.argv and "--sessions" in sys.argv:
+    print(json.dumps({"results": [{"source": "sessions", "search_status": "error",
+        "error": "private diagnostic", "last_sync": {"private-origin": None},
+        "machines": [{"id": "public-fixture", "update_status": "ok", "private": "ignored"}]}]}))
+    sys.exit(1)
 elif "--status" in sys.argv:
     print(json.dumps({"results": [{"source": "knowledge", "text_status": "ok", "metadata": "ok",
         "last_index_success": "2026-01-31T12:00:00Z", "backend": "internal",
@@ -138,7 +147,7 @@ class ServerTest(unittest.TestCase):
                          [{"term": "מטמון", "alternatives": ["cache"]}])
 
     def test_only_paired_devices_can_search(self):
-        for name in ("search", "doc", "session", "message", "knowledge-status", "anything"):
+        for name in ("search", "doc", "session", "message", "knowledge-status", "sessions-status", "anything"):
             self.assertEqual(self.api(name, q="x")[0], 401, name)
         self.pair()
         self.assertEqual(self.api("search", src="docs", q="x")[0], 200)
@@ -217,6 +226,9 @@ class ServerTest(unittest.TestCase):
         os.environ["ASK_REFRESH_STATE"] = "/fixture/refresh"
         self.addCleanup(os.environ.pop, "ASK_REFRESH_STATE", None)
         self.assertEqual(cli(["refresh-env"], tokens["narrow"])[1]["stdout"], "/fixture/refresh\n")
+        with patch.dict(os.environ, {"ASK_SESSIONS_STATUS_FILE": "/fixture/status.json"}):
+            self.assertEqual(cli(["sessions-status-env"], tokens["narrow"])[1]["stdout"], "-\n")
+            self.assertEqual(cli(["sessions-status-env"], tokens["open"])[1]["stdout"], "/fixture/status.json\n")
         for token in (None, "t-wrong", "t-open "[:-2]):
             self.assertEqual(cli(["env"], token)[0], 401, token)
         self.assertEqual(cli(["env"], Authorization="Basic t-open")[0], 401)
@@ -342,6 +354,57 @@ class ServerTest(unittest.TestCase):
         self.assertNotIn("secret", result["index_refresh"])
         self.server.app.search.ask = lambda *args: {"results": [{"source": "knowledge", "text_status": "ok"}]}
         self.assertEqual(self.api("knowledge-status")[1]["repositories"], [])
+
+    def test_sessions_search_error_preserves_update_observation_for_paired_device(self):
+        self.pair()
+        status, result = self.api("sessions-status", src="diary", argv="--comms")
+        self.assertEqual(status, 200)
+        self.assertEqual(result["search_status"], "error")
+        self.assertEqual(result["machines"][0]["update_status"], "ok")
+        self.assertNotIn("private", json.dumps(result))
+        self.assertNotIn("last_sync", result)
+
+    def test_remote_status_uses_token_source_scope(self):
+        import hashlib
+        token = "fixture-client"
+        key = hashlib.sha256(token.encode()).hexdigest()
+        ask_path = HERE.parent / "ask" / "ask"
+        self.server.app.search.ask_path = str(ask_path)
+        home = self.doc.parent.parent
+        token_file = home / "token"
+        token_file.write_text(token)
+        receipt = home / "receipt.json"
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        receipt.write_text(json.dumps({"schema": 1, "sources": {
+            "public-fixture": {"outcome": "ok", "last_checked_at": stamp, "last_success_at": stamp},
+        }}))
+        server_env = {"HOME": str(home), "PATH": os.defpath, "SESSIONS_DB_URL": (home / "absent.db").as_uri(),
+                      "ASK_SESSIONS_STATUS_FILE": str(receipt), "ASK_SESSIONS_STATUS_SOURCES": "public-fixture"}
+        remote_env = {**server_env, "ASK_REMOTE": f"http://{self.host}", "ASK_REMOTE_TOKEN_FILE": str(token_file)}
+        with patch.dict(os.environ, server_env, clear=True):
+            for scope, code in ((["sessions"], 1), (["knowledge"], 2)):
+                self.server.app.clients = self.web.Clients([{"name": "fixture", "sha256": key, "sources": scope}])
+                done = subprocess.run([sys.executable, "-B", ask_path, "--status", "--sessions", "--json"],
+                                      env=remote_env, capture_output=True, text=True, timeout=10)
+                self.assertEqual(done.returncode, code, done.stderr)
+                if code == 1:
+                    row = json.loads(done.stdout)["results"][0]
+                    self.assertEqual(row["search_status"], "error")
+                    self.assertEqual(row["machines"][0]["update_status"], "ok")
+                else:
+                    self.assertEqual(done.stdout, "")
+                    self.assertNotIn("public-fixture", done.stderr)
+
+    def test_combined_search_distinguishes_permission_from_no_matches(self):
+        self.pair()
+        search = self.server.app.search
+        search.ask = lambda *args: {"results": [
+            {"source": "knowledge", "hits": []},
+            {"source": "sessions", "error": "private diagnostic", "error_code": "PERMISSION_DENIED"},
+        ]}
+        status, result = self.api("search", src="technical", q="fixture", intent="troubleshoot")
+        self.assertEqual(status, 200)
+        self.assertEqual(result["parts"], {"docs": {"hits": [], "stale": False}, "sessions": {"error": "denied"}})
 
     def test_typed_terms(self):
         for typed, meant in (('  a   b ', 'a b'), ('"a b"', '"a b"'), ('"a b', 'a b'), ('מע"מ', 'מע"מ'),

@@ -13,6 +13,7 @@ import tempfile
 import textwrap
 import time
 import unittest
+from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 
@@ -82,8 +83,8 @@ class SessionLookupTest(unittest.TestCase):
             con.execute("create virtual table messages_fts using fts5(text, content='messages', content_rowid='rowid', tokenize='trigram')")
             con.execute("insert into messages_fts(messages_fts) values('rebuild')")
 
-    def ask(self, *args):
-        env = fixture_env(self.home)
+    def ask(self, *args, **env_overrides):
+        env = {**fixture_env(self.home), **env_overrides}
         return subprocess.run([sys.executable,str(ASK),*args],env=env,text=True,capture_output=True)
 
     def test_partial_search_survives_recoll_failures_in_both_orders(self):
@@ -117,20 +118,59 @@ class SessionLookupTest(unittest.TestCase):
                 self.assertEqual(knowledge["error_code"], "PERMISSION_DENIED")
                 self.assertNotIn("private diagnostic", result.stdout + result.stderr)
 
-    def test_sync_receipts_and_old_database(self):
-        def status():
-            result = self.ask("--status", "--sessions", "--json")
-            self.assertEqual(result.returncode, 0, result.stderr)
-            return json.loads(result.stdout)["results"][0]
-        self.assertEqual(status()["last_sync"], {"test-machine": None})
+    def test_session_update_observations_and_unavailable_database(self):
+        receipt = self.home / "status.json"
+        env = {"ASK_SESSIONS_STATUS_FILE": str(receipt),
+               "ASK_SESSIONS_STATUS_SOURCES": "quiet,failed,delayed,missing"}
+
+        def status(code=0):
+            result = self.ask("--status", "--sessions", "--json", **env)
+            self.assertEqual(result.returncode, code, result.stderr)
+            report = json.loads(result.stdout)["results"][0]
+            return report, {row["id"]: row for row in report.get("machines", [])}
+
+        now = datetime.now(timezone.utc)
+        recent = (now - timedelta(minutes=2)).isoformat()
+        old = (now - timedelta(minutes=90)).isoformat()
+        future = (now + timedelta(minutes=60)).isoformat()
+        report, rows = status()
+        self.assertEqual(report["search_status"], "ok")
+        self.assertTrue(all(row["update_status"] == "unknown" for row in rows.values()))
         with sqlite3.connect(self.home / "sessions.db") as con:
             con.execute("create table export_state(key text primary key, value text)")
             con.executemany("insert into export_state values (?,?)", [
-                ("sync:pulled:peer", "1780000000000"),
-                ("sync:completed:test-machine", "2020-05-03T02:01:00Z"),
-                ("sync:completed:bad", "yesterday")])
-        self.assertEqual(status()["last_sync"], {"test-machine": "2020-05-03T02:01:00Z",
-                                                "bad": None, "peer": None})
+                ("sync:pulled:missing", "1780000000000"), ("sync:completed:missing", recent)])
+        sources = {
+            "quiet": {"last_checked_at": recent, "last_success_at": recent, "outcome": "ok"},
+            "failed": {"last_checked_at": recent, "last_success_at": old, "outcome": "error",
+                       "error": "private host diagnostic"},
+            "delayed": {"last_checked_at": old, "last_success_at": old, "outcome": "ok"},
+            "missing": {"last_checked_at": future, "last_success_at": future, "outcome": "ok"},
+            "private-origin": {"last_checked_at": recent, "last_success_at": recent, "outcome": "ok"},
+        }
+        receipt.write_text(json.dumps({"schema": 1, "sources": sources}))
+        report, rows = status()
+        self.assertEqual({key: row["update_status"] for key, row in rows.items()},
+                         {"quiet": "ok", "failed": "error", "delayed": "delayed", "missing": "unknown"})
+        self.assertIsNone(report["last_sync"]["missing"])
+        self.assertGreater(rows["delayed"]["check_age_seconds"], 3600)
+        self.assertNotIn("private", json.dumps(report))
+        found = self.ask("hello", "--sessions", "--json", **env)
+        self.assertEqual(found.returncode, 0)
+        found = json.loads(found.stdout)
+        self.assertEqual(found["results"][0]["total"], 2)
+        self.assertEqual(found["warning_details"][0]["machines"], ["failed", "delayed"])
+        status_text = self.ask("--status", "--sessions", **env).stdout
+        self.assertIn("חיפוש זמין", status_text)
+        self.assertIn("כשל בעדכון", status_text)
+        self.assertIn("לא ידוע", status_text)
+        sources["failed"] = sources["quiet"]
+        receipt.write_text(json.dumps({"schema": 1, "sources": sources}))
+        self.assertEqual(status()[1]["failed"]["update_status"], "ok")
+        (self.home / "sessions.db").unlink()
+        report, rows = status(code=1)
+        self.assertEqual(report["search_status"], "error")
+        self.assertEqual(rows["quiet"]["update_status"], "ok")
 
     def test_corrupt_database_preserves_healthy_knowledge(self):
         fake_recoll(self.home)
@@ -792,10 +832,14 @@ class RemoteAndSourcesTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         report = json.loads(result.stdout)["results"][0]
         self.assertEqual(report["last_index_success"], "2025-01-01T00:00:00Z")
-        self.assertEqual(report["repositories"], [{"id": "public-docs", "synced_revision": "a" * 40,
+        self.assertEqual(len(report["repositories"]), 1)
+        expected = {"id": "public-docs", "synced_revision": "a" * 40,
             "indexed_revision": "a" * 40, "pending": False, "sync_status": "ok",
             "last_checked_at": "2025-01-02T00:00:00Z", "last_synced_at": "2025-01-02T00:00:00Z",
-            "status": "ready"}])
+            "status": "ready", "update_status": "delayed"}
+        self.assertEqual({key: report["repositories"][0][key] for key in expected}, expected)
+        self.assertEqual(report["index_update"]["update_status"], "delayed")
+        self.assertEqual(report["index_update"]["last_outcome"], "error")
         self.assertEqual(report["index_refresh"], {"status": "error", "at": "2025-01-03T00:00:00Z"})
         self.assertNotIn("raw error", result.stdout)
 
@@ -814,6 +858,38 @@ class RemoteAndSourcesTest(unittest.TestCase):
         report = json.loads(result.stdout)["results"][0]
         self.assertEqual(report["repositories"], [])
         self.assertNotIn("index_refresh", report)
+
+    def test_knowledge_status_separates_search_from_repo_and_index_updates(self):
+        fake_recoll(self.home)
+        conf = self.home / ".recoll"
+        state = self.home / "refresh"
+        state.mkdir()
+        now = datetime.now(timezone.utc)
+        checked = (now - timedelta(seconds=10)).isoformat()
+        completed = (now - timedelta(seconds=30)).isoformat()
+        (conf / "ask-index-status.json").write_text(json.dumps({
+            "schema": 1, "metadata": "ok", "last_index_success": completed,
+            "repositories": {"quiet": "a" * 40, "pending": "a" * 40},
+        }))
+        (state / "repos.json").write_text(json.dumps({"schema": 1, "repositories": {
+            "quiet": {"synced_revision": "a" * 40, "last_checked_at": checked, "sync_status": "ok"},
+            "pending": {"synced_revision": "b" * 40, "last_checked_at": checked, "sync_status": "ok"},
+            "failed": {"last_checked_at": checked, "sync_status": "error"},
+        }}))
+        (state / "index-attempt.json").write_text(json.dumps({
+            "schema": 1, "status": "error", "at": checked, "repositories": {"pending": "b" * 40},
+        }))
+        for mode, code, search_status in [("", 0, "ok"), ("open", 1, "error")]:
+            with self.subTest(mode=mode):
+                result = self.ask("--status", "--knowledge", "--json",
+                                  ASK_REFRESH_STATE=str(state), FIXTURE_RECOLL=mode)
+                self.assertEqual(result.returncode, code)
+                report = json.loads(result.stdout)["results"][0]
+                self.assertEqual(report["search_status"], search_status)
+                self.assertEqual(report["index_update"]["update_status"], "error")
+                self.assertEqual({row["id"]: row["update_status"] for row in report["repositories"]},
+                                 {"quiet": "ok", "pending": "error", "failed": "error"})
+                self.assertNotIn("private diagnostic", result.stdout + result.stderr)
 
     def test_total_failure_zero_hits_and_status_permissions(self):
         fake_recoll(self.home)

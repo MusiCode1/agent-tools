@@ -345,66 +345,85 @@ function select(open) {
   }
 }
 
-// Index freshness ---------------------------------------------------------------
+// Source status -----------------------------------------------------------------
 
 const f = t.freshness;
 
-function knowledgeState(status) {
-  const rows = status.repositories;
-  if (status.text_status === 'error' || status.metadata === 'error' || status.index_refresh?.status === 'error'
-    || rows.some((row) => row.status === 'error')) return 'error';
-  if (status.index_refresh?.status === 'running' || rows.some((row) => row.status === 'pending')) return 'pending';
-  const completed = Date.parse(status.last_index_success);
-  if (Date.now() - completed > 864e5) return 'old';
-  return completed && rows.length && rows.every((row) => row.status === 'ready') ? 'ready' : 'unknown';
-}
-
 function reportFields(fields) {
   return el('dl', {}, ...fields.flatMap(([label, value]) => [
-    el('dt', {}, label), el('dd', {}, value || f.repo.unknown),
+    el('dt', {}, label), el('dd', {}, value || f.unknown),
   ]));
 }
 
-function repository(row) {
-  return el('li', {},
-    el('h3', {}, el('bdi', {}, row.id)),
-    el('p', { className: 'repo-state' }, f.repo[row.status] ?? f.repo.unknown),
-    reportFields([
-      [f.syncLabel, f.sync[row.sync_status]],
-      [f.check, indexedDate(row.last_checked_at)],
-      [f.synced, indexedDate(row.last_synced_at)],
-      [f.syncedRevision, row.synced_revision && el('code', { dir: 'ltr' }, row.synced_revision)],
-      [f.indexedRevision, row.indexed_revision && el('code', { dir: 'ltr' }, row.indexed_revision)],
-    ]));
+function observedDate(stamp, age) {
+  const date = indexedDate(stamp);
+  if (!date) return null;
+  return el('span', {}, date, Number.isFinite(age) ? ` (${f.age(Math.floor(age / 60))})` : '');
 }
 
-async function loadFreshness(event) {
-  const label = $('freshness-label');
+function observation(row, more = []) {
+  const fields = [
+    [f.updateLabel, f.update[row.update_status] ?? f.unknown],
+    [f.check, observedDate(row.last_checked_at, row.check_age_seconds)],
+    [f.success, observedDate(row.last_success_at, row.success_age_seconds)],
+    ...(row.last_outcome === 'error' ? [[f.checkResult, f.failedCheck]] : []),
+    [f.threshold, row.warning_after_seconds && f.minutes(row.warning_after_seconds / 60)],
+  ];
+  return reportFields([...fields, ...more]);
+}
+
+function sourceRow(row, extra) {
+  return el('li', {},
+    el('h3', {}, el('bdi', {}, row.id)),
+    observation(row, extra));
+}
+
+function repository(row) {
+  return sourceRow({ ...row, update_status: row.update_status ?? row.status }, [
+    [f.completed, observedDate(row.last_indexed_at, row.index_age_seconds)],
+    [f.checkout, indexedDate(row.last_synced_at)],
+    [f.syncedRevision, row.synced_revision && el('code', { dir: 'ltr' }, row.synced_revision)],
+    [f.indexedRevision, row.indexed_revision && el('code', { dir: 'ltr' }, row.indexed_revision)],
+  ]);
+}
+
+function sourceStatus(title, status, knowledge) {
+  const rows = knowledge ? status.repositories : status.machines;
+  const details = knowledge ? observation(status.index_update ?? { last_success_at: status.last_index_success })
+    : el('p', { className: 'repo-state' }, f.cycle);
+  return el('section', { className: 'source-status' },
+    el('h2', {}, title),
+    reportFields([
+      [f.searchLabel, f.search[status.search_status] ?? f.unknown],
+      [f.searchCheck, indexedDate(status.search_checked_at)],
+      ...(knowledge && status.metadata === 'error' ? [[f.metadata, f.search.error]] : []),
+    ]),
+    status.search_status === 'denied' ? null : details,
+    status.search_status === 'denied' ? null : (rows?.length
+      ? el('ul', {}, ...rows.map(knowledge ? repository : (row) => sourceRow(row)))
+      : el('p', {}, f.missing)));
+}
+
+async function loadFreshness() {
   const body = $('freshness-body');
-  const retry = event?.currentTarget;
-  label.textContent = f.loading;
-  if (retry) retry.disabled = true;
-  let contents;
-  try {
-    const status = await api('knowledge-status', {});
-    const { repositories, index_refresh: refresh } = status;
-    label.textContent = f[knowledgeState(status)];
-    contents = [
-      reportFields([[f.completed, indexedDate(status.last_index_success)]]),
-      refresh && el('p', {}, f.refresh[refresh.status], ' ', indexedDate(refresh.at)),
-      repositories.length ? el('ul', {}, ...repositories.map(repository)) : el('p', {}, f.missing),
-    ];
-  } catch (error) {
-    if (error.name === 'AbortError') return;
-    label.textContent = error.message === 'offline' ? f.unknown : f.error;
-    contents = [el('p', { className: 'error' }, sentence(error))];
+  if (body.getAttribute('aria-busy') === 'true') return;
+  body.setAttribute('aria-busy', 'true');
+  $('freshness-label').textContent = f.loading;
+  const reports = await Promise.allSettled([api('knowledge-status', {}), api('sessions-status', {})]);
+  const contents = reports.map((result, index) => {
+    const title = index === 0 ? t.sources.docs : t.sources.sessions;
+    return result.status === 'fulfilled' ? sourceStatus(title, result.value, index === 0)
+      : el('section', { className: 'source-status' }, el('h2', {}, title), el('p', {}, f.unavailable));
+  });
+  const button = body.querySelector('button') ?? el('button', { type: 'button', className: 'button' }, f.reload);
+  if (!button.parentNode) {
+    button.addEventListener('click', loadFreshness);
+    body.append(button);
   }
-  const button = retry || body.querySelector('button')
-    || el('button', { type: 'button', className: 'button', onclick: loadFreshness }, f.reload);
-  button.disabled = false;
-  if (button.parentNode !== body) body.append(button);
   for (const child of [...body.children]) if (child !== button) child.remove();
-  for (const node of contents.filter(Boolean)) body.insertBefore(node, button);
+  for (const node of contents) body.insertBefore(node, button);
+  $('freshness-label').textContent = f.label;
+  body.removeAttribute('aria-busy');
 }
 
 // Reading -----------------------------------------------------------------------
@@ -538,7 +557,10 @@ function start() {
     }
   });
   apply();
-  loadFreshness();
+  $('freshness-label').textContent = f.label;
+  $('freshness').addEventListener('toggle', (event) => {
+    if (event.currentTarget.open) loadFreshness();
+  });
   if (!state().q) $('q').focus();
 }
 

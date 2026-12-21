@@ -33,6 +33,15 @@ WORDCH = "\\w\u0590-\u05ff"          # אות לצורך גבול-מילה, כו
 HEB_PREFIX = "[ובהלמשכ]{0,3}"        # ו/ה/ב/ל/מ/ש/כ נצמדות למילה, גם בצירופים (וכש, שב, מה)
 FTS_OPS = {"AND", "OR", "NOT", "NEAR"}
 GERSHAYIM = "\u05f4"
+SESSION_CHECK_SECONDS = 60 * 60  # Three scheduled 20-minute intervals.
+REPO_CHECK_SECONDS = 5 * 60     # One-minute polling with room for Git operations.
+INDEX_CHECK_SECONDS = 2 * 60 * 60  # Two scheduled hourly verifications.
+LOCAL_INDEX_CHECK_SECONDS = 24 * 60 * 60
+STATUS_ID = r"[A-Za-z0-9][A-Za-z0-9._-]{0,95}"
+UPDATE_LABELS = {"ok": "עדכני", "delayed": "עיכוב בעדכון", "error": "כשל בעדכון",
+                 "pending": "ממתין לאינדוקס", "unknown": "לא ידוע"}
+SEARCH_LABELS = {"ok": "זמין", "error": "נכשל", "denied": "גישה נדחתה", "unknown": "לא ידוע"}
+SOURCE_LABELS = {"knowledge": "ידע", "sessions": "שיחות עם סוכנים", "diary": "יומן", "comms": "הודעות"}
 
 
 class _Quiet:
@@ -397,28 +406,125 @@ def index_cycle(confdir):
         return "error", None
 
 
-def _utc_stamp(value):
+def _utc_stamp(value, now=None):
     if not isinstance(value, str) or "T" not in value:
         return None
     try:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-        if parsed.utcoffset() != timedelta(0) or parsed > datetime.now(timezone.utc):
+        if parsed.utcoffset() != timedelta(0) or parsed > (now or datetime.now(timezone.utc)):
             return None
         return parsed.isoformat().replace("+00:00", "Z")
     except ValueError:
         return None
 
 
-def _read_json(path):
+def _read_json(path, limit=1024 * 1024):
     try:
         with open(path, encoding="utf-8") as file:
-            return json.loads(file.read(1024 * 1024))
+            raw = file.read(limit + 1)
+            return json.loads(raw) if len(raw) <= limit else None
     except (OSError, ValueError):
         return None
 
 
 def _valid_sha(value):
     return value if isinstance(value, str) and re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", value) else None
+
+
+def stamp_age(stamp, now):
+    return int((now - datetime.fromisoformat(stamp)).total_seconds()) if stamp else None
+
+
+def update_observation(checked, success, outcome, threshold, now):
+    check_age = stamp_age(checked, now)
+    success_age = stamp_age(success, now)
+    if check_age is None:
+        status = "unknown"
+    elif check_age >= threshold:
+        status = "delayed"
+    elif outcome == "error":
+        status = "error"
+    elif outcome != "ok" or success_age is None:
+        status = "unknown"
+    elif success_age >= threshold:
+        status = "delayed"
+    else:
+        status = "ok"
+    return {"update_status": status, "last_outcome": outcome, "last_checked_at": checked,
+            "last_success_at": success, "check_age_seconds": check_age,
+            "success_age_seconds": success_age, "warning_after_seconds": threshold}
+
+
+def sessions_update_status(now):
+    """Read the operator's bounded, atomic maintenance receipt (schema 1).
+
+    Each public source ID maps to the finish time and outcome of its last
+    observed stage, plus the last verified success, if one is known. A stage
+    can succeed with zero new messages. The configured IDs define the scope
+    even when no receipt is available.
+    """
+    ids = list(dict.fromkeys(source.strip() for source in os.getenv("ASK_SESSIONS_STATUS_SOURCES", "").split(",")
+                             if re.fullmatch(STATUS_ID, source.strip())))[:32]
+    path = os.getenv("ASK_SESSIONS_STATUS_FILE", "")
+    receipt = _read_json(path, 32768) if ids and os.path.isabs(path) else None
+    valid = isinstance(receipt, dict) and type(receipt.get("schema")) is int and receipt["schema"] == 1
+    sources = receipt.get("sources") if valid else None
+    sources = sources if isinstance(sources, dict) else {}
+    rows = []
+    for source in ids:
+        item = sources.get(source)
+        item = item if isinstance(item, dict) else {}
+        checked = _utc_stamp(item.get("last_checked_at"), now)
+        success = _utc_stamp(item.get("last_success_at"), now)
+        outcome = item.get("outcome")
+        # A timestamp from a cursor or a malformed receipt is not a completed stage.
+        if (not checked or outcome not in ("ok", "error") or
+                (outcome == "ok" and not success) or
+                (success and datetime.fromisoformat(success) > datetime.fromisoformat(checked))):
+            checked = success = None
+            outcome = "unknown"
+        rows.append({"id": source, **update_observation(checked, success, outcome, SESSION_CHECK_SECONDS, now)})
+    return rows
+
+
+def delayed_session_sources():
+    return [row["id"] for row in sessions_update_status(datetime.now(timezone.utc))
+            if row["update_status"] in ("error", "delayed")]
+
+
+def index_warning_seconds():
+    return INDEX_CHECK_SECONDS if os.path.isabs(os.getenv("ASK_REFRESH_STATE", "")) else LOCAL_INDEX_CHECK_SECONDS
+
+
+def knowledge_update_status(result, now):
+    completed = _utc_stamp(result.get("last_index_success"), now) if result.get("index_cycle") == "ok" else None
+    threshold = index_warning_seconds()
+    refresh = result.get("index_refresh", {})
+    check = _utc_stamp(refresh.get("at")) or completed
+    outcome = refresh.get("status", "ok" if completed else "unknown")
+    index = update_observation(check, completed, outcome, threshold, now)
+    if outcome == "running" and index["update_status"] != "delayed":
+        index["update_status"] = ("delayed" if (index["success_age_seconds"] or 0) >= threshold
+                                  else "pending")
+    result["index_update"] = index
+    for row in result.get("repositories", []):
+        indexed = completed if row["indexed_revision"] else None
+        outcome = row["sync_status"]
+        check = row["last_checked_at"]
+        # For unchanged repositories a successful HEAD check is a successful sync.
+        # last_synced_at records when the checkout was moved.
+        sync = update_observation(check, check if outcome == "ok" else None, outcome, REPO_CHECK_SECONDS, now)
+        index_age = stamp_age(indexed, now)
+        if sync["update_status"] == "ok":
+            if row["status"] == "error":
+                sync["update_status"] = "error"
+            elif row["pending"]:
+                sync["update_status"] = "pending"
+            elif row["status"] == "unknown" or not indexed:
+                sync["update_status"] = "unknown"
+            elif index_age >= threshold:
+                sync["update_status"] = "delayed"
+        row.update(sync, last_indexed_at=indexed, index_age_seconds=index_age)
 
 
 def refresh_status(state_dir, confdir, receipt_completed):
@@ -446,7 +552,7 @@ def refresh_status(state_dir, confdir, receipt_completed):
 
     repos = []
     for rid, item in sorted(rows.items()):
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,95}", rid) or not isinstance(item, dict):
+        if not re.fullmatch(STATUS_ID, rid) or not isinstance(item, dict):
             continue
         synced = _valid_sha(item.get("synced_revision"))
         indexed_sha = _valid_sha(indexed.get(rid))
@@ -1785,8 +1891,18 @@ def recoll_worker():
                                 *(path for path in defaults if os.path.isabs(path))]
                     if prefixes and not options.get("status"):
                         options["document_proof_revisions"] = document_proof_revisions(confdir, prefixes)
-                result = search_recoll(confdir, term, limit, ctx, source, stem, options,
-                                       checkpoint=lambda baseline: print(json.dumps(baseline), flush=True))
+                diagnostic = options and options.get("status")
+                try:
+                    result = search_recoll(confdir, term, limit, ctx, source, stem, options,
+                                           checkpoint=lambda baseline: print(json.dumps(baseline), flush=True))
+                except PermissionError:
+                    raise
+                except Exception:
+                    if not diagnostic:
+                        raise
+                    result = failure(source, "INDEX_UNAVAILABLE", "שאילתת Recoll נכשלה")
+                if diagnostic and "index_cycle" not in result:
+                    result["index_cycle"], result["last_index_success"] = index_cycle(confdir)
                 if state_dir and options and options.get("status") and result.get("source") == "knowledge":
                     repos, refresh = refresh_status(state_dir, confdir, result.get("last_index_success"))
                     result["repositories"] = repos
@@ -2712,30 +2828,22 @@ def recoll_service_status(confdir):
 
 
 def session_status():
-    with _sessions_connection() as con:
-        # Exercise the actual FTS index and joins. Discard all content.
-        _search_sessions(con, "askstatusprobe", 1, 1, {}, False)
-        machines = {name: None for name, in con.execute(
-            "select distinct machine from sessions where machine is not null", ()).fetchall()}
-        has_state = con.execute(
-            "select 1 from sqlite_master where type='table' and name='export_state'", ()).fetchone()
-        if has_state:
-            prefix = "sync:completed:"
-            for key, value in con.execute(
-                    "select key, value from export_state where key glob 'sync:completed:*' "
-                    "or key glob 'sync:pulled:*'", ()).fetchall():
-                name = key.split(":", 2)[2]
-                machines.setdefault(name, None)
-                if key.startswith(prefix) and isinstance(value, str):
-                    try:
-                        completed = datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
-                    except ValueError:
-                        continue
-                    if completed <= datetime.now(timezone.utc).replace(tzinfo=None):
-                        machines[name] = value
-        latest = con.execute("select max(ts) from messages", ()).fetchone()[0]
-        return {"source": "sessions", "last_sync": dict(sorted(machines.items())),
-                "latest_message_ms": latest}
+    result = {"source": "sessions"}
+    try:
+        with _sessions_connection() as con:
+            # Exercise the search index and both joins without a count, scan or archive content.
+            con.execute("select 1 from messages_fts f join messages m on m.rowid=f.rowid "
+                        "join sessions s on s.session_id=m.session_id "
+                        "where messages_fts match ? limit 1", ("askstatusprobe",)).fetchone()
+    except SessionsPermissionError:
+        raise
+    except (SessionsConnectionError, sqlite3.Error):
+        result = failure("sessions", "DATABASE_UNAVAILABLE", "מסד הסשנים אינו זמין")
+    now = datetime.now(timezone.utc)
+    rows = sessions_update_status(now)
+    return {**result, "machines": rows, "search_checked_at": now.isoformat(),
+            "last_sync": {row["id"]: row["last_success_at"] for row in rows},
+            "latest_message_ms": None}
 
 
 def run_source(source, args, ctx, bounds):
@@ -2760,18 +2868,24 @@ def run_source(source, args, ctx, bounds):
         result = {k: v for k, v in result.items() if k in
                   ("source", "error", "error_code", "last_sync", "latest_message_ms",
                     "metadata", "index_cycle", "last_index_success", "text_status", "missing_metadata_fields",
-                    "repositories", "index_refresh")}
+                    "repositories", "index_refresh", "machines", "search_checked_at")}
         if source in ("knowledge", "diary"):
             result["backend"] = "recoll"
-            services = recoll_service_status(CONF_KNOW if source == "knowledge" else CONF_DIARY)
-            result["monitor"] = services["monitor"]
-            if result.get("index_cycle") is None:
-                result["last_index_success"] = services["last_index_success"]
+            if result.get("error_code") != "PERMISSION_DENIED":
+                services = recoll_service_status(CONF_KNOW if source == "knowledge" else CONF_DIARY)
+                result["monitor"] = services["monitor"]
+                if result.get("index_cycle") is None:
+                    result["last_index_success"] = services["last_index_success"]
             result.setdefault("text_status", "error" if "error" in result else "ok")
+            if source == "knowledge" and result.get("error_code") != "PERMISSION_DENIED":
+                knowledge_update_status(result, datetime.now(timezone.utc))
         elif source == "sessions" and not os.getenv("SESSIONS_DB_URL", "file:").startswith("file:"):
             result["backend"] = "libsql"
         else:
             result["backend"] = "sqlite"
+        result.setdefault("search_checked_at", datetime.now(timezone.utc).isoformat())
+        result["search_status"] = ("denied" if result.get("error_code") == "PERMISSION_DENIED"
+                                   else "error" if "error" in result else "ok")
     result["status"] = "error" if "error" in result else "ok"
     return result
 
@@ -2877,6 +2991,19 @@ def compact_extras(results, intent, ctx, all_matches):
                 yield id(row), prefix, text, anchor
 
 
+def status_observation_text(row):
+    def stamp(key, age):
+        if not row[key]:
+            return "לא ידוע"
+        minutes = row[age] // 60
+        return f"{row[key]} (לפני {minutes} דקות)" if minutes else f"{row[key]} (לפני פחות מדקה)"
+
+    outcome = " · הבדיקה האחרונה נכשלה" if row["last_outcome"] == "error" else ""
+    return (f"{UPDATE_LABELS[row['update_status']]} · בדיקה אחרונה {stamp('last_checked_at', 'check_age_seconds')}"
+            f"{outcome} · הצלחה אחרונה {stamp('last_success_at', 'success_age_seconds')}"
+            f" · סף אזהרה {row['warning_after_seconds'] // 60} דקות")
+
+
 def render(term, results, used, ctx, jsonout, warnings=(), status="ok", diagnostic=False,
            all_matches=False, warning_details=(), output_truncated=False, compact_lines=None):
     if jsonout:
@@ -2890,21 +3017,25 @@ def render(term, results, used, ctx, jsonout, warnings=(), status="ok", diagnost
         return
     if diagnostic:
         for r in results:
-            print(f"{r['source']} · {r.get('backend', 'unknown')} · {r['status']}")
-            if r.get("error"):
-                print(f"  {r['error']}")
-            for key in ("text_status", "metadata", "monitor", "last_index_success", "latest_message_ms"):
-                if key in r:
-                    print(f"  {key}: {r[key] if r[key] is not None else 'unknown'}")
-            for repo in r.get("repositories", []):
-                print(f"  repository {repo['id']} · {repo['status']} · sync {repo['sync_status']}"
-                      f" · synced {repo['synced_revision'] or 'unknown'}"
-                      f" · indexed {repo['indexed_revision'] or 'unknown'}"
-                      f" · checked {repo['last_checked_at'] or 'unknown'}")
-            if r.get("index_refresh"):
-                print(f"  index_refresh: {r['index_refresh']['status']} · {r['index_refresh']['at']}")
-            for machine, completed in r.get("last_sync", {}).items():
-                print(f"  {machine} · last sync: {completed or 'unknown'}")
+            label = SOURCE_LABELS[r["source"]]
+            search = SEARCH_LABELS[r["search_status"]]
+            print(f"{label} · חיפוש {search} · נבדק ב־{r['search_checked_at']}")
+            if r["search_status"] == "denied":
+                continue
+            if r["source"] == "sessions":
+                print("  עדכון לפי שלבי מחזור התחזוקה. גם מחזור ללא הודעות חדשות נחשב להצלחה.")
+                for row in r.get("machines", []):
+                    print(f"  {row['id']} · {status_observation_text(row)}")
+                if not r.get("machines"):
+                    print("  עדכון השיחות לא ידוע")
+            if r["source"] == "knowledge":
+                print(f"  אימות האינדקס · {status_observation_text(r['index_update'])}")
+                for row in r.get("repositories", []):
+                    print(f"  {row['id']} · {status_observation_text(row)}"
+                          f" · אינדוקס {row['last_indexed_at'] or 'לא ידוע'}"
+                          f" · שינוי עותק מקומי {row['last_synced_at'] or 'לא ידוע'}"
+                          f" · גרסה מאונדקסת {row['indexed_revision'] or 'לא ידוע'}"
+                          f" · גרסה מסונכרנת {row['synced_revision'] or 'לא ידוע'}")
         for w in warnings:
             print(f"⚠️  {w}")
         return
@@ -3280,7 +3411,7 @@ def main():
     output_format.add_argument("--json", action="store_true")
     output_format.add_argument("--compact", action="store_true",
                                help="תוצאות ידע עם פרטי פתיחה ושורת הסבר אחת")
-    p.add_argument("--status", action="store_true", help="בדיקת זמינות המקורות שנבחרו ומועד סנכרון הסשנים")
+    p.add_argument("--status", action="store_true", help="בדיקת זמינות החיפוש ועדכניות המקורות שנבחרו")
     args = p.parse_args()
     args.term = args.term.strip() if args.term is not None else None
     if args.status and (args.term is not None or args.intent
@@ -3379,8 +3510,15 @@ def main():
         completed = next(result.get("last_index_success") for result in results if result["source"] == "knowledge")
         if completed:
             hours = (datetime.now(timezone.utc) - datetime.fromisoformat(completed)).total_seconds() / 3600
-            if hours > 24:
-                warnings.append(f"מחזור האינדוקס המוצלח האחרון של knowledge היה לפני {hours:.0f} שעות")
+            if hours * 3600 >= index_warning_seconds():
+                message = f"מחזור האינדוקס המוצלח האחרון של knowledge היה לפני {hours:.0f} שעות"
+                warnings.append(message)
+                details.append({"source": "knowledge", "code": "UPDATE_DELAYED", "message": message})
+    if "sessions" in healthy and not args.status and (delayed := delayed_session_sources()):
+        message = "ייתכן שחסרות שיחות חדשות ממקורות עם עיכוב או כשל בעדכון " + ", ".join(delayed)
+        warnings.append(message)
+        details.append({"source": "sessions", "code": "UPDATE_DELAYED", "message": message,
+                        "machines": delayed})
     if "comms" in healthy and not args.status:
         try:
             warnings += [f"comms: {w}" for w in comms_lags(comms_db())]
