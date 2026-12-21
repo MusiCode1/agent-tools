@@ -497,11 +497,11 @@ def index_warning_seconds():
 
 
 def knowledge_update_status(result, now):
-    completed = _utc_stamp(result.get("last_index_success"), now) if result.get("index_cycle") == "ok" else None
+    completed = _utc_stamp(result.get("last_index_success"), now)
     threshold = index_warning_seconds()
     refresh = result.get("index_refresh", {})
     check = _utc_stamp(refresh.get("at")) or completed
-    outcome = refresh.get("status", "ok" if completed else "unknown")
+    outcome = refresh.get("status", result.get("index_cycle") or ("ok" if completed else "unknown"))
     index = update_observation(check, completed, outcome, threshold, now)
     if outcome == "running" and index["update_status"] != "delayed":
         index["update_status"] = ("delayed" if (index["success_age_seconds"] or 0) >= threshold
@@ -1990,6 +1990,9 @@ SESSION_INJECTED_PREFIXES = ("<model_switch>", "<skills_instructions>", "<recomm
 SESSION_REQUEST = re.compile(r"<(user_query|user_request)>\s*(.*?)(?:</\1>|\Z)", re.S)
 SESSION_WRAPPERS = re.compile(r"<(system-reminder|system_reminder|environment_context|t3_code_instructions|"
                               r"user_info|agent_skills|rules|git_status|INSTRUCTIONS)\b[^>]*>.*?</\1>", re.S)
+SESSION_SEARCH_FIELDS = "m.session_id, m.role, s.project, s.cli, m.ts, s.title, s.cwd"
+SESSION_SEARCH_TABLES = ("from messages_fts f join messages m on m.rowid=f.rowid "
+                         "join sessions s on s.session_id=m.session_id ")
 
 
 def conversation_text(text, mixed):
@@ -2037,11 +2040,10 @@ def _search_sessions(con, term, limit, ctx, filters, whole_word):
         params.extend((len(prefix), prefix))
     mixed = " or ".join(["substr(m.text, 1, ?) = ?"] * len(SESSION_MIXED_PREFIXES))
     prefix_params = [value for prefix in SESSION_MIXED_PREFIXES for value in (len(prefix), prefix)]
-    sql = (f"select m.session_id, m.role, s.project, s.cli, m.ts, s.title, s.cwd, ({mixed}) as mixed, "
+    sql = (f"select {SESSION_SEARCH_FIELDS}, ({mixed}) as mixed, "
            f"case when ({mixed}) then substr(m.text, -8192) "
            f"else snippet(messages_fts,0,'{HL_OPEN}','{HL_CLOSE}','…',{min(max(ctx * 5, 10), 64)}) end "
-           "from messages_fts f join messages m on m.rowid=f.rowid "
-           "join sessions s on s.session_id=m.session_id "
+           f"{SESSION_SEARCH_TABLES}"
            f"where {' and '.join(where)} order by f.rowid desc limit ?")
     cap_count = 10000
     count_sql = ("select count(*) from (select 1 from messages_fts f "
@@ -2831,10 +2833,10 @@ def session_status():
     result = {"source": "sessions"}
     try:
         with _sessions_connection() as con:
-            # Exercise the search index and both joins without a count, scan or archive content.
-            con.execute("select 1 from messages_fts f join messages m on m.rowid=f.rowid "
-                        "join sessions s on s.session_id=m.session_id "
-                        "where messages_fts match ? limit 1", ("askstatusprobe",)).fetchone()
+            # Prepare the search projection and check the index without returning archive content.
+            con.execute(f"select 1 from (select {SESSION_SEARCH_FIELDS}, m.text, "
+                        f"snippet(messages_fts,0,'','','',10) {SESSION_SEARCH_TABLES}"
+                        "where messages_fts match ? limit 1)", ("askstatusprobe",)).fetchone()
     except SessionsPermissionError:
         raise
     except (SessionsConnectionError, sqlite3.Error):
@@ -3026,7 +3028,7 @@ def render(term, results, used, ctx, jsonout, warnings=(), status="ok", diagnost
                 print("  עדכון לפי שלבי מחזור התחזוקה. גם מחזור ללא הודעות חדשות נחשב להצלחה.")
                 for row in r.get("machines", []):
                     print(f"  {row['id']} · {status_observation_text(row)}")
-                if not r.get("machines"):
+                if not r.get("machines") and not output_truncated:
                     print("  עדכון השיחות לא ידוע")
             if r["source"] == "knowledge":
                 print(f"  אימות האינדקס · {status_observation_text(r['index_update'])}")
@@ -3038,6 +3040,8 @@ def render(term, results, used, ctx, jsonout, warnings=(), status="ok", diagnost
                           f" · גרסה מסונכרנת {row['synced_revision'] or 'לא ידוע'}")
         for w in warnings:
             print(f"⚠️  {w}")
+        if output_truncated:
+            print("⚠️  הפלט קוצר בהתאם לתקציב הבתים")
         return
     counts = " · ".join(f"{r['source']} unavailable" if r.get("error") else
                         f"{r['source']} {'≈' if r.get('total_is_estimate') else ''}{r['total']:,}"
@@ -3175,9 +3179,13 @@ def render_with_budget(parser, args, results, used, ctx, warnings, details, stat
     value = payload(True)
     while len(value.encode("utf-8")) > budget:
         size = len(value.encode("utf-8"))
-        lists = [(result, key, result[key]) for result in results for key in ("hits", "groups") if result.get(key)
-                 and (key == "hits" and (result["source"] != "sessions" or args.json or args.all_matches)
-                      or key == "groups" and result["source"] == "sessions" and (args.json or not args.all_matches))]
+        if args.status:
+            lists = [(result, key, result[key]) for result in results
+                     for key in ("machines", "repositories") if result.get(key)]
+        else:
+            lists = [(result, key, result[key]) for result in results for key in ("hits", "groups") if result.get(key)
+                     and (key == "hits" and (result["source"] != "sessions" or args.json or args.all_matches)
+                          or key == "groups" and result["source"] == "sessions" and (args.json or not args.all_matches))]
         if not lists:
             for warning in warnings:
                 print(warning, file=sys.stderr)
@@ -3187,7 +3195,10 @@ def render_with_budget(parser, args, results, used, ctx, warnings, details, stat
         result, key, rows = max(lists, key=lambda row: len(row[2]))
         keep = min(len(rows) - 1, int(len(rows) * budget / size))
         del rows[keep:]
-        result["truncated"] = True
+        if key == "machines":
+            result["last_sync"] = {row["id"]: row["last_success_at"] for row in rows}
+        if not args.status:
+            result["truncated"] = True
         if key == "hits":
             result["shown"] = len(rows)
             if result["source"] == "knowledge":

@@ -272,6 +272,8 @@ class Search:
         item = result["results"][0]
         stale = self.update_warning(result, "knowledge") if source == "docs" else bool(result.get("warnings"))
         reply = {**self.document_reply(item, intent if source == "docs" else None), "stale": stale}
+        if source == "docs" and self.status_warning(result, "knowledge", "METADATA_UNAVAILABLE"):
+            reply["metadata_unavailable"] = True
         if source == "docs" and not original and not since:
             self.attach_suggestion(reply, item, result)
         return reply
@@ -297,14 +299,19 @@ class Search:
             part["stale"] = self.update_warning(result, "sessions")
         if (part := parts.get("docs")) and "hits" in part:
             part["stale"] = self.update_warning(result, "knowledge")
+            if self.status_warning(result, "knowledge", "METADATA_UNAVAILABLE"):
+                part["metadata_unavailable"] = True
             if not original and not knowledge_query and not any(p.get("error") for p in parts.values()):
                 item = next(item for item in result["results"] if item["source"] == "knowledge")
                 self.attach_suggestion(part, item, result)
         return {"parts": parts}
 
+    def update_warning(self, result, source):
+        return self.status_warning(result, source, "UPDATE_DELAYED")
+
     @staticmethod
-    def update_warning(result, source):
-        return any(row.get("source") == source and row.get("code") == "UPDATE_DELAYED"
+    def status_warning(result, source, code):
+        return any(row.get("source") == source and row.get("code") == code
                    for row in result.get("warning_details", []))
 
     @staticmethod

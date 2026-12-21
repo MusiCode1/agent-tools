@@ -160,6 +160,14 @@ class SessionLookupTest(unittest.TestCase):
         found = json.loads(found.stdout)
         self.assertEqual(found["results"][0]["total"], 2)
         self.assertEqual(found["warning_details"][0]["machines"], ["failed", "delayed"])
+        bounded = self.ask("--status", "--sessions", "--json", "--max-output", "1000", **env)
+        self.assertEqual(bounded.returncode, 0, bounded.stderr)
+        self.assertLessEqual(len(bounded.stdout.encode()), 1000)
+        summary = json.loads(bounded.stdout)
+        self.assertTrue(summary["output_truncated"])
+        self.assertEqual(summary["results"][0]["search_status"], "ok")
+        self.assertEqual(set(summary["results"][0]["last_sync"]),
+                         {row["id"] for row in summary["results"][0]["machines"]})
         status_text = self.ask("--status", "--sessions", **env).stdout
         self.assertIn("חיפוש זמין", status_text)
         self.assertIn("כשל בעדכון", status_text)
@@ -171,6 +179,18 @@ class SessionLookupTest(unittest.TestCase):
         report, rows = status(code=1)
         self.assertEqual(report["search_status"], "error")
         self.assertEqual(rows["quiet"]["update_status"], "ok")
+
+    def test_status_checks_the_search_schema(self):
+        connection = sqlite3.connect(self.home / "sessions.db")
+        try:
+            connection.execute("alter table sessions drop column title")
+        finally:
+            connection.close()
+        done = self.ask("--status", "--sessions", "--json")
+        self.assertEqual(done.returncode, 1, done.stderr)
+        row = json.loads(done.stdout)["results"][0]
+        self.assertEqual(row["search_status"], "error")
+        self.assertEqual(row["error_code"], "DATABASE_UNAVAILABLE")
 
     def test_corrupt_database_preserves_healthy_knowledge(self):
         fake_recoll(self.home)
@@ -942,6 +962,7 @@ class RemoteAndSourcesTest(unittest.TestCase):
         status = json.loads(result.stdout)["results"][0]
         self.assertEqual(status["monitor"], "active")
         self.assertEqual(status["last_index_success"], "2021-01-01T00:00:00Z")
+        self.assertEqual(status["index_update"]["last_success_at"], "2021-01-01T00:00:00Z")
 
     def test_remote_client(self):
         import http.server

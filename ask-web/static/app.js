@@ -256,6 +256,7 @@ function renderHits(body, source, result, regex, overview) {
   for (const snippet of body.querySelectorAll('.snippet, .name')) highlight(snippet, regex);
   if (!few.length) body.append(el('p', { className: 'hint' }, t.empty));
   if (few.length < hits.length) body.append(el('a', { className: 'more', href: address({ src: source, retry: '', open: '' }) }, t.more));
+  if (result.metadata_unavailable) body.append(el('p', { className: 'hint' }, t.metadataUnavailable));
   if (stale) body.append(el('p', { className: 'hint' }, t.stale));
   select(state().open);
   readerClassification();
@@ -332,7 +333,7 @@ function search(s) {
   Promise.all(requests).then((replies) => {
     if (signal.aborted || replies.some((reply) => !reply)) return;
     const parts = replies.flat();
-    if (parts.some((part) => part.error || part.stale || part.scan_capped || part.hits.length
+    if (parts.some((part) => part.error || part.stale || part.metadata_unavailable || part.scan_capped || part.hits.length
       || part.language?.scan_capped || part.language?.status === 'partial')) return;
     querySuggestion = parts.find((part) => part.query_suggestion)?.query_suggestion;
     renderSuggestion();

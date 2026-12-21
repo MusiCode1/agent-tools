@@ -406,6 +406,20 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(result["parts"], {"docs": {"hits": [], "stale": False}, "sessions": {"error": "denied"}})
 
+    def test_knowledge_metadata_warning_does_not_claim_update_lag(self):
+        self.pair()
+        search = self.server.app.search
+        search.ask = lambda *args: {
+            "results": [{"source": "knowledge", "hits": []}],
+            "warning_details": [{"source": "knowledge", "code": "METADATA_UNAVAILABLE"}],
+        }
+        for src, intent in (("docs", ""), ("technical", "troubleshoot")):
+            status, result = self.api("search", src=src, q="fixture", intent=intent)
+            self.assertEqual(status, 200)
+            reply = result["parts"]["docs"] if src == "technical" else result
+            self.assertTrue(reply["metadata_unavailable"])
+            self.assertFalse(reply["stale"])
+
     def test_typed_terms(self):
         for typed, meant in (('  a   b ', 'a b'), ('"a b"', '"a b"'), ('"a b', 'a b'), ('מע"מ', 'מע"מ'),
                              ('"מע"מ', 'מע"מ'), ('"מע"מ"', '"מע"מ"'), ('"', ''), ('?!', '')):
