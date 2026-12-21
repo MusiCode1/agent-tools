@@ -72,6 +72,13 @@ export function codexTitles(home: string): Map<string, string> {
   return out;
 }
 
+function validContentBlock(value: unknown): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const block = value as Record<string, unknown>;
+  if (typeof block.type !== "string" || !block.type) return false;
+  return !["text", "input_text", "output_text"].includes(block.type) || typeof block.text === "string";
+}
+
 const textOf = (content: unknown): string => {
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return "";
@@ -92,21 +99,113 @@ const bare = (s: string) => s.replace(/[^\p{L}\p{N}]+/gu, "");
  * שבו בלוקים יושבים בתוך הודעה אחת. כך נשמרים `ordinal` והחותמת לכל פריט.
  * מוסכמת `text`/`lean`/`heavy` זהה ל-`jsonl-meta.partsText`.
  */
-export function readCodexSession(path: string): { meta: CodexMeta; messages: JsonlMsg[] } | null {
-  let raw: string;
-  try { raw = readFileSync(path, "utf8"); } catch { return null; }
+type RolloutRecord = { timestamp?: string; ordinal?: number; type?: string; payload?: Record<string, unknown> };
 
-  type Rec = { timestamp?: string; ordinal?: number; type?: string; payload?: Record<string, unknown> };
-  const recs: Rec[] = [];
-  for (const line of raw.split("\n")) {
-    if (!line.trim()) continue;
-    try { recs.push(JSON.parse(line) as Rec); } catch { /* שורה פגומה */ }
+function voicePrefix(records: RolloutRecord[], historical: Set<RolloutRecord>) {
+  type Voice = { id: string; delegation: string[]; closed: boolean };
+  const sessions = new Map<string, Voice>();
+  const segments: { record: RolloutRecord; index: number; voice: Voice; text: string }[] = [];
+  let active: Voice | undefined;
+  for (const [index, record] of records.entries()) {
+    const payload = record.payload ?? {};
+    if (record.type === "response_item" && payload.type === "message" && active) {
+      const text = textOf(payload.content);
+      if (text.includes("<realtime_delegation>")) active.delegation.push(bare(text));
+      continue;
+    }
+    if (record.type !== "realtime_item" ||
+        !["realtime_session_started", "realtime_session_closed", "transcript_segment"].includes(String(payload.type))) continue;
+    if (historical.has(record)) {
+      const id = payload.realtime_session_id;
+      if (payload.type === "realtime_session_closed") {
+        if (active && (id === undefined || id === null || id === "" || active.id === id)) active = undefined;
+        continue;
+      }
+      if (typeof id !== "string" || !id) continue;
+      if (!active && !sessions.has(id)) {
+        active = { id, delegation: [], closed: false };
+        sessions.set(id, active);
+      }
+      continue;
+    }
+    const id = payload.realtime_session_id;
+    if (typeof id !== "string" || !id) throw new Error("missing staged voice session identity");
+    if (payload.type === "realtime_session_closed") {
+      if (active?.id !== id) throw new Error("unmatched staged voice session closure");
+      active.closed = true;
+      active = undefined;
+      continue;
+    }
+    if (!active && !sessions.has(id)) {
+      active = { id, delegation: [], closed: false };
+      sessions.set(id, active);
+    } else if (active?.id !== id || payload.type === "realtime_session_started") {
+      throw new Error("ambiguous staged voice session");
+    }
+    if (payload.type === "transcript_segment") {
+      if (typeof payload.text !== "string") throw new Error("invalid staged voice segment");
+      segments.push({ record, index, voice: active, text: bare(payload.text) });
+    }
   }
-  if (!recs.length) return null;
+
+  const spoken = new Set<RolloutRecord>();
+  for (const { record, index, voice, text } of segments) {
+    if (historical.has(record) || !text || voice.delegation.some((delegation) => delegation.includes(text))) continue;
+    if (!voice.closed) return { fence: index, spoken, waiting: true };
+    spoken.add(record);
+  }
+  return { fence: records.length, spoken, waiting: Boolean(active) };
+}
+
+export function readCodexSession(path: string, includeEmpty = false, snapshot?: string, historicalCharacters = 0): { meta: CodexMeta; messages: JsonlMsg[]; complete: boolean; waiting: boolean } | null {
+  let raw: string;
+  try { raw = snapshot ?? readFileSync(path, "utf8"); } catch { return null; }
+
+  let complete = !includeEmpty || raw.length === 0 || raw.endsWith("\n");
+  let previousOrdinal = -Infinity;
+  const recs: RolloutRecord[] = [];
+  const historical = new Set<RolloutRecord>();
+  let offset = 0;
+  for (const line of raw.split("\n")) {
+    const old = offset < historicalCharacters;
+    offset += line.length + 1;
+    if (!line.trim()) continue;
+    try {
+      const record = JSON.parse(line) as RolloutRecord;
+      if (includeEmpty && !old &&
+          (!record || typeof record !== "object" || Array.isArray(record) || typeof record.type !== "string" ||
+           (record.ordinal !== undefined && !Number.isSafeInteger(record.ordinal)) ||
+           (record.payload !== undefined && (!record.payload || typeof record.payload !== "object" || Array.isArray(record.payload))) ||
+           (record.type === "response_item" && (!record.payload || typeof record.payload !== "object" ||
+             Array.isArray(record.payload) || typeof record.payload.type !== "string" ||
+             (record.payload.type === "message" && typeof record.payload.content !== "string" &&
+               (!Array.isArray(record.payload.content) ||
+                record.payload.content.some(block => !validContentBlock(block)))))))) {
+        complete = false;
+        continue;
+      }
+      const ordinal = record.ordinal ?? 0;
+      if (includeEmpty && !old && ordinal < previousOrdinal) complete = false;
+      previousOrdinal = Math.max(previousOrdinal, ordinal);
+      recs.push(record);
+      if (old) historical.add(record);
+    } catch {
+      if (!old) complete = false;
+    }
+  }
+  if (!recs.length && !includeEmpty) return null;
 
   // סדר דטרמיניסטי לפי ordinal כשקיים; אחרת סדר-הקובץ.
   recs.sort((a, b) => (a.ordinal ?? 0) - (b.ordinal ?? 0));
 
+  if (historical.size) {
+    for (const [index, record] of recs.entries()) {
+      if ((index < historical.size) !== historical.has(record)) {
+        throw new Error("staged rollout ordinal crosses verified history");
+      }
+    }
+  }
+  const voice = includeEmpty && complete ? voicePrefix(recs, historical) : undefined;
   const meta: CodexMeta = {};
   const record_types: Record<string, number> = {};
   const messages: JsonlMsg[] = [];
@@ -120,7 +219,7 @@ export function readCodexSession(path: string): { meta: CodexMeta; messages: Jso
     .filter((text) => text.includes("<realtime_delegation>"))
     .map(bare).join("\n");
 
-  for (const r of recs) {
+  for (const r of voice ? recs.slice(0, voice.fence) : recs) {
     const t = String(r.type ?? "?");
     record_types[t] = (record_types[t] ?? 0) + 1;
     const pl = (r.payload ?? {}) as Record<string, unknown>;
@@ -158,7 +257,7 @@ export function readCodexSession(path: string): { meta: CodexMeta; messages: Jso
       if (t === "event_msg" && sub === "token_count" && pl.rate_limits) meta.rate_limits = pl.rate_limits;
       if (t === "realtime_item" && sub === "transcript_segment" && typeof pl.text === "string") {
         const said = bare(pl.text);
-        if (said && !delegated.includes(said)) {
+        if (said && (voice ? voice.spoken.has(r) : !delegated.includes(said))) {
           const extra = { voice: true, realtime_session_id: pl.realtime_session_id };
           messages.push({ role: pl.role === "user" ? "user" : "assistant", content: pl.text, created_at: r.timestamp, extra });
           continue;
@@ -216,8 +315,8 @@ export function readCodexSession(path: string): { meta: CodexMeta; messages: Jso
   }
 
   meta.record_types = record_types;
-  meta.ended_at = recs[recs.length - 1]?.timestamp;
+  meta.ended_at = voice?.waiting ? undefined : recs[recs.length - 1]?.timestamp;
   if (sawUsage) meta.usage = usage;
-  if (!messages.length) return null;
-  return { meta, messages };
+  if (!messages.length && !includeEmpty) return null;
+  return { meta, messages, complete, waiting: voice?.waiting ?? false };
 }

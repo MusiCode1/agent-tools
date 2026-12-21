@@ -107,7 +107,8 @@ export function readOpencode(dbPath: string): OcSession[] {
     if (legacy) {
       // כל ה-parts בשאילתה אחת, ממוינים — זול יותר מ-N שאילתות
       const parts = rows(
-        "select p.session_id, p.message_id, p.data, m.data as mdata from part p " +
+        "select p.session_id, p.message_id, p.data, " +
+        "case when json_valid(m.data) then (select json_object('role', case j.type when 'true' then json('true') when 'false' then json('false') when 'array' then json(j.value) when 'object' then json(j.value) else j.value end) from json_each(m.data) j where j.key = 'role' order by j.id desc limit 1) end as mdata from part p " +
         "left join message m on m.id = p.message_id order by p.session_id, p.time_created");
       let lastMsg = "", buf: string[] = [], role = "unknown", sid = "";
       const flush = () => {

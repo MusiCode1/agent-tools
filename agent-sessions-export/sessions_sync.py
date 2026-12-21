@@ -36,6 +36,7 @@ import os
 from pathlib import Path
 import shlex
 import sqlite3
+import stat
 import subprocess
 import sys
 import time
@@ -359,6 +360,71 @@ def serve():
         raise SyncError("only 'export --since <ms>' and 'import' are allowed")
 
 
+def stage_can_advance(stage, machine, since):
+    with contextlib.closing(connect(stage)) as c:
+        # CREATE/ALTER can be interrupted between statements. Only inspect
+        # records once every column needed by the wire is present.
+        for table, columns in (("export_state", ("key", "value")), ("sessions", SESS), ("messages", MSGS)):
+            available = {row[1].decode() for row in c.execute(f"PRAGMA table_info({table})")}
+            if not available.issuperset(columns):
+                return False
+        floor = c.execute(
+            "SELECT value FROM export_state WHERE key = 'staging:replay_floor'"
+        ).fetchone()
+        if floor and since < int(floor[0]):
+            raise SyncError(f"staging cursor {since} is below replay floor {int(floor[0])}; recover from backup")
+        newest, = c.execute(
+            "SELECT max(m.updated_at) FROM messages m JOIN sessions s USING(session_id) WHERE s.machine = ?",
+            (machine,),
+        ).fetchone()
+        return newest is not None and next_cursor(newest, since) > since
+
+
+def stage_available_for_replay(stage, legacy, stage_max_mib):
+    try:
+        info = stage.lstat()
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise SyncError("unsafe staging DB path")
+    if info.st_size > stage_max_mib * 1024 ** 2:
+        raise SyncError("staging DB exceeds its page budget")
+    try:
+        if stage.samefile(legacy):
+            raise SyncError("staging DB aliases the legacy DB")
+    except FileNotFoundError:
+        pass
+    # Rollback recovery needs the bounded writer and its validation. Never
+    # deserialize a potentially interrupted stage through the read-only path.
+    return not stage.with_name(stage.name + "-journal").exists()
+
+
+def report_stage_capacity(stage, machine, stage_max_mib):
+    """Report only aggregates; diagnostics must never replace a capture error."""
+    try:
+        with contextlib.closing(connect(stage)) as c:
+            pages, = c.execute("PRAGMA page_count").fetchone()
+            page_size, = c.execute("PRAGMA page_size").fetchone()
+            free_pages, = c.execute("PRAGMA freelist_count").fetchone()
+            rows, message_bytes = c.execute(
+                "SELECT count(*), coalesce(sum(length(cast(m.text AS blob)) + "
+                "coalesce(length(cast(m.extra AS blob)),0) + coalesce(length(m.heavy),0)),0) "
+                "FROM messages m JOIN sessions s USING(session_id) WHERE s.machine = ?",
+                (machine,),
+            ).fetchone()
+            checkpoints, = c.execute(
+                "SELECT count(*) FROM export_state WHERE key LIKE 'staging:prefix:v1:%'"
+            ).fetchone()
+            receipts = 0
+            if c.execute("SELECT 1 FROM sqlite_schema WHERE name = 'stage_delivered'").fetchone():
+                receipts, = c.execute("SELECT count(*) FROM stage_delivered").fetchone()
+            say(f"stage capacity pages={pages} free_pages={free_pages} "
+                f"page_size={page_size} budget_mib={stage_max_mib} messages={rows} "
+                f"message_payload_bytes={message_bytes} session_checkpoints={checkpoints} replay_receipts={receipts}")
+    except (OSError, sqlite3.Error):
+        pass
+
+
 def serve_source(stage_max_mib, stage_seed):
     words = shlex.split(os.environ.get("SSH_ORIGINAL_COMMAND", ""))
     if len(words) != 3 or words[:2] != ["export", "--since"]:
@@ -373,11 +439,19 @@ def serve_source(stage_max_mib, stage_seed):
         export(db, machine, since, session_snapshot=True)
         return
 
+    if not 1 <= stage_max_mib <= 128:
+        raise SyncError("invalid source stage budget")
     stage = Path.home() / ".local/state/agent-sessions/source-stage.sqlite3"
     stage.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     # Serialize SSH calls across both capture and read. The exporter separately
     # takes its SQLite writer lock, also used by manual staging runs.
     with writer_lock(stage.with_suffix(".capture")):
+        # Validate before resolving the writer lock path as well as under it.
+        stage_available_for_replay(stage, db, stage_max_mib)
+        with writer_lock(stage):
+            if stage_available_for_replay(stage, db, stage_max_mib) and stage_can_advance(stage, machine, since):
+                export(stage, machine, since, session_snapshot=True, staged=True)
+                return
         capture_env = {key: value for key, value in os.environ.items()
                        if not key.startswith("SESSIONS_DB_")}
         args = [os.environ.get("BUN", "bun"), str(Path(__file__).with_name("export.ts")),
@@ -385,16 +459,28 @@ def serve_source(stage_max_mib, stage_seed):
                 f"--stage-since={since}"]
         if stage_seed is not None:
             args.append(f"--stage-seed={stage_seed}")
+        release_lock = capture_env.pop("AGENT_SESSIONS_RELEASE_LOCK_FD", None)
+        pass_fds = ()
+        if release_lock is not None:
+            fd = int(release_lock)
+            expected = Path.home() / ".config/agent-sessions/central/source/release.lock"
+            if not os.path.samestat(os.fstat(fd), expected.stat()):
+                raise SyncError("invalid source release lock descriptor")
+            pass_fds = (fd,)
         try:
             result = subprocess.run(args, stdin=subprocess.DEVNULL, stdout=sys.stderr,
-                                    check=False, timeout=180, env=capture_env)
+                                    check=False, timeout=180, env=capture_env, pass_fds=pass_fds)
         except subprocess.TimeoutExpired as exc:
             raise SyncError("source staging capture exceeded 180 seconds") from exc
         if result.returncode:
+            with writer_lock(stage):
+                if stage_available_for_replay(stage, db, stage_max_mib):
+                    report_stage_capacity(stage, machine, stage_max_mib)
             raise SyncError(f"source staging export failed (exit {result.returncode})")
         # A session may change without any new/enriched messages. The stage is
         # bounded, so replay its metadata on the existing wire every time.
-        export(stage, machine, since, session_snapshot=True, staged=True)
+        with writer_lock(stage):
+            export(stage, machine, since, session_snapshot=True, staged=True)
 
 
 def main(argv=None):

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { fingerprint, redact, type Finding } from "./redact";
+import { fingerprint, redact, redactJsonText, type Finding } from "./redact";
 
 // ערכים סינתטיים בלבד, נבנים בזמן הריצה
 const rnd = (n: number, alphabet = "abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789") => {
@@ -133,5 +133,17 @@ describe("redact", () => {
     expect(redact("tool --password hunter2xyz --once")).not.toContain("hunter2xyz");
     expect(redact("Authorization: Basic dXNlcjpwYXNzd29yZDE=")).not.toContain("dXNlcjpwYXNzd29yZDE");
     expect(redact("X-Api-Key: ab12cd34ef56gh78")).not.toContain("ab12cd34ef56gh78");
+  });
+});
+
+
+test("structured redaction preserves JSON escaping and nested values", () => {
+  const credential = "sk-proj-" + rnd(40);
+  const payload = { tool: [{ output: 'quoted "value"\n ' + credential, count: 2 }] };
+  const clean = redactJsonText(JSON.stringify(payload));
+  expect(clean).not.toBeNull();
+  expect(clean).not.toContain(credential);
+  expect(JSON.parse(clean!)).toEqual({
+    tool: [{ output: redact(payload.tool[0].output), count: 2 }],
   });
 });

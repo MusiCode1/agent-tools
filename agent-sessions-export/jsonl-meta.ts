@@ -140,19 +140,42 @@ function partsText(c: unknown, tur?: unknown): { text: string; lean: string; hea
 }
 
 /** קורא סשן Claude Code שלם מה-.jsonl — תוכן ומטא-דאטה, בלי cass. */
-export function readJsonlSession(path: string): { meta: JsonlMeta; messages: JsonlMsg[] } | null {
+function validContentBlock(value: unknown): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const block = value as Record<string, unknown>;
+  if (typeof block.type !== "string" || !block.type) return false;
+  return !["text", "input_text", "output_text"].includes(block.type) || typeof block.text === "string";
+}
+
+export function readJsonlSession(path: string, includeEmpty = false, snapshot?: string, historicalCharacters = 0): { meta: JsonlMeta; messages: JsonlMsg[]; complete: boolean } | null {
   const meta = readJsonlMeta(path);
   if (!meta) return null;
   let text: string;
-  try { text = require("node:fs").readFileSync(path, "utf8"); } catch { return null; }
+  try { text = snapshot ?? require("node:fs").readFileSync(path, "utf8"); } catch { return null; }
+  let complete = !includeEmpty || text.length === 0 || text.endsWith("\n");
   const messages: JsonlMsg[] = [];
   const u = { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0,
     cache_creation_input_tokens: 0, thinking_tokens: 0, assistant_turns: 0 };
+  let offset = 0;
   for (const line of text.split("\n")) {
+    const old = offset < historicalCharacters;
+    offset += line.length + 1;
     const s = line.trim();
     if (!s) continue;
     let o: Record<string, unknown>;
-    try { o = JSON.parse(s); } catch { continue; }   // שורה חתוכה — תקין בקובץ פעיל
+    try { o = JSON.parse(s); } catch { if (!old) complete = false; continue; }
+    if (includeEmpty && !old &&
+        (!o || typeof o !== "object" || Array.isArray(o) || typeof o.type !== "string" ||
+         ((o.type === "user" || o.type === "assistant") &&
+          (!o.message || typeof o.message !== "object" || Array.isArray(o.message) ||
+           (typeof (o.message as Record<string, unknown>).content !== "string" &&
+            !Array.isArray((o.message as Record<string, unknown>).content)) ||
+           (Array.isArray((o.message as Record<string, unknown>).content) &&
+            ((o.message as Record<string, unknown>).content as unknown[]).some(
+              block => !validContentBlock(block))))))) {
+      complete = false;
+      continue;
+    }
     const t = o.type;
     if (t !== "user" && t !== "assistant") continue;
     const m = (o.message ?? {}) as Record<string, unknown>;
@@ -194,7 +217,7 @@ export function readJsonlSession(path: string): { meta: JsonlMeta; messages: Jso
       heavy: heavy.length ? heavy : undefined });
   }
   if (u.assistant_turns > 0) meta.usage = u;
-  return messages.length ? { meta, messages } : null;
+  return messages.length || includeEmpty ? { meta, messages, complete } : null;
 }
 
 /** קורא רק את השדות שחסרים; לא טוען את התוכן לזיכרון. */

@@ -16,7 +16,7 @@
  *   - מאנדקסים רק user+assistant. פלט-כלי הוא 34% מהטקסט ורעש-חיפוש;
  *     הוא נשמר בטבלה אך לא נכנס ל-FTS.
  */
-import type { Client, InStatement, InValue } from "@libsql/client";
+import type { Client, InStatement, InValue, ResultSet } from "@libsql/client";
 import { dbTarget, openHeavy, openIndex, type DbTarget } from "./connection";
 import { CLOCK_KEY, REMOTE_TIMESTAMP, WRITE_BATCH_BYTES, WRITE_BATCH_ROWS, writeBatch, type HeavyRecord } from "./write-batch";
 import { createHash } from "node:crypto";
@@ -279,12 +279,54 @@ const FILL_SESSION = `INSERT INTO sessions
          usage             = CASE WHEN usage IS NULL THEN excluded.usage ELSE usage END,
          meta              = CASE WHEN meta IS NULL THEN excluded.meta ELSE meta END`;
 
+function stageReceipt(id: unknown, role: unknown, model: unknown, parent: unknown, ts: unknown, extra: unknown,
+                      heavy: ArrayBuffer | Uint8Array | null): Buffer {
+  const digest = createHash("sha256").update(JSON.stringify([id, role, model, parent, ts, extra, heavy !== null]));
+  if (heavy !== null) digest.update(heavy instanceof ArrayBuffer ? new Uint8Array(heavy) : heavy);
+  return digest.digest();
+}
+
+function mergeStageExtra(old: string | null, incoming: string | null): string | null {
+  if (old === null || incoming === null || old === incoming) return old ?? incoming;
+  function merge(before: unknown, after: unknown): unknown {
+    if (before == null) return after;
+    if (!before || !after || typeof before !== "object" || typeof after !== "object"
+        || Array.isArray(before) || Array.isArray(after)) return before;
+    const values = new Map(Object.entries(before));
+    let changed = false;
+    for (const [key, value] of Object.entries(after)) {
+      const current = values.get(key);
+      const next = merge(current, value);
+      if (!values.has(key) || next !== current) {
+        values.set(key, next);
+        changed = true;
+      }
+    }
+    return changed ? Object.fromEntries(values) : before;
+  }
+  try {
+    const before = JSON.parse(old);
+    const merged = merge(before, JSON.parse(incoming));
+    return merged === before ? old : JSON.stringify(merged);
+  } catch {
+    return old;
+  }
+}
+
+export class StageBatchReady extends Error {}
+// The next acknowledged batch must move the cursor past the previous batch
+// by the full retention interval plus the receiver's two-minute overlap.
+const STAGE_INTERVAL_MS = 32 * 60_000;
+
 export class SessionsDb {
-  private constructor(private db: Client, private heavy?: Client, private staging = false) {}
+  private stagedBytes = 0;
+  private stageSince: number | undefined;
+  private stageRetryAt = 0;
+  private constructor(private db: Client, private heavy?: Client, private staging = false, private stageBudget?: { path: string; bytes: number }) {}
   enrichedTotal = 0;
   fillOnly = false;
 
-  static async open(target: DbTarget | string, stageMiB?: number): Promise<SessionsDb> {
+  static async open(target: DbTarget | string, stageMiB?: number, acknowledgement?: { since: number; machine: string }): Promise<SessionsDb> {
     if (typeof target === "string") target = dbTarget(target);
     if (target.path !== undefined) mkdirSync(dirname(target.path), { recursive: true });
     const db = openIndex(target);
@@ -306,6 +348,22 @@ export class SessionsDb {
         const limit = await db.execute(`PRAGMA max_page_count=${pages}`);
         if (Number(limit.rows[0].max_page_count) !== pages) throw new Error("cannot cap staging pages");
         await db.execute("PRAGMA temp_store=MEMORY");
+        if (acknowledgement) {
+          const columns = async (table: string) => new Set(
+            (await db.execute(`PRAGMA table_info(${table})`)).rows.map(row => row.name),
+          );
+          const messages = await columns("messages");
+          const sessions = await columns("sessions");
+          const state = await columns("export_state");
+          const canDrain = sessions.has("session_id") && sessions.has("machine") &&
+            state.has("key") && state.has("value") &&
+            ["id", "session_id", "updated_at", "role", "model", "parent_id", "ts", "text", "extra", "heavy"]
+              .every(name => messages.has(name));
+          if (canDrain && (!messages.has("source_fingerprint") || !messages.has("previous_fingerprint"))) {
+            const upgrading = new SessionsDb(db, undefined, true, { path: target.path, bytes: budget });
+            await upgrading.drainStage(acknowledgement.since, acknowledgement.machine);
+          }
+        }
       } else {
         await db.execute("PRAGMA journal_mode=WAL");
         await db.execute("PRAGMA synchronous=NORMAL");
@@ -318,8 +376,17 @@ export class SessionsDb {
           if (!have.has(col)) await db.execute(`ALTER TABLE ${table} ADD COLUMN ${col} ${decl}`);
         }
       }
+      if (stageMiB !== undefined) {
+        const { rows } = await db.execute("PRAGMA table_info(messages)");
+        for (const column of ["source_fingerprint", "previous_fingerprint"]) {
+          if (!rows.some(row => row.name === column)) {
+            await db.execute(`ALTER TABLE messages ADD COLUMN ${column} BLOB`);
+          }
+        }
+      }
       await db.executeMultiple(INDEXES);
-      return new SessionsDb(db, undefined, stageMiB !== undefined);
+      return new SessionsDb(db, undefined, stageMiB !== undefined,
+        stageMiB === undefined ? undefined : { path: target.path, bytes: stageMiB * 1024 * 1024 });
     } catch (error) {
       db.close();
       throw error;
@@ -351,12 +418,14 @@ export class SessionsDb {
       // overlap even if the request runs ahead of this stage's newest row.
       const cutoff = Math.min(since, newest) - overlap;
       if (cutoff > floor) {
+        const reclaimed = await this.collectStageReceipts(cutoff, machine);
         const { rowsAffected } = await this.db.execute({
           sql: `DELETE FROM messages WHERE updated_at <= ?
                 AND session_id IN (SELECT session_id FROM sessions WHERE machine = ?)`,
           args: [cutoff, machine],
         });
         if (rowsAffected > 0) {
+          await this.saveStageReceipts(reclaimed);
           await this.db.execute({
             sql: "INSERT OR REPLACE INTO export_state(key, value) VALUES (?, ?)",
             args: [floorKey, String(cutoff)],
@@ -373,6 +442,13 @@ export class SessionsDb {
         });
       }
       await this.db.execute("COMMIT");
+      this.stageSince = since;
+      const { rows: [latest] } = await this.db.execute({
+        sql: `SELECT MAX(m.updated_at) AS value FROM messages m JOIN sessions s USING(session_id)
+              WHERE s.machine = ?`,
+        args: [machine],
+      });
+      this.stageRetryAt = Number(latest.value ?? 0) + STAGE_INTERVAL_MS;
     } catch (error) {
       // SQLite may have rolled back already, for example on SQLITE_FULL.
       await this.db.execute("ROLLBACK").catch(() => undefined);
@@ -380,7 +456,76 @@ export class SessionsDb {
     }
   }
 
-  async upsertSession(s: DbSession, msgs: DbMsg[]): Promise<number> {
+  private async collectStageReceipts(cutoff: number, machine: string): Promise<Array<{ digest: Buffer; bytes: number }>> {
+    // Limit replay evidence independently within the same page budget.
+    // Prefer records whose replay could consume the space needed by a new row.
+    const limit = Math.floor((this.stageBudget?.bytes ?? 0) / 2048);
+    const { rows: candidates } = await this.db.execute({
+      sql: `SELECT rowid, length(CAST(text AS BLOB)) + coalesce(length(CAST(extra AS BLOB)),0)
+                    + coalesce(length(heavy),0) AS bytes
+            FROM messages WHERE updated_at <= ?
+            AND session_id IN (SELECT session_id FROM sessions WHERE machine = ?)
+            ORDER BY bytes DESC, rowid LIMIT ?`,
+      args: [cutoff, machine, limit],
+    });
+    const columns = new Set((await this.db.execute("PRAGMA table_info(messages)")).rows.map(row => row.name));
+    const fingerprints = ["source_fingerprint", "previous_fingerprint"].map(
+      name => columns.has(name) ? name : `NULL AS ${name}`,
+    );
+    const receipts: Array<{ digest: Buffer; bytes: number }> = [];
+    for (let start = 0; start < candidates.length; start += 32) {
+      const group = candidates.slice(start, start + 32);
+      const { rows } = await this.db.execute({
+        sql: `SELECT rowid, id, role, model, parent_id, ts, extra, heavy, ${fingerprints.join(", ")} FROM messages
+              WHERE rowid IN (${group.map(() => "?").join(",")})`,
+        args: group.map(row => row.rowid),
+      });
+      const byRowid = new Map(rows.map(row => [Number(row.rowid), row]));
+      for (const candidate of group) {
+        const row = byRowid.get(Number(candidate.rowid))!;
+        const bytes = Number(candidate.bytes);
+        const digest = stageReceipt(row.id, row.role, row.model, row.parent_id, row.ts, row.extra,
+                                    row.heavy as ArrayBuffer | null);
+        receipts.push({ digest, bytes });
+        for (const value of [row.source_fingerprint, row.previous_fingerprint]) {
+          if (value instanceof ArrayBuffer) {
+            const raw = Buffer.from(value);
+            if (!raw.equals(digest)) receipts.push({ digest: raw, bytes });
+          }
+        }
+      }
+    }
+    return receipts;
+  }
+
+  private async saveStageReceipts(reclaimed: Array<{ digest: Buffer; bytes: number }>) {
+    if (!reclaimed.length) return;
+    const freePages = Number((await this.db.execute("PRAGMA freelist_count")).rows[0].freelist_count);
+    const pages = Number((await this.db.execute("PRAGMA page_count")).rows[0].page_count);
+    const cap = Number((await this.db.execute("PRAGMA max_page_count")).rows[0].max_page_count);
+    const pageSize = Number((await this.db.execute("PRAGMA page_size")).rows[0].page_size);
+    const room = Math.max(0, freePages + cap - pages - 4) * pageSize;
+    const count = Math.min(reclaimed.length, Math.floor(room / 256));
+    if (!count) return;
+    await this.db.execute(`CREATE TABLE IF NOT EXISTS stage_delivered (
+      receipt_no INTEGER PRIMARY KEY, fingerprint BLOB NOT NULL UNIQUE, payload_bytes INTEGER NOT NULL
+    )`);
+    for (let start = 0; start < count; start += 128) {
+      const batch = reclaimed.slice(start, Math.min(start + 128, count));
+      await this.db.execute({
+        sql: "INSERT OR IGNORE INTO stage_delivered(fingerprint, payload_bytes) VALUES "
+          + batch.map(() => "(?, ?)").join(", "),
+        args: batch.flatMap(receipt => [receipt.digest, receipt.bytes]),
+      });
+    }
+    await this.db.execute({
+      sql: `DELETE FROM stage_delivered WHERE receipt_no IN
+            (SELECT receipt_no FROM stage_delivered ORDER BY payload_bytes DESC, receipt_no DESC LIMIT -1 OFFSET ?)`,
+      args: [Math.floor((this.stageBudget?.bytes ?? 0) / 2048)],
+    });
+  }
+
+  async upsertSession(s: DbSession, msgs: DbMsg[], captureSource?: string, verifiedHistory = 0): Promise<number> {
     if (probe && probeStats) {
       try { probe.schemaProbe(s, msgs, probeStats); } catch { /* גילוי בלבד */ }
     }
@@ -397,15 +542,185 @@ export class SessionsDb {
         $usage: extractUsage(s), $meta: sessionMeta(s),
       },
     };
+    const progressKey = this.staging
+      ? "staging:prefix:v1:" + sha(JSON.stringify([captureSource ?? null, s.machine, s.agent, sid]))
+      : undefined;
+    const prefix = progressKey ? createHash("sha256") : undefined;
+    const addToPrefix = (message: DbMsg) => prefix?.update(JSON.stringify(message)).update("\n");
+    let completed = 0;
+    if (progressKey && prefix) {
+      const { rows } = await this.db.execute({
+        sql: "SELECT value FROM export_state WHERE key = ?", args: [progressKey],
+      });
+      if (rows.length) {
+        const match = /^(0|[1-9][0-9]*):([a-f0-9]{64})$/.exec(String(rows[0].value));
+        if (!match) throw new Error("invalid staged capture prefix");
+        const length = Number(match[1]);
+        if (length <= msgs.length) {
+          for (let i = 0; i < length; i++) addToPrefix(msgs[i]);
+          if (prefix.copy().digest("hex") === match[2]) completed = length;
+        }
+      }
+    }
+    const progress = completed ? prefix : progressKey ? createHash("sha256") : undefined;
+    while (completed < verifiedHistory) {
+      progress?.update(JSON.stringify(msgs[completed])).update("\n");
+      completed++;
+    }
+    let checkpoints: string[] = [];
+    let stageUpdates: Array<{ args: Record<string, InValue>; role: string }> = [];
+    const hasReceipts = this.staging && (await this.db.execute(
+      "SELECT 1 FROM sqlite_schema WHERE name = 'stage_delivered' AND type = 'table'",
+    )).rows.length > 0;
     let statements: InStatement[] = [session];
     let blobs: HeavyRecord[] = [];
     let updates: number[] = [];
     let inserts: number[] = [];
     let bytes = 0;
+    let rowCosts: number[] = [];
+    let replayBatchLimit = Infinity;
+    if (this.stageBudget && this.stageSince !== undefined && Date.now() <= this.stageRetryAt) {
+      const { rows: [space] } = await this.db.execute(`
+        SELECT (SELECT page_count FROM pragma_page_count()) AS page_count,
+               (SELECT freelist_count FROM pragma_freelist_count()) AS freelist_count,
+               (SELECT page_size FROM pragma_page_size()) AS page_size
+      `);
+      const used = (Number(space.page_count) - Number(space.freelist_count) + 4)
+        * Number(space.page_size);
+      replayBatchLimit = Math.max(0, this.stageBudget.bytes / 3 - used);
+    }
     let added = 0;
     let enriched = 0;
+    const write = async (batch: InStatement[], start: number, end: number, offset: number): Promise<ResultSet[]> => {
+      const value = checkpoints[end - 1];
+      try {
+        if (progressKey && value !== undefined) {
+          // A checkpoint is committed with the messages it describes. A failed
+          // suffix can neither advance it nor invalidate an earlier batch.
+          const checkpoint = {
+            sql: "INSERT OR REPLACE INTO export_state(key, value) VALUES (?, ?)",
+            args: [progressKey, value],
+          };
+          return (await writeBatch(this.db, this.heavy, [...batch, checkpoint], blobs, true)).slice(0, -1);
+        }
+        return await writeBatch(this.db, this.heavy, batch, blobs, this.staging);
+      } catch (error) {
+        if (!this.stageBudget || !(error instanceof Error) || !("code" in error) || error.code !== "SQLITE_FULL") {
+          throw error;
+        }
+        const free = statfsSync(dirname(this.stageBudget.path));
+        if (free.bavail * free.bsize < 2 * this.stageBudget.bytes + 64 * 1024 * 1024) throw error;
+        if (end - start <= 1) {
+          if (hasReceipts) {
+            const { rowsAffected } = await this.db.execute(
+              "DELETE FROM stage_delivered WHERE receipt_no IN " +
+              "(SELECT receipt_no FROM stage_delivered ORDER BY payload_bytes, receipt_no LIMIT 1024)",
+            );
+            if (rowsAffected) return write(batch, start, end, offset);
+          }
+          if (this.stageSince !== undefined) {
+            const { rows: [space] } = await this.db.execute(`
+              SELECT (SELECT page_count FROM pragma_page_count()) AS page_count,
+                     (SELECT freelist_count FROM pragma_freelist_count()) AS freelist_count,
+                     (SELECT page_size FROM pragma_page_size()) AS page_size,
+                     (SELECT MAX(updated_at) FROM messages) AS latest
+            `);
+            const available = this.stageBudget.bytes
+              - (Number(space.page_count) - Number(space.freelist_count)) * Number(space.page_size);
+            const cutoff = Math.min(this.stageSince, Number(space.latest ?? -1)) - 30 * 60_000;
+            const { rows: [reclaimable] } = await this.db.execute({
+              sql: `SELECT COUNT(*) AS rows, COALESCE(SUM(length(CAST(m.text AS BLOB)) +
+                      COALESCE(length(CAST(m.extra AS BLOB)),0) + COALESCE(length(m.heavy),0)),0) AS bytes
+                    FROM messages m JOIN sessions s USING(session_id)
+                    WHERE s.machine = ? AND m.updated_at <= ?`,
+              args: [s.machine, cutoff],
+            });
+            console.error(`staging capacity blocked: cutoff=${cutoff}, available_bytes=${available}, `
+              + `pending_estimated_bytes=${rowCosts[start] ?? 0}, reclaimable_rows=${reclaimable.rows}, `
+              + `reclaimable_payload_bytes=${reclaimable.bytes}, disk_available_bytes=${free.bavail * free.bsize}`);
+          }
+          throw error;
+        }
+        // SQLite rolls back the failed batch. Try its prefix first so any
+        // committed part can be sent without jumping over the failed record.
+        const mid = start + Math.floor((end - start) / 2);
+        const cut = updates[mid] - offset;
+        const prefix = await write(batch.slice(0, cut), start, mid, offset);
+        const suffix = await write(batch.slice(cut), mid, end, offset + cut);
+        return prefix.concat(suffix);
+      }
+    };
     const flush = async () => {
-      const results = await writeBatch(this.db, this.heavy, statements, blobs, this.staging);
+      if (stageUpdates.length) {
+        const { rows } = await this.db.execute({
+          sql: `SELECT rowid, id, content_hash, session_id, seq, role, model, ts, parent_id,
+                       CAST(text AS BLOB) AS text, extra, heavy, updated_at, source_fingerprint,
+                       previous_fingerprint FROM messages
+                WHERE id IN (${stageUpdates.map(() => "?").join(",")})`,
+          args: stageUpdates.map(({ args }) => args.$id),
+        });
+        const prior = new Map(rows.map(row => [String(row.id), row]));
+        for (const [offset, { args, role }] of stageUpdates.entries()) {
+          const old = prior.get(String(args.$id));
+          if (!old) continue;
+          statements[inserts[offset]] = { sql: "SELECT NULL WHERE false" };
+          const alias = (old.role === "agent" && role === "assistant")
+            || (old.role === "assistant" && role === "agent");
+          if (old.role !== role && !alias) throw new Error("stage message role differs for an existing identity");
+          const extra = mergeStageExtra(old.extra as string | null, args.$extra as string | null);
+          const heavy = old.heavy ?? args.$heavy;
+          const model = old.model ?? args.$model;
+          const parent = old.parent_id ?? args.$parent;
+          const ts = old.ts ?? args.$ts;
+          const changed = model !== old.model || parent !== old.parent_id || ts !== old.ts
+            || heavy !== old.heavy || extra !== old.extra;
+          const incoming = args.$receipt as Buffer;
+          const seen = old.source_fingerprint instanceof ArrayBuffer ? Buffer.from(old.source_fingerprint)
+            : stageReceipt(old.id, old.role, old.model, old.parent_id, old.ts, old.extra, old.heavy as ArrayBuffer | null);
+          const previous = old.previous_fingerprint instanceof ArrayBuffer ? Buffer.from(old.previous_fingerprint) : null;
+          if (!changed && incoming.equals(seen)) continue;
+          // Reuse the old overflow pages in the same transaction. SQLite UPDATE
+          // can allocate a second payload before releasing the first one.
+          statements[updates[offset]] = {
+            sql: "DELETE FROM messages WHERE rowid = ?" + (changed ? " RETURNING id" : ""),
+            args: [old.rowid],
+          };
+          statements[inserts[offset]] = {
+            sql: `INSERT INTO messages (rowid,id,content_hash,session_id,seq,role,model,ts,parent_id,
+                                        text,extra,heavy,updated_at,source_fingerprint,previous_fingerprint)
+                  VALUES (?,?,?,?,?,?,?,?,?,CAST(? AS TEXT),?,?,${changed ? stamp : "?"},?,?)`,
+            args: [old.rowid, old.id, old.content_hash, old.session_id, old.seq, old.role, model, ts, parent,
+              old.text, extra, heavy, ...(changed ? [] : [old.updated_at]), incoming,
+              incoming.equals(seen) ? previous : seen],
+          };
+        }
+      }
+      if (this.stageBudget && this.stageSince !== undefined) {
+        const { rows: [space] } = await this.db.execute(`
+          SELECT (SELECT page_count FROM pragma_page_count()) AS page_count,
+                     (SELECT freelist_count FROM pragma_freelist_count()) AS freelist_count,
+                     (SELECT page_size FROM pragma_page_size()) AS page_size,
+                     (SELECT MAX(updated_at) FROM messages) AS latest
+        `);
+        const available = this.stageBudget.bytes
+          - (Number(space.page_count) - Number(space.freelist_count)) * Number(space.page_size);
+        const estimate = bytes / 2;
+        const withinReplayInterval = Date.now() <= this.stageRetryAt;
+        const remaining = available - estimate - 4 * Number(space.page_size);
+        const consumesReplayReserve = withinReplayInterval && estimate < this.stageBudget.bytes
+          && remaining < this.stageBudget.bytes * 2 / 3;
+        const exceedsBatch = this.stagedBytes + estimate > this.stageBudget.bytes / 3;
+        const needsReserve = remaining < this.stageBudget.bytes / 4;
+        if (this.stagedBytes > 0 && (exceedsBatch || needsReserve || consumesReplayReserve)
+            && Number(space.latest) - 120_000 > this.stageSince) {
+          throw new StageBatchReady();
+        }
+        if (consumesReplayReserve) {
+          const retryAt = new Date(this.stageRetryAt + 1).toISOString();
+          throw new Error(`source staging deferred; retry at ${retryAt}`);
+        }
+      }
+      const results = await write(statements, 0, updates.length, 0);
       const updated = new Set(updates.flatMap(i => results[i].rows.map(row => row.id)));
       const inserted = new Set(inserts.flatMap(i => results[i].rows.map(row => row.id)));
       if (this.heavy && blobs.length) {
@@ -413,17 +728,21 @@ export class SessionsDb {
           if (!inserted.has(row.id)) updated.add(row.id);
         }
       }
+      if (this.staging && (inserted.size || updated.size)) this.stagedBytes += bytes / 2;
       added += inserted.size;
       enriched += updated.size;
       statements = [];
       blobs = [];
       updates = [];
       inserts = [];
+      checkpoints = [];
+      stageUpdates = [];
       bytes = 0;
+      rowCosts = [];
     };
     const stamp = this.heavy || this.staging ? REMOTE_TIMESTAMP : "$now";
-    const heavyColumn = this.heavy ? "" : ", heavy";
-    const heavyValue = this.heavy ? "" : ", $heavy";
+    const heavyColumn = this.heavy ? "" : this.staging ? ", heavy, source_fingerprint" : ", heavy";
+    const heavyValue = this.heavy ? "" : this.staging ? ", $heavy, $receipt" : ", $heavy";
     // Existing messages keep their text and FTS rowid. Reindex only when the
     // immediately preceding INSERT added a row, inside the same transaction.
     const updateSql = `UPDATE messages SET model = COALESCE($model, model),
@@ -432,14 +751,20 @@ export class SessionsDb {
       WHERE id = $id AND ((model IS NULL AND $model IS NOT NULL)
         OR (parent_id IS NULL AND $parent IS NOT NULL) OR (extra IS NULL AND $extra IS NOT NULL)
         ${this.heavy ? "" : "OR (heavy IS NULL AND $heavy IS NOT NULL)"}) RETURNING id`;
+    const values = `$id,$ch,$session,$seq,$role,$model,$ts,$parent,$text,$extra,${stamp}${heavyValue}`;
+    const insertSource = hasReceipts
+      ? `SELECT ${values} WHERE NOT EXISTS (SELECT 1 FROM stage_delivered WHERE fingerprint = $receipt)`
+      : `VALUES (${values})`;
     const insertSql = `INSERT OR IGNORE INTO messages
       (id, content_hash, session_id, seq, role, model, ts, parent_id, text, extra, updated_at${heavyColumn})
-      VALUES ($id,$ch,$session,$seq,$role,$model,$ts,$parent,$text,$extra,${stamp}${heavyValue}) RETURNING id`;
+      ${insertSource} RETURNING id`;
 
     let seq = -1, asides = 0;
-    for (const m of msgs) {
+    for (const [index, m] of msgs.entries()) {
       if (m.aside) asides++;
       else { seq++; asides = 0; }
+      if (index < completed) continue;
+      progress?.update(JSON.stringify(m)).update("\n");
       const position = m.aside ? `${seq}+${asides}` : seq;
       const text = indexedText(m);
       if (!text && !m.heavy?.length) continue;
@@ -452,10 +777,13 @@ export class SessionsDb {
       const extraJson = Object.keys(extra).length ? JSON.stringify(extra) : null;
       const blob = m.heavy?.length ? deflateSync(Buffer.from(JSON.stringify(m.heavy), "utf8")) : null;
       const rowBytes = Buffer.byteLength(text) * 2 + Buffer.byteLength(extraJson ?? "") * 2 + (blob?.length ?? 0) * 2;
-      if (inserts.length >= WRITE_BATCH_ROWS || (inserts.length && bytes + rowBytes > WRITE_BATCH_BYTES)) {
+      const batchLimit = Math.min(WRITE_BATCH_BYTES, replayBatchLimit * 2,
+        this.stageSince === undefined ? Infinity : this.stageBudget!.bytes * 2 / 3);
+      if (inserts.length >= WRITE_BATCH_ROWS || (inserts.length && bytes + rowBytes > batchLimit)) {
         await flush();
       }
       bytes += rowBytes;
+      rowCosts.push(rowBytes / 2);
       const args: Record<string, InValue> = { $id: id, $model: m.model ?? null, $parent: parent, $extra: extraJson };
       if (!this.heavy) {
         args.$heavy = blob;
@@ -463,12 +791,21 @@ export class SessionsDb {
       } else if (blob) {
         blobs.push({ id, blob });
       }
+      if (this.staging) {
+        args.$ts = tsMs(m.created_at);
+        // Keep the observed form as well as the stored merge result. After
+        // acknowledgement either can prove an unchanged replay.
+        args.$receipt = stageReceipt(id, m.role, m.model ?? null, parent, args.$ts, extraJson, blob);
+        stageUpdates.push({ args, role: m.role });
+      }
       updates.push(statements.length);
-      statements.push({ sql: updateSql, args });
+      statements.push(this.staging ? { sql: "SELECT NULL WHERE false" } : { sql: updateSql, args });
       inserts.push(statements.length);
       statements.push({ sql: insertSql, args: {
-        ...args, $ch: ch, $session: sid, $seq: Math.max(seq, 0), $role: m.role, $ts: tsMs(m.created_at), $text: text,
+        ...args,
+        $ch: ch, $session: sid, $seq: Math.max(seq, 0), $role: m.role, $ts: tsMs(m.created_at), $text: text,
       } });
+      if (progress) checkpoints.push(`${index + 1}:${progress.copy().digest("hex")}`);
       if (!this.staging && INDEXED_ROLES.has(m.role)) {
         statements.push({
           sql: "INSERT INTO messages_fts(rowid, text) SELECT rowid, text FROM messages WHERE id = ? AND changes() > 0",

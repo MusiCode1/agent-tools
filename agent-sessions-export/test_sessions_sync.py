@@ -19,6 +19,7 @@ import sessions_sync as ss
 SCRIPT = Path(__file__).with_name("sessions_sync.py")
 DB_TS = Path(__file__).with_name("db.ts")
 BUN = shutil.which("bun")
+stream_export = ss.export
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS export_state (key TEXT PRIMARY KEY, value TEXT);
@@ -78,6 +79,68 @@ class SessionsSyncTest(unittest.TestCase):
         c = sqlite3.connect(path)
         self.addCleanup(c.close)
         return c
+
+    def test_source_sends_committed_rows_before_capture(self):
+        stage = self.d / ".local/state/agent-sessions/source-stage.sqlite3"
+        stage.parent.mkdir(parents=True)
+        make_db(stage)
+        add(stage, "alpha", "stage", [("fresh", "assistant", "staged", ss.MARGIN_MS + 10, b"heavy")])
+        output = io.BytesIO()
+        with (mock.patch.object(Path, "home", return_value=self.d),
+              mock.patch.dict(os.environ, {"SSH_ORIGINAL_COMMAND": "export --since 0"}),
+              mock.patch.object(ss, "load_config", return_value=("alpha", self.a)),
+              mock.patch.object(ss.subprocess, "run") as capture,
+              mock.patch.object(ss, "export", wraps=lambda db, machine, since, **kwargs:
+                                stream_export(db, machine, since, output, **kwargs))):
+            ss.serve_source(128, None)
+        capture.assert_not_called()
+        output.seek(0)
+        imported = ss.import_stream(self.b, output, "beta")
+        self.assertEqual(imported["source"]["max_updated_at"], ss.MARGIN_MS + 10)
+        self.assertEqual(self.conn(self.b).execute(
+            "SELECT heavy FROM messages WHERE id = 'fresh'").fetchone(), (b"heavy",))
+
+    def test_interrupted_first_source_schema_is_left_to_bounded_writer(self):
+        stage = self.d / ".local/state/agent-sessions/source-stage.sqlite3"
+        stage.parent.mkdir(parents=True)
+        with contextlib.closing(sqlite3.connect(stage)) as c:
+            c.execute("CREATE TABLE export_state (key TEXT PRIMARY KEY, value TEXT)")
+        with (mock.patch.object(Path, "home", return_value=self.d),
+              mock.patch.dict(os.environ, {"SSH_ORIGINAL_COMMAND": "export --since 10"}),
+              mock.patch.object(ss, "load_config", return_value=("alpha", self.a)),
+              mock.patch.object(ss.subprocess, "run", return_value=mock.Mock(returncode=0)) as capture,
+              mock.patch.object(ss, "export") as send):
+            ss.serve_source(128, None)
+        capture.assert_called_once()
+        send.assert_called_once_with(stage, "alpha", 10, session_snapshot=True, staged=True)
+
+    def test_source_rejects_a_symlink_before_reading(self):
+        stage = self.d / ".local/state/agent-sessions/source-stage.sqlite3"
+        stage.parent.mkdir(parents=True)
+        stage.symlink_to(self.a)
+        with (mock.patch.object(Path, "home", return_value=self.d),
+              mock.patch.dict(os.environ, {"SSH_ORIGINAL_COMMAND": "export --since 0"}),
+              mock.patch.object(ss, "load_config", return_value=("alpha", self.a)),
+              mock.patch.object(ss, "connect") as connect,
+              mock.patch.object(ss.subprocess, "run") as capture):
+            with self.assertRaisesRegex(ss.SyncError, "unsafe staging DB path"):
+                ss.serve_source(128, None)
+        connect.assert_not_called()
+        capture.assert_not_called()
+
+    def test_source_capture_failure_is_an_error(self):
+        stage = self.d / ".local/state/agent-sessions/source-stage.sqlite3"
+        stage.parent.mkdir(parents=True)
+        make_db(stage)
+        add(stage, "alpha", "stage", [("overlap", "assistant", "previous", ss.MARGIN_MS + 10, None)])
+        with (mock.patch.object(Path, "home", return_value=self.d),
+              mock.patch.dict(os.environ, {"SSH_ORIGINAL_COMMAND": "export --since 10"}),
+              mock.patch.object(ss, "load_config", return_value=("alpha", self.a)),
+              mock.patch.object(ss.subprocess, "run", return_value=mock.Mock(returncode=1)),
+              mock.patch.object(ss, "export") as send):
+            with self.assertRaisesRegex(ss.SyncError, "staging export failed"):
+                ss.serve_source(128, None)
+        send.assert_not_called()
 
     @unittest.skipUnless(BUN and Path("/usr/bin/flock").is_file(), "Bun and flock are required")
     def test_writer_lock_matches_bun_through_symlinks(self):

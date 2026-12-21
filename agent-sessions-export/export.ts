@@ -10,15 +10,17 @@
 import { Database } from "bun:sqlite";
 import { mkdirSync, existsSync, readFileSync, writeFileSync, appendFileSync, realpathSync, renameSync, lstatSync, statSync } from "node:fs";
 import { createHash } from "node:crypto";
+import { messageId, sha } from "./message-id";
 import { join, dirname } from "node:path";
 import { homedir } from "node:os";
 import { findStores, readStore, storeSignature } from "./cursor-store";
 import { redact, type RedactStats } from "./redact";
+import { repairStagedJson } from "./staged-json";
 import { readOpencode, opencodeDbPath, opencodeSignature } from "./opencode-store";
 import { indexClaudeJsonl, readJsonlMeta, readJsonlSession } from "./jsonl-meta";
 import { findAntigravity, readAntigravity } from "./antigravity-store";
 import { indexCodexSessions, readCodexSession, codexTitles } from "./codex-store";
-import { acquireWriterLock, SessionsDb, schemaProbeReport, type DbMsg, type DbSession } from "./db";
+import { acquireWriterLock, SessionsDb, StageBatchReady, schemaProbeReport, type DbMsg, type DbSession } from "./db";
 import { dbTarget, serverTargetKey } from "./connection";
 
 type Route = { match?: string; match_source?: string; repo: string | null; label?: string };
@@ -198,14 +200,18 @@ function isCurrent(p: string, msgCount: number): boolean {
   } catch { return false; }   // קובץ פגום — נכתוב מחדש
 }
 
-/** 🔴 redact על מבנה JSON. ‏heavy/extra לא עברו סניטיזציה — נמדד 0/400
- *  רשומות heavy עם [REDACTED:], בעוד ה-content כן. ‏heavy הוא ה-I/O המלא
- *  של הכלים, כלומר בדיוק המקום שאליו נוחתים תוכני-קבצים וסודות.
- *  נפילה בפרסור ⇒ מחזיר undefined: עדיף לאבד את השדה מאשר לדלוף. */
+/** Sanitize structured payloads before serializing them into the archive. */
 function redactDeep<T>(v: T | undefined, stats: RedactStats): T | undefined {
   if (v == null) return undefined;
-  try { return JSON.parse(redact(JSON.stringify(v), stats)) as T; }
-  catch { return undefined; }
+  if (!staging) {
+    try { return JSON.parse(redact(JSON.stringify(v), stats)) as T; }
+    catch { return undefined; }
+  }
+
+  const raw = JSON.stringify(v);
+  const filtered = redact(raw, stats);
+  try { return JSON.parse(filtered) as T; }
+  catch { return repairStagedJson(raw, filtered) as T; }
 }
 
 const safeName = (id: string) => (id.split("/").pop() || id).replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 120);
@@ -288,7 +294,7 @@ if (staging) {
 } else if (existsSync(statePath)) {
   try { state = JSON.parse(readFileSync(statePath, "utf8")); } catch { state = {}; }
 }
-const sdb = releaseWriterLock ? await SessionsDb.open(target, stageMiB) : null;
+const sdb = releaseWriterLock ? await SessionsDb.open(target, stageMiB, stageSince === undefined ? undefined : { since: stageSince, machine: cfg.machine }) : null;
 if (sdb && stageSince !== undefined) {
   try {
     await sdb.drainStage(stageSince, cfg.machine);
@@ -298,7 +304,89 @@ if (sdb && stageSince !== undefined) {
     throw error;
   }
 }
-const nextState: Record<string, string> = {};
+async function captureSession(...args: Parameters<SessionsDb["upsertSession"]>) {
+  try {
+    return await sdb!.upsertSession(...args);
+  } catch (error) {
+    if (!(error instanceof StageBatchReady)) throw error;
+    await sdb!.close();
+    releaseWriterLock?.();
+    console.error("source staging paused after a committed batch; backlog remains");
+    // The committed prefix is ready to stream; source signatures stay untouched.
+    process.exit(0);
+  }
+}
+
+const historyKey = "staging:history:v1:";
+const nextState: Record<string, string> = staging
+  ? Object.fromEntries(Object.entries(state).filter(([key]) => key.startsWith(historyKey)))
+  : {};
+
+function verifiedSnapshot(path: string, cli: string, sid: string) {
+  const serialized = staging && state[historyKey + sha(JSON.stringify([cfg.machine, cli, sid]))];
+  if (!serialized) return undefined;
+  const anchor = JSON.parse(serialized);
+  const bytes = readFileSync(path);
+  if (!Number.isSafeInteger(anchor.bytes) || anchor.bytes <= 0 || anchor.bytes > bytes.length ||
+      bytes[anchor.bytes - 1] !== 10 || !Number.isSafeInteger(anchor.messages) || anchor.messages < 0) {
+    throw new Error("invalid staged history bounds");
+  }
+  const prefixBytes = bytes.subarray(0, anchor.bytes);
+  if (createHash("sha256").update(prefixBytes).digest("hex") !== anchor.sha256) {
+    throw new Error("staged history bytes changed");
+  }
+  const prefix = prefixBytes.toString("utf8");
+  const reader = cli === "codex" ? readCodexSession : readJsonlSession;
+  const old = reader(path, false, prefix);
+  if (!old || old.messages.length !== anchor.messages) throw new Error("staged history message count changed");
+  let seq = -1;
+  let asides = 0;
+  const ids = createHash("sha256");
+  for (const message of old.messages) {
+    if (message.aside) asides++;
+    else { seq++; asides = 0; }
+    const text = redact(redact(message.lean ?? message.content ?? ""));
+    if (text || message.heavy?.length) {
+      ids.update(messageId(cfg.machine, cli, sid, message.aside ? seq + "+" + asides : seq, sha(text))).update("\n");
+    }
+  }
+  if (ids.digest("hex") !== anchor.idsSha256) throw new Error("staged history identities changed");
+  return { text: bytes.toString("utf8"), characters: prefix.length, messages: old.messages, appended: bytes.length > anchor.bytes };
+}
+function saveSignatures(signatures: Record<string, string>) {
+  mkdirSync(dirname(statePath), { recursive: true });
+  const tempState = `${statePath}.${process.pid}.tmp`;
+  writeFileSync(tempState, JSON.stringify(signatures, null, 2));
+  renameSync(tempState, statePath);
+}
+
+function stagedFileVersion(path: string) {
+  try {
+    const stat = statSync(path, { bigint: true });
+    return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+  } catch {
+    return undefined;
+  }
+}
+
+let incompleteStagedFiles = 0;
+
+function stableStagedRead(path: string, version: string | undefined, complete: boolean) {
+  if (complete && version !== undefined && stagedFileVersion(path) === version) return true;
+  incompleteStagedFiles++;
+  return false;
+}
+
+function finishStagedFile(key: string, path: string, version: string) {
+  if (!staging || !APPLY || !sdb) return;
+  if (stagedFileVersion(path) !== version) {
+    delete nextState[key];
+    incompleteStagedFiles++;
+    return;
+  }
+  state[key] = version;
+  saveSignatures(state);
+}
 
 function currentArchive(jsonPath: string, mdPath: string, messageCount: number): boolean {
   return !staging && !DB_BACKFILL && existsSync(jsonPath) && (!useDbSignatures || existsSync(mdPath))
@@ -360,7 +448,7 @@ for (const c of convs) {
   const safeMsgs = msgs.map(m => ({
     role: m.role, author: m.author, created_at: iso(m.created_at),
     content: redact(m.content ?? "", redactStats) }));
-  if (sdb) dbAdded += await sdb.upsertSession(session, safeMsgs);
+  if (sdb) dbAdded += await captureSession(session, safeMsgs, cassKey);
   if (useDbSignatures) nextState[cassKey] = cassSignature;
   if (archiveCurrent) { alreadyDone++; continue; }
   if (staging) continue;
@@ -444,7 +532,7 @@ for (const st of stores) {
     blob_stats: s.blobStats,
   };
   const safeCursor = s.messages.map((m) => ({ ...m, content: redact(m.content, redactStats) }));
-  if (sdb) dbAdded += await sdb.upsertSession(session, safeCursor);
+  if (sdb) dbAdded += await captureSession(session, safeCursor, st.path);
   if (archiveCurrent) { alreadyDone++; continue; }
   if (staging) continue;
   const jsonBody = JSON.stringify({ session, messages: safeCursor }, null, 2);
@@ -534,7 +622,7 @@ for (const s of ocSessions) {
     message_count: s.messages.length,
   };
   const safe = s.messages.map((m) => ({ ...m, content: redact(m.content, redactStats) }));
-  if (sdb) dbAdded += await sdb.upsertSession(session, safe);
+  if (sdb) dbAdded += await captureSession(session, safe, sigKey);
   if (archiveCurrent) { alreadyDone++; continue; }
   if (staging) continue;
   const jsonBody = JSON.stringify({ session, messages: safe }, null, 2);
@@ -573,13 +661,31 @@ for (const s of ocSessions) {
 let claudeRead = 0;
 for (const [sid, jsonlPath] of jsonlIdx) {
   const sigKey = `jsonl:${jsonlPath}`;
-  const sig = storeSignature(jsonlPath);
-  nextState[sigKey] = sig;
-  if (!DB_BACKFILL && state[sigKey] === sig) continue;
-  const r = readJsonlSession(jsonlPath);
-  if (!r) {
-    if (useDbSignatures) delete nextState[sigKey];
+  const sig = staging ? stagedFileVersion(jsonlPath) : storeSignature(jsonlPath);
+  if (sig === undefined) {
+    incompleteStagedFiles++;
     continue;
+  }
+  if (!DB_BACKFILL && state[sigKey] === sig) {
+    nextState[sigKey] = sig;
+    continue;
+  }
+  const history = verifiedSnapshot(jsonlPath, "claude_code", sid);
+  const r = readJsonlSession(jsonlPath, staging, history?.text, history?.characters);
+  if (staging && !stableStagedRead(jsonlPath, sig, r?.complete ?? false)) continue;
+  if (!r) {
+    if (!useDbSignatures) nextState[sigKey] = sig;
+    continue;
+  }
+  nextState[sigKey] = sig;
+  const oldCount = history?.messages.length ?? 0;
+  if (history) {
+    if (r.messages.length < oldCount) throw new Error("staged history order changed");
+    r.messages.splice(0, oldCount, ...history.messages);
+    if (r.messages.length === oldCount && !history.appended) {
+      finishStagedFile(sigKey, jsonlPath, sig);
+      continue;
+    }
   }
   const wsRaw = r.meta.cwd ?? null;
   const ws = wsRaw ? resolvePath(wsRaw) : null;
@@ -608,7 +714,7 @@ for (const [sid, jsonlPath] of jsonlIdx) {
     primary_model: r.meta.primary_model, message_count: r.messages.length,
     jsonl_meta: r.meta,
   };
-  const safe = r.messages.map((m) => ({
+  const safe = r.messages.map((m, index) => index < oldCount ? m : ({
     ...m,
     content: redact(m.content, redactStats),
     // lean הוא מה שנכתב לעמודה text במסד (db.ts) ול-JSON של הארכיון
@@ -616,7 +722,8 @@ for (const [sid, jsonlPath] of jsonlIdx) {
     extra: redactDeep(m.extra, redactStats),
     heavy: redactDeep(m.heavy, redactStats),
   }));
-  if (sdb) dbAdded += await sdb.upsertSession(session, safe);
+  if (sdb) dbAdded += await captureSession(session, safe, sigKey, oldCount);
+  finishStagedFile(sigKey, jsonlPath, sig);
   if (archiveCurrent) { alreadyDone++; continue; }
   if (staging) continue;
   // heavy נשמר דחוס ב-DB בלבד. ב-JSON של הארכיון הוא לא-דחוס ⇒ היה מנפח את
@@ -656,13 +763,36 @@ for (const [sid, jsonlPath] of jsonlIdx) {
 let codexRead = 0;
 for (const [sid, rolloutPath] of codexIdx) {
   const sigKey = `codex:${rolloutPath}`;
-  const sig = storeSignature(rolloutPath);
-  nextState[sigKey] = sig;
-  if (!DB_BACKFILL && state[sigKey] === sig) continue;
-  const r = readCodexSession(rolloutPath);
-  if (!r) {
-    if (useDbSignatures) delete nextState[sigKey];
+  const sig = staging ? stagedFileVersion(rolloutPath) : storeSignature(rolloutPath);
+  if (sig === undefined) {
+    incompleteStagedFiles++;
     continue;
+  }
+  if (!DB_BACKFILL && state[sigKey] === sig) {
+    nextState[sigKey] = sig;
+    continue;
+  }
+  const history = verifiedSnapshot(rolloutPath, "codex", sid);
+  const r = readCodexSession(rolloutPath, staging, history?.text, history?.characters);
+  if (staging && !stableStagedRead(rolloutPath, sig, r?.complete ?? false)) continue;
+  if (!r) {
+    if (!useDbSignatures) nextState[sigKey] = sig;
+    continue;
+  }
+  if (r.waiting) console.error("source staging pending: open voice session");
+  else nextState[sigKey] = sig;
+  if (!r.messages.length) {
+    if (!r.waiting) finishStagedFile(sigKey, rolloutPath, sig);
+    continue;
+  }
+  const oldCount = history?.messages.length ?? 0;
+  if (history) {
+    if (r.messages.length < oldCount) throw new Error("staged history order changed");
+    r.messages.splice(0, oldCount, ...history.messages);
+    if (r.messages.length === oldCount && !history.appended) {
+      if (!r.waiting) finishStagedFile(sigKey, rolloutPath, sig);
+      continue;
+    }
   }
   const wsRaw = r.meta.cwd ?? null;
   const ws = wsRaw ? resolvePath(wsRaw) : null;
@@ -694,7 +824,7 @@ for (const [sid, rolloutPath] of codexIdx) {
     primary_model: r.meta.primary_model, message_count: r.messages.length,
     jsonl_meta: r.meta,
   };
-  const safe = r.messages.map((m) => ({
+  const safe = r.messages.map((m, index) => index < oldCount ? m : ({
     ...m,
     content: redact(m.content, redactStats),
     // lean הוא מה שנכתב לעמודה text במסד (db.ts) ול-JSON של הארכיון
@@ -702,7 +832,8 @@ for (const [sid, rolloutPath] of codexIdx) {
     extra: redactDeep(m.extra, redactStats),
     heavy: redactDeep(m.heavy, redactStats),
   }));
-  if (sdb) dbAdded += await sdb.upsertSession(session, safe);
+  if (sdb) dbAdded += await captureSession(session, safe, sigKey, oldCount);
+  if (!r.waiting) finishStagedFile(sigKey, rolloutPath, sig);
   if (archiveCurrent) { alreadyDone++; continue; }
   if (staging) continue;
   const jsonBody = JSON.stringify(
@@ -783,7 +914,7 @@ for (const { id: sid, path: transcriptPath, info } of findAntigravity(HOME, anti
     extra: redactDeep(m.extra, redactStats),
     heavy: redactDeep(m.heavy, redactStats),
   }));
-  if (sdb) dbAdded += await sdb.upsertSession(session, safe);
+  if (sdb) dbAdded += await captureSession(session, safe, sigKey);
   if (archiveCurrent) { alreadyDone++; continue; }
   if (staging) continue;
   const jsonBody = JSON.stringify(
@@ -829,13 +960,13 @@ if (APPLY) {
   // Commit source signatures only after all database and archive writes.
   // An offline route has unprocessed sessions, even when its source signature changed.
   if (!DB_BACKFILL && (!useDbSignatures || !offlineRepos.size)) {
-    mkdirSync(dirname(statePath), { recursive: true });
-    const tempState = `${statePath}.${process.pid}.tmp`;
-    writeFileSync(tempState, JSON.stringify(nextState, null, 2));
-    renameSync(tempState, statePath);
+    saveSignatures(nextState);
   }
 }
 releaseWriterLock?.();
+if (incompleteStagedFiles) {
+  throw new Error(`staging input incomplete or changed: ${incompleteStagedFiles} JSONL files`);
+}
 
 // ---------- report ----------
 const mb = (b: number) => (b / 1024 / 1024).toFixed(1) + "MB";

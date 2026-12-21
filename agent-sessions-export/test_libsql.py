@@ -238,6 +238,17 @@ class FileMode(unittest.TestCase):
             self.assertEqual(con.execute("SELECT count(*) FROM sessions WHERE cli='antigravity'").fetchone()[0], 0)
 
 
+    def test_opencode_legacy_role_projection_preserves_json_types(self):
+        with closing(sqlite3.connect(":memory:")) as con:
+            for raw, expected in [('{"role":"user"}', "user"), ('{"role":true}', True),
+                                  ('{"role":["tool"]}', ["tool"]), ('{"role":null}', None),
+                                  ('{"role":', None), ('42', None)]:
+                (projected,) = con.execute(
+                    "SELECT CASE WHEN json_valid(?1) THEN json_object('role', ?1 -> '$.role') END",
+                    (raw,),
+                ).fetchone()
+                self.assertEqual(json.loads(projected or "{}").get("role"), expected)
+
     def test_opencode_layouts_and_kept_codex_items(self):
         store = self.home / ".local/share/opencode/opencode.db"
         store.parent.mkdir(parents=True)
@@ -325,6 +336,496 @@ class FileMode(unittest.TestCase):
         self.assertEqual(meta["pr_links"], [{"url": "https://example.test/1", "repository": "o/r", "number": 1}])
         self.assertEqual(meta["derived_from"], origin["sessions"])
 
+    def test_verified_history_preserves_positions_without_resending_old_messages(self):
+        import hashlib
+
+        def digest(data):
+            if isinstance(data, str):
+                data = data.encode()
+            return hashlib.sha256(data).hexdigest()
+
+        sid = "01a00000-0000-7000-8000-000000000004"
+        rollout = self.home / f".codex/archived_sessions/rollout-2026-03-01T10-00-00-{sid}.jsonl"
+        rollout.parent.mkdir(parents=True)
+
+        def message(text):
+            return json.dumps({"timestamp": "2026-03-01T10:00:00Z", "type": "response_item",
+                               "payload": {"type": "message", "role": "user",
+                                           "content": [{"type": "input_text", "text": text}]}}) + "\n"
+
+        prefix = message("A") + "{broken\n" + message("B")
+        machine = self.config["machine"]
+        ids = [digest("\0".join([machine, "codex", sid, str(i), digest(text)]))[:32]
+               for i, text in enumerate(("A", "B"))]
+        key = "staging:history:v1:" + digest(json.dumps([machine, "codex", sid], separators=(",", ":")))
+        seed = self.temp / "history-seed"
+        seed.write_text(json.dumps({key: json.dumps({
+            "bytes": len(prefix.encode()), "sha256": digest(prefix), "messages": 2,
+            "idsSha256": digest("".join(item + "\n" for item in ids)), "invalidLines": 1,
+            "voiceSegments": 0,
+        })}))
+        stage = self.home / ".local/state/agent-sessions/source-stage.sqlite3"
+        cli = ("python3", "sessions_sync.py", "serve-source", "--stage-max-mib", "1",
+               "--stage-seed", str(seed))
+        env = self.env | {"BUN": BUN, "SSH_ORIGINAL_COMMAND": "export --since -1"}
+        rollout.write_text(prefix + "".join(message(f"new {i}") for i in range(20)))
+        self.cli(*cli, env=env)
+        with closing(sqlite3.connect(stage)) as con:
+            self.assertEqual(con.execute("SELECT seq,text FROM messages ORDER BY seq").fetchall(),
+                             [(i + 2, f"new {i}") for i in range(20)])
+        signatures = Path(str(stage) + ".signatures.json")
+        self.assertIn(key, json.loads(signatures.read_text()))
+
+    def test_stage_accepts_metadata_only_codex_rollout(self):
+        sid = "01a00000-0000-7000-8000-000000000003"
+        rollout = self.home / f".codex/archived_sessions/rollout-2026-03-01T10-00-00-{sid}.jsonl"
+        rollout.parent.mkdir(parents=True)
+        rollout.write_text(json.dumps({"type": "session_meta", "payload": {"id": sid}}) + "\n")
+        seed = self.temp / "seed"
+        seed.write_text("{}")
+        stage = self.home / ".local/state/agent-sessions/source-stage.sqlite3"
+        self.cli("python3", "sessions_sync.py", "serve-source", "--stage-max-mib", "1",
+                 "--stage-seed", str(seed),
+                 env=self.env | {"BUN": BUN, "SSH_ORIGINAL_COMMAND": "export --since -1"})
+        with closing(sqlite3.connect(stage)) as con:
+            self.assertEqual(con.execute("SELECT count(*) FROM messages").fetchone(), (0,))
+        self.assertIn(f"codex:{rollout}", json.loads(Path(str(stage) + ".signatures.json").read_text()))
+
+    def test_stage_does_not_capture_positions_from_malformed_jsonl(self):
+        sid = "01a00000-0000-7000-8000-000000000002"
+        rollout = self.home / f".codex/archived_sessions/rollout-2026-03-01T10-00-00-{sid}.jsonl"
+        rollout.parent.mkdir(parents=True)
+
+        def message(text):
+            return json.dumps({"timestamp": "2026-03-01T10:00:00Z", "type": "response_item",
+                               "payload": {"type": "message", "role": "user",
+                                           "content": [{"type": "input_text", "text": text}]}}) + "\n"
+
+        seed = self.temp / "seed"
+        seed.write_text("{}")
+        stage = self.home / ".local/state/agent-sessions/source-stage.sqlite3"
+        cli = ("python3", "sessions_sync.py", "serve-source", "--stage-max-mib", "1",
+               "--stage-seed", str(seed))
+        env = self.env | {"BUN": BUN, "SSH_ORIGINAL_COMMAND": "export --since -1"}
+        for invalid in [message("A") + "{broken\n" + message("C"),
+                        message("A").rstrip("\n"), message("A") + "42\n",
+                        message("A").replace('[{"type": "input_text", "text": "A"}]', '42'),
+                        message("A").replace('"text": "A"', '"text": 42'),
+                        message("A").replace('{"timestamp"', '{"ordinal": 10, "timestamp"') +
+                        message("B").replace('{"timestamp"', '{"ordinal": 5, "timestamp"')]:
+            rollout.write_text(invalid)
+            failed = self.cli(*cli, env=env, ok=False)
+            self.assertEqual(failed.stdout, "")
+            self.assertIn("staging input incomplete or changed", failed.stderr)
+        with closing(sqlite3.connect(stage)) as con:
+            self.assertEqual(con.execute("SELECT count(*) FROM messages").fetchone(), (0,))
+        rollout.write_text(message("A") + message("B") + message("C"))
+        self.cli(*cli, env=env)
+        with closing(sqlite3.connect(stage)) as con:
+            self.assertEqual(con.execute("SELECT seq,text FROM messages ORDER BY seq").fetchall(),
+                             [(0, "A"), (1, "B"), (2, "C")])
+        self.assertEqual(len(json.loads(Path(str(stage) + ".signatures.json").read_text())
+                             [f"codex:{rollout}"].split(":")), 5)
+
+    def test_stage_streams_repaired_heavy_with_sensitive_sibling_hidden(self):
+        import io
+        import sessions_sync as sync
+
+        sid = "01a00000-0000-7000-8000-000000000001"
+        rollout = self.home / f".codex/archived_sessions/rollout-2026-03-01T10-00-00-{sid}.jsonl"
+        rollout.parent.mkdir(parents=True)
+        record = {"timestamp": "2026-03-01T10:00:00Z", "type": "response_item", "payload": {
+            "type": "function_call_output", "call_id": "fixture",
+            "output": 'DEMO_TOKEN=fixture-12345" tail', "password": "example-password-value",
+        }}
+        rollout.write_text(json.dumps(record) + "\n")
+        seed = self.temp / "seed"
+        seed.write_text("{}")
+        receiver = self.temp / "receiver.sqlite"
+        with closing(sqlite3.connect(receiver)) as con, con:
+            con.executescript(SESSIONS_SQL)
+            con.execute("ALTER TABLE messages ADD COLUMN heavy BLOB")
+        response = self.cli("python3", "sessions_sync.py", "serve-source", "--stage-max-mib", "1",
+                            "--stage-seed", str(seed),
+                            env=self.env | {"BUN": BUN, "SSH_ORIGINAL_COMMAND": "export --since -1"})
+        sync.import_stream(receiver, io.BytesIO(response.stdout.encode()), "receiver")
+        with closing(sqlite3.connect(receiver)) as con:
+            (heavy,) = con.execute("SELECT heavy FROM messages WHERE session_id=?", (sid,)).fetchone()
+        payload = json.loads(zlib.decompress(heavy))[0]["payload"]
+        self.assertEqual(payload["password"], "[REDACTED]")
+        self.assertTrue(payload["output"].endswith('" tail'))
+        self.assertNotIn("fixture-12345", payload["output"])
+
+    def test_full_stage_delivers_committed_prefix_then_reports_protected_capacity(self):
+        cass = self.temp / "cass.sqlite"
+        self.config["cass_db"] = str(cass)
+        (self.cfg / "config.json").write_text(json.dumps(self.config))
+        with closing(sqlite3.connect(cass)) as con, con:
+            con.executescript("""
+                CREATE TABLE agents(id, name);
+                CREATE TABLE workspaces(id, path);
+                CREATE TABLE conversations(id, agent_id, workspace_id, title, external_id, started_at);
+                CREATE TABLE messages(conversation_id, idx, role, author, created_at, content);
+                INSERT INTO conversations VALUES(7, NULL, NULL, 'Batch', 'batch', 1772359200000);
+            """)
+            con.executemany("INSERT INTO messages VALUES(7, ?, 'user', 'user', 1772359200000, ?)",
+                            [(0, "a" * 600_000), (1, "b" * 600_000)])
+        seed = self.temp / "seed.json"
+        seed.write_text("{}")
+        cli = ("python3", "sessions_sync.py", "serve-source", "--stage-max-mib", "1",
+               "--stage-seed", str(seed))
+
+        def pull(since, ok=True):
+            return self.cli(*cli, env=self.env | {"BUN": BUN,
+                            "SSH_ORIGINAL_COMMAND": f"export --since {since}"}, ok=ok)
+
+        failed = self.cli(BUN, "export.ts", "--apply", "--out=db", "--stage-max-mib=1", f"--stage-seed={seed}", ok=False)
+        self.assertIn("database or disk is full", failed.stderr)
+        self.assertEqual(failed.stdout, "")
+        first = pull(-1)
+        footer = json.loads(first.stdout.splitlines()[-1])[1]
+        self.assertEqual(footer["messages"], 1)
+        self.assertEqual(pull(-1).stdout, first.stdout, "unacknowledged pull must be replayable")
+        result = pull(footer["max_updated_at"] - 120_000, ok=False)
+        self.assertIn("source staging deferred; retry at", result.stderr)
+        # Translate the synthetic timeline without adding any source record.
+        # The acknowledged cursor remains two minutes behind the same record.
+        stage_path = self.home / ".local/state/agent-sessions/source-stage.sqlite3"
+        shift = 60 * 60_000
+        with closing(sqlite3.connect(stage_path)) as con, con:
+            con.execute("UPDATE messages SET updated_at=updated_at-?", (shift,))
+            con.execute("UPDATE export_state SET value=CAST(value AS INTEGER)-? WHERE key='sessions:write_clock'", (shift,))
+        with closing(sqlite3.connect(stage_path)) as con:
+            con.execute("VACUUM")
+        blocked = pull(footer["max_updated_at"] - 120_000 - shift, ok=False)
+        self.assertEqual(blocked.stdout, "")
+        self.assertIn("staging capacity blocked: cutoff=", blocked.stderr)
+        self.assertRegex(blocked.stderr, r"available_bytes=\d+")
+        self.assertIn("reclaimable_rows=0", blocked.stderr)
+        self.assertIn("pending_estimated_bytes=", blocked.stderr)
+
+        stage = self.home / ".local/state/agent-sessions/source-stage.sqlite3"
+        self.assertLessEqual(stage.stat().st_size, 1024**2)
+        with closing(sqlite3.connect(stage)) as con:
+            self.assertEqual(con.execute("SELECT text FROM messages").fetchall(), [("a" * 600_000,)])
+        self.assertFalse(Path(str(stage) + ".signatures.json").exists())
+
+    def test_stage_paces_fast_pulls_and_delivers_entire_backlog(self):
+        self.check_stage_pacing([260_000] * 6, 1)
+
+    def test_stage_counts_previous_capture_with_mixed_batches(self):
+        self.check_stage_pacing([300_000, 32_000, 300_000, 64_000, 260_000, 240_000], 1)
+
+    def test_stage_admits_three_wide_records_across_replay_intervals(self):
+        self.check_stage_pacing([400_000] * 3, 1, (0, 0, 0, 33, 33, 33))
+
+    def test_stage_reserves_space_for_a_larger_following_record(self):
+        self.check_stage_pacing([330_000, 330_000, 400_000], 1, (0, 0, 20, 20, 20, 20))
+
+    def test_stage_reserves_space_after_a_small_intermediate_record(self):
+        self.check_stage_pacing([330_000, 80_000, 680_000], 1, (0, 0, 20, 20, 20, 20))
+
+    def test_stage_accepts_small_updates_at_the_maintenance_interval(self):
+        self.check_stage_pacing([3, 3, 3, 3], 1, (0, 20, 20, 20), append_each_poll=True)
+
+    def check_stage_pacing(self, sizes, initial_successes, intervals=(0, 0, 0) + (20,) * 12, *, append_each_poll=False):
+        cass = self.temp / "cass.sqlite"
+        self.config["cass_db"] = str(cass)
+        (self.cfg / "config.json").write_text(json.dumps(self.config))
+        with closing(sqlite3.connect(cass)) as con, con:
+            con.executescript("""
+                CREATE TABLE agents(id, name);
+                CREATE TABLE workspaces(id, path);
+                CREATE TABLE conversations(id, agent_id, workspace_id, title, external_id, started_at);
+                CREATE TABLE messages(conversation_id, idx, role, author, created_at, content);
+                INSERT INTO conversations VALUES(7, NULL, NULL, 'Batch', 'batch', 1772359200000);
+            """)
+            con.executemany("INSERT INTO messages VALUES(7, ?, 'user', 'user', 1772359200000, ?)",
+                            [(i, chr(97+i)*sizes[i]) for i in range(1 if append_each_poll else len(sizes))])
+        seed = self.temp / "seed.json"
+        seed.write_text("{}")
+        cli = ("python3", "sessions_sync.py", "serve-source", "--stage-max-mib", "1",
+               "--stage-seed", str(seed))
+
+        def pull(since, ok=True):
+            return self.cli(*cli, env=self.env | {"BUN": BUN,
+                            "SSH_ORIGINAL_COMMAND": f"export --since {since}"}, ok=ok)
+
+        import io
+        import sessions_sync as sync
+        receiver = self.temp / "receiver.sqlite"
+        with closing(sqlite3.connect(receiver)) as con, con:
+            con.executescript(SESSIONS_SQL)
+            con.execute("ALTER TABLE messages ADD COLUMN heavy BLOB")
+        stage = self.home / ".local/state/agent-sessions/source-stage.sqlite3"
+        since = -1
+        for attempt, minutes in enumerate(intervals):
+            if minutes:
+                if append_each_poll:
+                    with closing(sqlite3.connect(cass)) as con, con:
+                        con.execute("INSERT INTO messages VALUES(7, ?, 'user', 'user', 1772359200000, ?)",
+                                    (attempt, chr(97 + attempt) * sizes[attempt]))
+                shift = minutes * 60_000
+                with closing(sqlite3.connect(stage)) as con, con:
+                    con.execute("UPDATE messages SET updated_at=updated_at-?", (shift,))
+                    con.execute("UPDATE export_state SET value=CAST(value AS INTEGER)-? WHERE key IN "
+                                "('sessions:write_clock','staging:replay_floor')", (shift,))
+                since -= shift
+            response = subprocess.run(
+                cli, cwd=ROOT, env=self.env | {"BUN": BUN, "SSH_ORIGINAL_COMMAND": f"export --since {since}"},
+                text=True, capture_output=True, timeout=30,
+            )
+            if append_each_poll:
+                self.assertEqual(response.returncode, 0, response.stderr)
+            elif not minutes:
+                self.assertEqual(response.returncode == 0, attempt < initial_successes, response.stderr)
+            if response.returncode:
+                self.assertEqual(response.stdout, "")
+                self.assertIn("source staging deferred; retry at", response.stderr)
+            else:
+                result = sync.import_stream(receiver, io.BytesIO(response.stdout.encode()), "receiver")
+                since = sync.next_cursor(result["source"]["max_updated_at"], since)
+            self.assertLessEqual(stage.stat().st_size, 1024**2)
+        with closing(sqlite3.connect(receiver)) as con:
+            self.assertEqual(con.execute("SELECT seq,text FROM messages ORDER BY seq").fetchall(),
+                             [(i, chr(97+i)*sizes[i]) for i in range(len(sizes))])
+            self.assertEqual(con.execute("SELECT count(DISTINCT id) FROM messages").fetchone(), (len(sizes),))
+
+    def test_full_legacy_stage_reclaims_acknowledged_rows_before_schema_upgrade(self):
+        stage = self.temp / "legacy-full.sqlite"
+        cursor = int(time.time() * 1000) - 120_000
+        with closing(sqlite3.connect(stage)) as con:
+            con.executescript(SESSIONS_SQL)
+            con.execute("ALTER TABLE messages ADD COLUMN heavy BLOB")
+            con.execute("PRAGMA max_page_count=256")
+            con.execute("INSERT INTO sessions(session_id,machine,cli) VALUES('owned','local','codex')")
+            con.execute("INSERT INTO messages(id,content_hash,session_id,role,text,updated_at) VALUES('keep','hash','owned','user','keep',?)",
+                        (cursor + 120_000,))
+            con.commit()
+            for index in range(10_000):
+                try:
+                    con.execute("INSERT INTO messages(id,content_hash,session_id,role,text,updated_at) VALUES(?,'hash','owned','user',?,?)",
+                                (f"old-{index}", "x" * 2800, cursor - 31 * 60_000))
+                    con.commit()
+                except sqlite3.OperationalError as error:
+                    self.assertIn("full", str(error))
+                    break
+            else:
+                self.fail("fixture did not reach its page limit")
+        code = f"""
+import {{ SessionsDb }} from "./db.ts";
+const db = await SessionsDb.open({json.dumps(str(stage))}, 1, {{ since: {cursor}, machine: "local" }});
+await db.close();
+"""
+        self.cli(BUN, "-e", code)
+        with closing(sqlite3.connect(stage)) as con:
+            self.assertEqual(con.execute("SELECT id FROM messages").fetchall(), [("keep",)])
+            self.assertEqual(con.execute("SELECT value FROM export_state WHERE key='staging:replay_floor'").fetchone(),
+                             (str(cursor - 30 * 60_000),))
+            self.assertIn("source_fingerprint", {row[1] for row in con.execute("PRAGMA table_info(messages)")})
+        self.assertLessEqual(stage.stat().st_size, 1024**2)
+
+    def test_stage_reclaims_acknowledged_space_across_more_than_its_budget(self):
+        import io
+        import sessions_sync as sync
+
+        cass = self.temp / "cass.sqlite"
+        self.config["cass_db"] = str(cass)
+        (self.cfg / "config.json").write_text(json.dumps(self.config))
+        stage = self.home / ".local/state/agent-sessions/source-stage.sqlite3"
+        stage.parent.mkdir(parents=True)
+        seed = self.temp / "seed.json"
+        seed.write_text("{}")
+        receiver = self.temp / "receiver.sqlite"
+        now = int(time.time() * 1000)
+        aged = [("one", "a" * 450_000, now - 70 * 60_000),
+                ("two", "b" * 450_000, now - 35 * 60_000)]
+        for db in (stage, receiver):
+            with closing(sqlite3.connect(db)) as con, con:
+                con.executescript(SESSIONS_SQL)
+                con.execute("ALTER TABLE messages ADD COLUMN heavy BLOB")
+        with closing(sqlite3.connect(stage)) as con, con:
+            con.execute("INSERT INTO sessions(session_id,machine,cli,title) VALUES('aged','local','codex','Aged')")
+            con.executemany("INSERT INTO messages(id,content_hash,session_id,seq,role,text,updated_at) "
+                            "VALUES(?,'h','aged',0,'tool',?,?)", aged)
+        with closing(sqlite3.connect(cass)) as con, con:
+            con.executescript("""
+                CREATE TABLE agents(id, name);
+                CREATE TABLE workspaces(id, path);
+                CREATE TABLE conversations(id, agent_id, workspace_id, title, external_id, started_at);
+                CREATE TABLE messages(conversation_id, idx, role, author, created_at, content);
+                INSERT INTO conversations VALUES(7, NULL, NULL, 'Batch', 'fresh', 1772359200000);
+            """)
+            con.execute("INSERT INTO messages VALUES(7, 0, 'user', NULL, 1772359200000, ?)", ("c" * 320_000,))
+
+        def transfer(since):
+            response = self.cli("python3", "sessions_sync.py", "serve-source", "--stage-max-mib", "1",
+                                "--stage-seed", str(seed),
+                                env=self.env | {"BUN": BUN, "SSH_ORIGINAL_COMMAND": f"export --since {since}"})
+            result = sync.import_stream(receiver, io.BytesIO(response.stdout.encode()), "receiver")
+            self.assertLessEqual(stage.stat().st_size, 1024**2)
+            return sync.next_cursor(result["source"]["max_updated_at"], since)
+
+        cursor = transfer(-1)
+        self.assertEqual(cursor, aged[-1][2] - sync.MARGIN_MS)
+        cursor = transfer(cursor)
+        with closing(sqlite3.connect(cass)) as con, con:
+            con.execute("INSERT INTO messages VALUES(7, 1, 'user', NULL, 1772359200000, ?)", ("d" * 320_000,))
+        shift = 40 * 60_000
+        with closing(sqlite3.connect(stage)) as con, con:
+            con.execute("UPDATE messages SET updated_at=updated_at-?", (shift,))
+            con.execute("UPDATE export_state SET value=CAST(value AS INTEGER)-? WHERE key IN "
+                        "('sessions:write_clock','staging:replay_floor')", (shift,))
+        with closing(sqlite3.connect(stage)) as con:
+            con.execute("VACUUM")  # discard overflow pages used only by the synthetic clock shift
+        cursor = transfer(cursor - shift)
+        self.assertEqual(transfer(cursor), cursor)
+        with closing(sqlite3.connect(receiver)) as con:
+            expected = [("aged", 0, "a", 450_000), ("aged", 0, "b", 450_000),
+                        ("fresh", 0, "c", 320_000), ("fresh", 1, "d", 320_000)]
+            self.assertEqual(con.execute(
+                "SELECT session_id, seq, substr(text,1,1), length(text) "
+                "FROM messages ORDER BY session_id, seq, text"
+            ).fetchall(), expected)
+            self.assertEqual(con.execute("SELECT title FROM sessions ORDER BY session_id").fetchall(),
+                             [("Aged",), ("Batch",)])
+
+    def test_stage_mutable_prefix_keeps_room_after_merging_old_payload_metadata(self):
+        stage = self.temp / "mutable.sqlite"
+        cursor = int(time.time() * 1000)
+        code = f"""
+import {{ SessionsDb, StageBatchReady }} from "./db.ts";
+const db = await SessionsDb.open({json.dumps(str(stage))}, 1);
+const session = {json.dumps(SESSION)};
+const first = {{ role: "user", content: "small", model: "original",
+  extra: {{ nested: {{ old: true }} }}, heavy: [{{ payload: "original" }}] }};
+const large = {{ role: "user", content: "a".repeat(520_000), extra: {{ kept: true }} }};
+const observed = {{ ...large, extra: {{ added: true }} }};
+const phase = Bun.argv.at(-1);
+if (phase === "seed") {{
+  await db.upsertSession(session, [first, large]);
+}} else if (phase === "observe") {{
+  await db.upsertSession(session, [first, observed]);
+}} else if (phase === "observe-old-form") {{
+  await db.upsertSession(session, [first, large]);
+}} else if (phase === "observe-latest") {{
+  await db.upsertSession(session, [first, {{ ...large, extra: {{ latest: true }} }}]);
+}} else {{
+  await db.drainStage(Number(Bun.env.FIXTURE_SINCE ?? {cursor - 10 * 60_000}), "local");
+  try {{ await db.upsertSession(session, [
+    {{ ...first, model: "second", heavy: [{{ payload: "second" }}],
+      extra: {{ nested: {{ added: true }} }} }}, large,
+    {{ role: "user", content: "b".repeat(520_000) }},
+  ]); }} catch (error) {{
+    if (!(error instanceof StageBatchReady)) throw error;
+  }}
+}}
+await db.close();
+"""
+        self.cli(BUN, "-e", code, "--", "seed")
+        self.cli(BUN, "-e", code, "--", "observe")
+        self.cli(BUN, "-e", code, "--", "observe-old-form")
+        self.cli(BUN, "-e", code, "--", "observe-latest")
+        with closing(sqlite3.connect(stage)) as con, con:
+            con.execute("UPDATE messages SET updated_at = ? WHERE seq = 1", (cursor - 51 * 60_000,))
+            con.execute("UPDATE messages SET updated_at = ? WHERE seq = 0", (cursor - 35 * 60_000,))
+            merged, = con.execute("SELECT extra FROM messages WHERE seq = 1").fetchone()
+            self.assertEqual(json.loads(merged), {"kept": True, "added": True, "latest": True})
+        self.cli(BUN, "-e", code, "--", "resume")
+        with closing(sqlite3.connect(stage)) as con, con:
+            stamp, = con.execute("SELECT max(updated_at) FROM messages").fetchone()
+            self.assertEqual(con.execute("SELECT count(*) FROM messages WHERE seq = 2").fetchone(), (0,))
+            elapsed = 40 * 60_000
+            con.execute("UPDATE messages SET updated_at=updated_at-?", (elapsed,))
+            con.execute("UPDATE export_state SET value=CAST(value AS INTEGER)-? WHERE key IN "
+                        "('sessions:write_clock','staging:replay_floor')", (elapsed,))
+        self.cli(BUN, "-e", code, "--", "resume",
+                 env=self.env | {"FIXTURE_SINCE": str(stamp - elapsed - 120_000)})
+        with closing(sqlite3.connect(stage)) as con:
+            self.assertEqual(con.execute(
+                "SELECT seq, length(text) FROM messages ORDER BY seq"
+            ).fetchall(), [(0, 5), (2, 520_000)])
+            model, extra, heavy = con.execute(
+                "SELECT model,extra,heavy FROM messages WHERE seq = 0"
+            ).fetchone()
+            self.assertEqual(model, "original")
+            self.assertEqual(json.loads(extra)["nested"], {"old": True, "added": True})
+            self.assertEqual(json.loads(zlib.decompress(heavy)), [{"payload": "original"}])
+
+    def test_stage_retries_new_payload_after_eviction_of_replay_evidence(self):
+        stage = self.temp / "evict.sqlite"
+        cursor = int(time.time() * 1000)
+        code = f"""
+import {{ SessionsDb }} from "./db.ts";
+const db = await SessionsDb.open({json.dumps(str(stage))}, 1);
+const phase = Bun.argv.at(-1);
+if (phase === "drain") await db.drainStage({cursor}, "local");
+if (phase === "write") await db.upsertSession({json.dumps(SESSION)}, [
+  {{ role: "user", content: "q".repeat(960_000) }},
+]);
+await db.close();
+"""
+        self.cli(BUN, "-e", code, "--", "seed")
+        with closing(sqlite3.connect(stage)) as con, con:
+            con.execute("INSERT INTO sessions(session_id,machine,cli) VALUES('legacy','local','codex')")
+            con.executemany("INSERT INTO messages(id,content_hash,session_id,seq,role,text,updated_at) "
+                            "VALUES(?,'h','legacy',0,'tool','synthetic',?)",
+                            [(f"old-{i}", cursor - 31 * 60_000) for i in range(500)] + [("protected", cursor)])
+        self.cli(BUN, "-e", code, "--", "drain")
+        with closing(sqlite3.connect(stage)) as con:
+            self.assertEqual(con.execute("SELECT count(*) FROM stage_delivered").fetchone(), (500,))
+        self.cli(BUN, "-e", code, "--", "write")
+        with closing(sqlite3.connect(stage)) as con:
+            self.assertEqual(con.execute(
+                "SELECT length(text) FROM messages ORDER BY length(text)"
+            ).fetchall(), [(9,), (960_000,)])
+            self.assertLess(con.execute("SELECT count(*) FROM stage_delivered").fetchone()[0], 500)
+        self.assertLessEqual(stage.stat().st_size, 1024**2)
+
+    def test_stage_replayed_prefix_and_late_heavy_enrichment(self):
+        stage = self.temp / "stage.sqlite"
+        cursor = int(time.time() * 1000)
+        code = f"""
+import {{ SessionsDb }} from "./db.ts";
+const path = {json.dumps(str(stage))};
+const session = {json.dumps(SESSION)};
+const prefix = {json.dumps(MESSAGES[:2])};
+const db = await SessionsDb.open(path, 1);
+const phase = Bun.argv.at(-1);
+if (phase === "seed") {{
+  await db.upsertSession(session, [prefix[0]]);
+}} else {{
+  await db.drainStage({cursor}, "local");
+  if (phase === "resume") await db.upsertSession(session, prefix);
+  if (phase === "enrich") await db.upsertSession(session, [
+    {{ ...prefix[0], extra: {{ added: "late metadata" }}, heavy: [{{ payload: "late" }}] }}, prefix[1],
+  ]);
+}}
+await db.close();
+"""
+        # Seed the old, confirmed prefix and a newer watermark on the same
+        # session so reclaim can pass the oldest timestamp.
+        self.cli(BUN, "-e", code, "--", "seed")
+        with closing(sqlite3.connect(stage)) as con, con:
+            original, = con.execute("SELECT id FROM messages").fetchone()
+            con.execute("UPDATE messages SET updated_at = ?", (cursor - 31 * 60_000,))
+            con.execute(
+                "INSERT INTO messages(id,content_hash,session_id,seq,role,text,updated_at) "
+                "VALUES('watermark','w','fixture',99,'tool','watermark',?)", (cursor,),
+            )
+        self.cli(BUN, "-e", code, "--", "resume")
+        with closing(sqlite3.connect(stage)) as con:
+            self.assertIsNone(con.execute("SELECT id FROM messages WHERE id = ?", (original,)).fetchone())
+            self.assertEqual(con.execute("SELECT count(*) FROM messages").fetchone(), (2,))
+        self.cli(BUN, "-e", code, "--", "enrich")
+        with closing(sqlite3.connect(stage)) as con:
+            heavy, timestamp, extra = con.execute(
+                "SELECT heavy,updated_at,extra FROM messages WHERE id = ?", (original,)).fetchone()
+            self.assertEqual(json.loads(extra)["added"], "late metadata")
+            self.assertGreater(timestamp, cursor)
+            self.assertEqual(json.loads(zlib.decompress(heavy)), [{"payload": "late"}])
+            self.assertEqual(con.execute("SELECT count(*) FROM messages").fetchone(), (3,))
+
     def test_secondary_stage_drains_only_acknowledged_pre_capture_rows(self):
         cass = self.temp / "cass.sqlite"
         self.config.update(machine="source-secondary", cass_db=str(cass))
@@ -360,7 +861,13 @@ class FileMode(unittest.TestCase):
                 "INSERT INTO messages(id,content_hash,session_id,seq,role,text,updated_at,heavy) "
                 "VALUES(?, 'hash', ?, 0, 'tool', '', ?, zeroblob(65536))",
                 ((key, "historic" if key in {"old", "edge"} else "recent", value) for key, value in rows))
+        # A stale request first gets the previously committed rows, even
+        # when this request would allow a reclaim. Exercise reclaim separately
+        # here to check each of its precise boundary conditions.
         first = [json.loads(line) for line in pull(first_ack).stdout.splitlines()]
+        self.assertEqual(state(), (-1, dict(rows)))
+        self.cli(BUN, "export.ts", "--apply", "--out=db", "--stage-max-mib=1",
+                 f"--stage-since={first_ack}")
         self.assertEqual(first[-1][1]["sessions"], 2, "metadata survives the last message being reclaimed")
         self.assertEqual(state(), (first_floor, dict(rows[2:])))
         with closing(sqlite3.connect(stage)) as con, con:
@@ -416,6 +923,14 @@ def b64(data):
 class HttpMode(FileMode):
     # The base test runs once under FileMode.
     test_file_legacy_heavy_and_restore = None
+    test_stage_paces_fast_pulls_and_delivers_entire_backlog = None
+    test_stage_counts_previous_capture_with_mixed_batches = None
+    test_stage_admits_three_wide_records_across_replay_intervals = None
+    test_full_stage_delivers_committed_prefix_then_reports_protected_capacity = None
+    test_stage_reclaims_acknowledged_space_across_more_than_its_budget = None
+    test_stage_mutable_prefix_keeps_room_after_merging_old_payload_metadata = None
+    test_stage_retries_new_payload_after_eviction_of_replay_evidence = None
+    test_stage_replayed_prefix_and_late_heavy_enrichment = None
     test_secondary_stage_seed_and_continue_without_legacy_db = None
     test_secondary_stage_drains_only_acknowledged_pre_capture_rows = None
 
@@ -629,6 +1144,54 @@ class HttpMode(FileMode):
             finally:
                 viewer.terminate()
                 viewer.wait(timeout=5)
+
+    def test_central_pull_retries_a_committed_stage_with_large_heavy(self):
+        source_home = self.temp / "source-home"
+        cfg = source_home / ".config/agent-sessions"
+        stage = source_home / ".local/state/agent-sessions/source-stage.sqlite3"
+        cfg.mkdir(parents=True)
+        stage.parent.mkdir(parents=True)
+        (cfg / "config.json").write_text(json.dumps({
+            "machine": "source-secondary", "db_path": str(source_home / "unused.sqlite"),
+        }))
+        stamp = int(time.time() * 1000)
+        large_blob = bytes(range(256)) * 9000
+        with closing(sqlite3.connect(stage)) as con, con:
+            con.executescript(SESSIONS_SQL)
+            con.execute("ALTER TABLE messages ADD COLUMN heavy BLOB")
+            con.execute("INSERT INTO sessions(session_id,machine,cli,title) "
+                        "VALUES('partial','source-secondary','codex','Committed metadata')")
+            con.execute("INSERT INTO messages(id,content_hash,session_id,seq,role,text,updated_at,heavy) "
+                        "VALUES('partial-heavy','hash','partial',1,'tool','synthetic',?,?)", (stamp, large_blob))
+        ssh = self.temp / "stage-source.py"
+        ssh.write_text(
+            "import os, subprocess, sys\n"
+            f"os.environ['HOME'] = {str(source_home)!r}\n"
+            "os.environ.pop('AGENT_SESSIONS_CONFIG', None)\n"
+            "os.environ['SSH_ORIGINAL_COMMAND'] = sys.argv[1]\n"
+            f"rc = subprocess.run([sys.executable,{str(ROOT / 'sessions_sync.py')!r},"
+            "'serve-source','--stage-max-mib','4']).returncode\n"
+            "sys.exit(rc or int(os.environ.get('FIXTURE_SOURCE_FAIL','0')))\n"
+        )
+        sync_cfg = self.cfg / "sync.json"
+        sync_cfg.write_text(json.dumps({"peers": [{
+            "name": "source", "machine": "source-secondary", "direction": "pull",
+            "ssh": ["python3", str(ssh)],
+        }]}))
+        writer = self.route_by_host(self.writer) | {
+            "AGENT_SESSIONS_WRITER_MACHINE": "central-host",
+            "AGENT_SESSIONS_SYNC_CONFIG": str(sync_cfg),
+        }
+        cli = (BUN, "pull.ts", "--peer", "source")
+        self.cli(*cli, env=writer | {"FIXTURE_SOURCE_FAIL": "17"}, ok=False)
+        success = json.loads(self.cli(*cli, env=writer).stdout)
+        self.assertEqual((success["since"], success["next"], success["message"]), (-1, stamp - 120_000, 1))
+        out = self.temp / "stage-receiver"
+        self.cli(BUN, "dump.ts", "--dir", str(out), env=self.route_by_host(self.backup))
+        con = self.restored(out)
+        self.assertEqual(con.execute("SELECT id, seq, heavy FROM messages").fetchall(),
+                         [("partial-heavy", 1, large_blob)])
+        self.assertEqual(con.execute("SELECT title FROM sessions").fetchall(), [("Committed metadata",)])
 
     def test_primary_pull_legacy_stream_and_retry(self):
         writer = self.route_by_host(self.writer)
