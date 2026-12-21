@@ -20,11 +20,18 @@
 #   --swap-max SIZE   systemd MemorySwapMax (default $HEAVY_RUN_SWAP_MAX or 512M)
 #
 # Environment:
-#   HEAVY_RUN_SLOTS   concurrent heavy jobs (default: nproc/2, at least 1)
+#   HEAVY_RUN_SLOTS   concurrent heavy jobs (default: the machine settings, or nproc/2, at least 1)
 #   HEAVY_RUN_DIR     lock directory (default: $XDG_RUNTIME_DIR/heavy-run)
+#   HEAVY_RUN_CONF    machine settings file (default: /etc/heavy-run.conf)
 #   HEAVY_RUN_REMOTE  SSH destination (overrides Git-local heavy-run.remote and user config)
 #
-# Exit code: the command's exit code; 124 if the queue wait was interrupted.
+# Machine settings, one KEY=VALUE per line:
+#   HEAVY_RUN_MEM_TOTAL  memory that all queued jobs share. A job waits until its --mem-max
+#                        fits, and a larger --mem-max is refused. Not set: no shared limit.
+#   HEAVY_RUN_SLOTS      concurrent heavy jobs, for callers that do not set it themselves
+#
+# Exit code: the command's exit code; 2 if the request was refused; 124 if the queue wait
+# was interrupted.
 set -euo pipefail
 
 remote_helper() {
@@ -53,6 +60,10 @@ STRIP_VARS=(DC_DEPLOYMENT DC_DEPLOYMENT_DIR PORT FE_STATIC_DIR NODE_ENV)
 
 run_dir="${HEAVY_RUN_DIR:-${XDG_RUNTIME_DIR:-/tmp}/heavy-run}"
 
+say() { printf 'heavy-run: %s\n' "$*" >&2; }
+to_bytes() { numfmt --from=iec -- "$1" 2>/dev/null; }
+to_size() { numfmt --to=iec -- "$1"; }
+
 default_slots() {
   local n
   n=$(nproc 2>/dev/null || echo 2)
@@ -61,37 +72,87 @@ default_slots() {
   echo "$n"
 }
 
-slots="${HEAVY_RUN_SLOTS:-$(default_slots)}"
+# ── machine settings ──────────────────────────────────────────────────────────
+conf="${HEAVY_RUN_CONF:-/etc/heavy-run.conf}"
+conf_slots="" conf_total=""
+if [[ -e "$conf" ]]; then
+  while IFS='=' read -r key value || [[ -n "$key" ]]; do
+    case "$key" in
+      HEAVY_RUN_SLOTS) conf_slots="$value" ;;
+      # Only the file sets this. A caller whose job was killed raises what it can reach.
+      HEAVY_RUN_MEM_TOTAL) conf_total="$value" ;;
+      ''|'#'*) ;;
+      # A misspelled limit must not turn into no limit.
+      *) say "$conf: unknown setting: $key"; exit 2 ;;
+    esac
+  done < "$conf"
+fi
+total=0
+if [[ -n "$conf_total" ]]; then
+  total=$(to_bytes "$conf_total") || { say "$conf: HEAVY_RUN_MEM_TOTAL is not a size: $conf_total"; exit 2; }
+fi
+
+slots="${HEAVY_RUN_SLOTS:-${conf_slots:-$(default_slots)}}"
 mem_high="${HEAVY_RUN_MEM_HIGH:-}"
 mem_max="${HEAVY_RUN_MEM_MAX:-2G}"
 swap_max="${HEAVY_RUN_SWAP_MAX:-512M}"
 
-say() { printf 'heavy-run: %s\n' "$*" >&2; }
+# ── who is in the queue ───────────────────────────────────────────────────────
+# A slot or a waiting ticket is live while a process holds its lock. The command
+# inherits the slot's lock, so its slot and memory stay taken until it is gone, even
+# if heavy-run itself was killed.
+is_live() { ! flock --shared --nonblock "$1" true; }
 
-holder_line() {
-  # Prints "label · pid · cwd · since" for a slot info file, if its pid is alive.
-  local info="$1" pid label cwd since
+job_line() {
+  # Prints "label · pid · cwd · since · size" from a slot or ticket record.
+  local info="$1" pid label cwd since mem
   [[ -f "$info" ]] || return 1
-  IFS=$'\t' read -r pid label cwd since < "$info" || return 1
-  kill -0 "$pid" 2>/dev/null || return 1
+  IFS=$'\t' read -r pid label cwd since mem < "$info" || return 1
   printf '%s · pid %s · %s · since %s' "$label" "$pid" "$cwd" "$since"
+  if [[ "$mem" =~ ^[1-9][0-9]*$ ]]; then printf ' · %s' "$(to_size "$mem")"; fi
+}
+
+running_jobs() {
+  local lock
+  for lock in "$run_dir"/slot-*.lock; do
+    if [[ -e "$lock" ]] && is_live "$lock"; then
+      printf ' [%s]' "$(job_line "${lock%.lock}.info" || echo unknown)"
+    fi
+  done
+}
+
+reserved() {
+  # Sums --mem-max over all running jobs, in every slot: callers may use different slot counts.
+  local lock mem sum=0
+  for lock in "$run_dir"/slot-*.lock; do
+    if [[ ! -e "$lock" ]] || ! is_live "$lock"; then continue; fi
+    mem=""
+    if [[ -f "${lock%.lock}.info" ]]; then
+      IFS=$'\t' read -r _ _ _ _ mem < "${lock%.lock}.info" || true
+    fi
+    # A job of an older heavy-run has no recorded size. Assume it may use everything.
+    [[ "$mem" =~ ^[0-9]+$ ]] || mem=$total
+    sum=$(( sum + mem ))
+  done
+  echo "$sum"
 }
 
 cmd_status() {
-  local i any=0 line
+  local i f
   echo "slots: $slots  (dir: $run_dir)"
-  for (( i = 0; i < slots; i++ )); do
-    if line=$(holder_line "$run_dir/slot-$i.info"); then
-      echo "slot $i: $line"; any=1
+  if (( total )); then echo "memory: $(to_size "$(reserved)") taken of $(to_size "$total")"; fi
+  i=0
+  while (( i < slots )) || [[ -e "$run_dir/slot-$i.lock" ]]; do
+    if [[ -e "$run_dir/slot-$i.lock" ]] && is_live "$run_dir/slot-$i.lock"; then
+      echo "slot $i: $(job_line "$run_dir/slot-$i.info" || echo unknown)"
     else
       echo "slot $i: free"
     fi
+    i=$(( i + 1 ))
   done
   for f in "$run_dir"/wait-*.info; do
-    [[ -e "$f" ]] || continue
-    if line=$(holder_line "$f"); then echo "waiting: $line"; any=1; fi
+    if [[ -e "$f" ]] && is_live "$f"; then echo "waiting: $(job_line "$f")"; fi
   done
-  (( any )) || true
 }
 
 if [[ "${1:-}" == "status" ]]; then
@@ -141,49 +202,75 @@ if (( ! preview )) && [[ "$mode" != local ]]; then
   fi
 fi
 
+mem_bytes=$(to_bytes "$mem_max") || mem_bytes=0
+if (( total )) && (( mem_bytes == 0 || mem_bytes > total )); then
+  say "refused: --mem-max $mem_max does not fit in the $conf_total that all queued jobs on this machine share ($conf)."
+  say "Split the command into parts that need less memory and run them one after another."
+  exit 2
+fi
+
 mkdir -p "$run_dir"
+
 [[ -n "$label" ]] || label="$(basename -- "$1")"
 safe_label="$(printf '%s' "$label" | tr -c 'A-Za-z0-9_.-' '-' | cut -c1-40)"
 now() { date '+%H:%M:%S'; }
 
 # ── queue ─────────────────────────────────────────────────────────────────────
-slot_fd=""
 wait_info=""
-cleanup() {
-  [[ -n "$wait_info" ]] && rm -f "$wait_info"
-  if [[ -n "$slot_fd" ]]; then
-    rm -f "$run_dir/slot-$slot_idx.info"
-  fi
-}
+cleanup() { if [[ -n "$wait_info" ]]; then rm -f "$wait_info"; fi; }
 trap cleanup EXIT
 trap 'cleanup; exit 124' INT TERM
 
+admit() {
+  # Takes a slot and its memory, or neither and says why. Runs under the gate lock.
+  local earlier used i
+  for earlier in "$run_dir"/wait-*.info; do
+    [[ "$earlier" == "$wait_info" ]] && break
+    if is_live "$earlier"; then why="an earlier job is waiting"; return 1; fi
+    rm -f "$earlier"
+  done
+  if (( total )); then
+    used=$(reserved)
+    if (( used + mem_bytes > total )); then
+      why="it needs $(to_size "$mem_bytes"), and $(to_size "$(( used < total ? total - used : 0 ))") of $(to_size "$total") is free"
+      return 1
+    fi
+  fi
+  for (( i = 0; i < slots; i++ )); do
+    exec {slot_fd}>>"$run_dir/slot-$i.lock"
+    if flock -n "$slot_fd"; then
+      printf '%s\t%s\t%s\t%s\t%s\n' "$$" "$label" "$PWD" "$(now)" "$mem_bytes" > "$run_dir/slot-$i.info"
+      slot_idx=$i
+      return 0
+    fi
+    exec {slot_fd}>&-
+  done
+  why="all $slots slots are taken"
+  return 1
+}
+
 if (( queue )); then
-  wait_info="$run_dir/wait-$$.info"
-  printf '%s\t%s\t%s\t%s\n' "$$" "$label" "$PWD" "$(now)" > "$wait_info"
+  exec {gate}>>"$run_dir/admission.lock"
+  flock "$gate"
+  # Tickets sort by arrival. Without an order, small jobs would keep a large one waiting forever.
+  wait_info="$run_dir/wait-${EPOCHREALTIME//[!0-9]/}-$$.info"
+  exec {ticket}>"$wait_info"
+  flock "$ticket"
+  printf '%s\t%s\t%s\t%s\t%s\n' "$$" "$label" "$PWD" "$(now)" "$mem_bytes" >&"$ticket"
   announced=0 last_note=0 start=$SECONDS
-  while :; do
-    for (( slot_idx = 0; slot_idx < slots; slot_idx++ )); do
-      exec {fd}>>"$run_dir/slot-$slot_idx.lock"
-      if flock -n "$fd"; then
-        slot_fd=$fd
-        break 2
-      fi
-      exec {fd}>&-
-    done
+  until admit; do
+    flock -u "$gate"
     if (( ! announced )) || (( SECONDS - last_note >= 60 )); then
-      holders=""
-      for (( i = 0; i < slots; i++ )); do
-        if line=$(holder_line "$run_dir/slot-$i.info"); then holders+=" [$line]"; fi
-      done
-      say "waiting in queue ($(( SECONDS - start ))s) — running now:${holders:- (unknown)}"
+      holders=$(running_jobs)
+      say "waiting in queue ($(( SECONDS - start ))s): $why — running now:${holders:- (none)}"
       announced=1 last_note=$SECONDS
     fi
     sleep 2
+    flock "$gate"
   done
   rm -f "$wait_info"; wait_info=""
-  printf '%s\t%s\t%s\t%s\n' "$$" "$label" "$PWD" "$(now)" > "$run_dir/slot-$slot_idx.info"
-  (( announced )) && say "got slot $slot_idx after $(( SECONDS - start ))s"
+  exec {ticket}>&- {gate}>&-
+  if (( announced )); then say "got slot $slot_idx after $(( SECONDS - start ))s"; fi
 fi
 
 # ── environment ───────────────────────────────────────────────────────────────
@@ -193,19 +280,47 @@ if (( ! keep_env )); then
 fi
 
 # ── run in a memory-capped scope ──────────────────────────────────────────────
-status=0
+# When memory runs out, the kernel kills the process with the highest score. Agents and
+# their servers run at 100–300, so the heavy command has to stand above them.
+killed_first() (
+  { echo 1000 > "/proc/$BASHPID/oom_score_adj"; } 2>/dev/null || true
+  exec "$@"
+)
+
+status=0 unit=""
 if command -v systemd-run >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
   unit="heavy-run-${safe_label}-$$"
   props=(-p MemoryMax="$mem_max" -p MemorySwapMax="$swap_max")
   [[ -n "$mem_high" ]] && props+=(-p MemoryHigh="$mem_high")
-  systemd-run --user --scope --quiet --collect --unit="$unit" "${props[@]}" \
+  # Without --collect, a scope that was killed for memory stays loaded and can be asked why.
+  killed_first systemd-run --user --scope --quiet --unit="$unit" "${props[@]}" \
     -- env "${env_args[@]}" "$@" || status=$?
 else
   say "systemd user manager not available — running without a memory cap"
-  env "${env_args[@]}" "$@" || status=$?
+  killed_first env "${env_args[@]}" "$@" || status=$?
 fi
 
-if (( status == 137 )) || (( status == 9 + 128 )); then
-  say "command was killed (exit $status). It may have hit the memory cap MemoryMax=$mem_max."
+# ── say when memory was the reason ────────────────────────────────────────────
+# The exit code does not tell. After one process is killed for memory, systemd stops the
+# rest of the scope, and the command usually ends with 143 and "Terminated".
+if (( status )) && [[ -n "$unit" ]]; then
+  result="" peak=0
+  while IFS='=' read -r key value; do
+    case "$key" in
+      Result) result="$value" ;;
+      MemoryPeak) [[ "$value" =~ ^[0-9]+$ ]] && peak="$value" ;;
+    esac
+  done < <(systemctl --user show "$unit.scope" -p Result -p MemoryPeak 2>/dev/null)
+  if [[ "$result" == oom-kill ]]; then
+    systemctl --user reset-failed "$unit.scope" 2>/dev/null || true
+    if (( mem_bytes && peak >= mem_bytes / 100 * 99 )); then
+      say "memory ran out: the command reached its memory cap (--mem-max $mem_max) and was killed (exit $status)."
+      say "Split it into smaller parts, or raise --mem-max${conf_total:+ up to $conf_total}."
+    else
+      say "memory ran out on the machine: the command was killed at $(to_size "$peak") of its --mem-max $mem_max (exit $status)."
+    fi
+  elif (( status == 137 )); then
+    say "the command was killed (exit $status), and systemd recorded no memory kill for it."
+  fi
 fi
 exit "$status"
