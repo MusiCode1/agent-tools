@@ -1,9 +1,9 @@
 /** The real `ask`, doorbell, T3 server and files behind the ports. */
 import { createHash, randomBytes } from "node:crypto";
-import { chmodSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { type Chat, type Doorbell, type Listener, type Message, menuOptions } from "./core";
+import { type Chat, type Doorbell, type Listener, type Message, type WacliMessage, extraOf } from "./core";
 import type { Bell, Chats, Store, T3, Thread } from "./ports";
 
 export type Config = { doorbell: { url: string; tokenFile: string }; wacli: string[]; timeZone?: string; t3?: { home?: string } };
@@ -24,15 +24,18 @@ async function run(command: string[], timeout = 20_000): Promise<string> {
   return out;
 }
 
+/** A send that is cut off here may still go out there, so files get more time than they need. */
+const FILE_TIMEOUT = 300_000;
+
 type AskMessage = { ref: string; ts: number; sender: string; from_me: boolean | number; text: string };
 
-/** `ask` finds a chat by its name and reads it. `wacli` sends, and knows the buttons, which `ask` leaves out. */
+/** `ask` finds a chat by its name and reads it. `wacli` sends, downloads, and knows the buttons, which `ask` leaves out. */
 export function askChats(wacli: string[]): Chats {
   // The ref that `ask` gives the same message.
   const refOf = (chat: Chat, messageId: string) =>
     createHash("sha1").update(`${chat.channel}|${chat.account}|${chat.id}/${messageId}`).digest("hex").slice(0, 12);
-  const sent = async (chat: Chat, args: string[]) => {
-    const reply = JSON.parse(await run([...wacli, "send", ...args, "--to", chat.id, "--json"], 60_000)) as { data?: { id?: string }; error?: string | null };
+  const sent = async (chat: Chat, args: string[], timeout = 60_000) => {
+    const reply = JSON.parse(await run([...wacli, "send", ...args, "--to", chat.id, "--json"], timeout)) as { data?: { id?: string }; error?: string | null };
     if (!reply.data?.id) throw new Error(`ההודעה לא נשלחה: ${reply.error ?? "אין מזהה בתשובה"}`);
     return refOf(chat, reply.data.id);
   };
@@ -55,12 +58,21 @@ export function askChats(wacli: string[]): Chats {
       return contacts.flatMap((c) => c.channel === "wa" && c.jid ? [{ id: c.jid, name: c.name }] : []);
     },
     send: (chat, text) => sent(chat, ["text", "--message", text]),
+    sendFile: async (chat, { path, name, caption }) => {
+      if (!statSync(path).isFile()) throw new Error(`${path} אינו קובץ`);
+      return await sent(chat, ["file", "--file", path, ...(name ? ["--filename", name] : []), ...(caption ? ["--caption", caption] : [])], FILE_TIMEOUT);
+    },
     choose: (chat, messageId, optionId) => sent(chat, ["select", "--id", messageId, "--button-id", optionId]),
-    menus: async (chat, limit) => {
+    extras: async (chat, limit) => {
       const out = await run([...wacli, "--read-only", "messages", "list", "--chat", chat.id, "--limit", String(limit), "--json"]);
-      const { data } = JSON.parse(out) as { data: { messages: { MsgID: string; Buttons?: Parameters<typeof menuOptions>[0] }[] | null } };
-      return new Map((data.messages ?? []).flatMap((m) => m.Buttons?.length
-        ? [[refOf(chat, m.MsgID), { messageId: m.MsgID, options: menuOptions(m.Buttons) }] as const] : []));
+      const { data } = JSON.parse(out) as { data: { messages: WacliMessage[] | null } };
+      return new Map((data.messages ?? []).flatMap((m) => {
+        const extra = extraOf(m);
+        return extra ? [[refOf(chat, m.MsgID), extra] as const] : [];
+      }));
+    },
+    download: async (chat, messageId, path) => {
+      await run([...wacli, "--read-only", "media", "download", "--chat", chat.id, "--id", messageId, "--output", path, "--json"], FILE_TIMEOUT);
     },
   };
 }
@@ -140,11 +152,11 @@ export class T3Server implements T3, AsyncDisposable {
   async [Symbol.asyncDispose]() { (await this.#socket?.catch(() => undefined))?.close(); }
 }
 
-/** One private file per listener. */
+/** One private file per listener, and a private folder for what was downloaded from its chat. */
 export function fileStore(dir: string): Store {
-  const path = (id: string) => join(dir, `${id}.json`);
+  const path = (id: string) => join(dir, `${id}.json`), valid = (id: string) => /^[a-z0-9-]+$/.test(id);
   const get = (id: string): Listener | undefined => {
-    if (!/^[a-z0-9-]+$/.test(id)) return undefined;
+    if (!valid(id)) return undefined;
     try { return JSON.parse(readFileSync(path(id), "utf8")) as Listener; }
     catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined; throw error; }
   };
@@ -163,7 +175,15 @@ export function fileStore(dir: string): Store {
       return names.filter((n) => n.endsWith(".json")).sort().flatMap((n) => get(n.slice(0, -5)) ?? []);
     },
     change: (id, change) => { const listener = get(id); if (listener) save({ ...listener, ...change(listener) }); },
-    remove: (id) => rmSync(path(id), { force: true }),
+    place: (id, name) => {
+      mkdirSync(join(dir, id), { recursive: true, mode: 0o700 });
+      return join(dir, id, name);
+    },
+    remove: (id) => {
+      if (!valid(id)) return;
+      rmSync(join(dir, id), { recursive: true, force: true });
+      rmSync(path(id), { force: true });
+    },
   };
 }
 

@@ -8,7 +8,8 @@ export type Contact = { id: string; name: string };
  * `id` is what wacli needs to select it. Without one, the label is sent as text.
  */
 export type Option = { kind: "choice" | "link" | "phone"; label: string; detail: string; id: string };
-export type Menu = { messageId: string; options: Option[] };
+/** What a message holds beyond the text that `ask` returns. `name` is the sender's own name for the file. */
+export type Extra = { messageId: string; options: Option[]; file: { mime: string; name: string } | null };
 
 export type Listener = {
   id: string;
@@ -105,7 +106,26 @@ export function menuOptions(buttons: WacliButton[]): Option[] {
   });
 }
 
-export const choices = (menu: Menu | undefined) => menu?.options.filter((o) => o.kind === "choice") ?? [];
+export const choices = (extra: Extra | undefined) => extra?.options.filter((o) => o.kind === "choice") ?? [];
+
+export type WacliMessage = { MsgID: string; MediaType?: string; MimeType?: string; Filename?: string; DirectPath?: string; Buttons?: WacliButton[] };
+
+export function extraOf(m: WacliMessage): Extra | null {
+  const options = menuOptions(m.Buttons ?? []);
+  // A location is media too, but has nothing to download.
+  const file = m.MediaType && m.DirectPath ? { mime: m.MimeType ?? "", name: m.Filename ?? "" } : null;
+  return options.length || file ? { messageId: m.MsgID, options, file } : null;
+}
+
+const EXTENSIONS: Record<string, string> = {
+  "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp", "application/pdf": "pdf", "audio/ogg": "ogg", "video/mp4": "mp4",
+};
+
+/** A name for the saved file. Viewers go by its extension. The sender's own name could be anything, so only that part is taken from it. */
+export function savedName(ref: string, { mime, name }: { mime: string; name: string }): string {
+  const known = EXTENSIONS[mime.split(";")[0]!.trim().toLowerCase()], own = /\.([A-Za-z0-9]{1,8})$/.exec(name)?.[1];
+  return `${ref}.${known ?? own ?? "bin"}`;
+}
 
 export function remember(shown: string[], refs: string[]): string[] {
   return [...new Set([...shown.filter((ref) => !refs.includes(ref)), ...refs])].slice(-KEEP_SHOWN);
@@ -192,8 +212,8 @@ export function describeWaking(listener: Listener): string {
     + (listener.gap ? `, לכל היותר פעם ב־${Math.round(listener.gap / 60)} דקות` : "");
 }
 
-function renderMenu(menu: Menu | undefined, command: string): string[] {
-  const picks = choices(menu), others = menu?.options.filter((o) => o.kind !== "choice") ?? [];
+function renderMenu(extra: Extra | undefined, command: string): string[] {
+  const picks = choices(extra), others = extra?.options.filter((o) => o.kind !== "choice") ?? [];
   const line = (o: Option) => [o.label, o.detail].map(oneLine).filter(Boolean).join(" · ");
   return [
     ...(picks.length ? [command] : []),
@@ -204,9 +224,9 @@ function renderMenu(menu: Menu | undefined, command: string): string[] {
 
 /** Every line of a message gets a mark, so that its text cannot pass for a header or a choice of this output. */
 export function renderRead(input: {
-  listener: Listener; messages: Message[]; menus: Map<string, Menu>; limit: number; last: number; ended: boolean; time: Clock;
+  listener: Listener; messages: Message[]; extras: Map<string, Extra>; limit: number; last: number; ended: boolean; time: Clock;
 }): string {
-  const { listener, messages, menus, limit, last, ended, time } = input;
+  const { listener, messages, extras, limit, last, ended, time } = input;
   const fresh = unread(listener, messages), all = toPrint(listener, messages, last);
   const printed = all.slice(-Math.max(limit, last)), hidden = fresh.filter((m) => !printed.includes(m)).length;
   const count = fresh.length === 0 ? "אין הודעות חדשות" : fresh.length === 1 ? "הודעה חדשה אחת"
@@ -217,9 +237,10 @@ export function renderRead(input: {
   if (hidden) lines.push(`${hidden} הודעות חדשות קודמות לא הודפסו: ask --comms --chat '${listener.chat.id}' --live -n ${all.length}`);
   for (const m of printed) {
     const text = m.text.split(/\r\n|[\n\r\u2028\u2029]/).map((line) => `> ${line.replace(/[^\P{Cc}\t]/gu, "")}`);
-    const mark = last && fresh.includes(m) ? " · חדשה" : "";
+    const mark = last && fresh.includes(m) ? " · חדשה" : "", extra = extras.get(m.ref);
     lines.push("", `${time(m.ts)} · ${m.fromMe ? "המשתמש" : label(m.sender)} · ${m.ref}${mark}`, ...text,
-      ...renderMenu(menus.get(m.ref), ended ? "אפשרויות שהוצעו:" : `לבחירה: chat-listen choose ${listener.id} ${m.ref} <מספר>`));
+      ...(extra?.file && !ended ? [`לפתיחת הקובץ: chat-listen open ${listener.id} ${m.ref}`] : []),
+      ...renderMenu(extra, ended ? "אפשרויות שהוצעו:" : `לבחירה: chat-listen choose ${listener.id} ${m.ref} <מספר>`));
   }
   return lines.join("\n");
 }
