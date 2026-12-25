@@ -241,6 +241,29 @@ describe("findings of the review", () => {
     }
   });
 
+  test("text is withheld after a search whose output was not seen whole, also when the subject changes", () => {
+    const other: Step = { run: 'ask --docs "gear"', out: ask("gear", { paths: ["wiki/tools/gear.md"] }) };
+    const header = ask("widget", { projects: ["app"] }).split("\n")[0]!;
+    const sources: Step[][] = [[{ run: "ask widget > out.txt" }, { read: join("/tmp/scratch", "out.txt") }], [{ run: "ask --docs widget | tail -3", out: "x" }],
+      [{ run: "ask --docs widget | head -9", out: ask("widget", { paths: ["wiki/tools/gear.md"] }) }], [{ run: "./script", out: header }],
+      [{ run: "cat wiki/people/*.md" }], [{ run: "git show main:wiki/people/someone.md" }]];
+    for (const client of ["claude", "codex"] as const) for (const source of sources) {
+      const m = machine();
+      m.session({ client, id: uuid(1), steps: [...source, { text: "CANARY" }, other, { text: "CANARY" }] });
+      expect([source, JSON.stringify(gather(m).episodes).includes("CANARY")]).toEqual([source, false]);
+    }
+  });
+
+  test("text of related sessions is withheld in both", () => {
+    const m = machine();
+    for (const n of [1, 2]) m.session({ client: "codex", id: uuid(n), steps: [{ text: "CANARY" }, search] });
+    expect(JSON.stringify(gather(m).episodes)).toContain("CANARY");
+    m.link(uuid(1), uuid(2));
+    const { episodes } = gather(m);
+    expect(episodes).toHaveLength(2);
+    expect(JSON.stringify(episodes)).not.toContain("CANARY");
+  });
+
   test("text from before the old sessions were printed is kept", () => {
     const m = machine();
     m.session({ client: "codex", id: uuid(1), steps: [{ text: "Looking." }, { run: "ask widget", out: ask("widget", { projects: ["app"] }) }, { text: "CANARY" }] });
@@ -261,7 +284,7 @@ describe("findings of the review", () => {
   });
 
   test("a personal subcommand inside another shell", () => {
-    for (const run of ["bash -c 'ask \\\n msg abc'", "ssh host 'ask \\\n msg abc'"]) {
+    for (const run of ["bash -c 'ask \\\n msg abc'", "ssh host 'ask \\\n msg abc'", 'bash -c "ask \\\n msg abc"']) {
       const m = machine();
       m.session({ client: "claude", id: uuid(1), steps: [search, { run }] });
       expect([run, gather(m).counts.rejected]).toEqual([run, { private_source: 1 }]);

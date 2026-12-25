@@ -30,10 +30,6 @@ export function readsPrivate(commands: Simple[], text: string, depth = 0): boole
   });
 }
 
-/** Whether a search looks at old sessions. Without a flag that names documents, it does. */
-export const searchesSessions = (flags: string[]) => flags.some((f) => /^--(?:sessions|troubleshoot)$/.test(f) || /^--src=.*sessions/.test(f))
-  || !flags.some((f) => /^--(?:knowledge|howto|runbooks|facts|decisions|docs|code|history|src=)/.test(f));
-
 /** Whether a command runs `ask` in a way that `askCalls` does not follow, such as `xargs ask` or `ssh host "ask …"`. */
 export const hidesAsk = (commands: Simple[]) => commands.some(({ argv }) => argv.slice(1).some((w) => basename(w) === "ask" || /(?:^|[\s;&|(/])ask\s/.test(w)));
 
@@ -75,7 +71,7 @@ const isEmpty = (sources: SourceResult[]) => {
 const SESSION_HIT = /^ {2}[^·]+ · ([^·]+) · [^·]+(?: · [^·]+)? {4}ask session /;
 
 /** Whether a tool result shows parts of old sessions, no matter which command printed it. */
-export const showsSessions = (text: string, results: Result[]) => /\bask session [\w-]/.test(text)
+export const showsSessions = (text: string, results: Result[]) => /\bask session [\w-]|· sessions ≈?[1-9].*\[מקורות: /.test(text)
   || results.some((r) => r.sources.some((s) => s.source === "sessions" && !s.zero));
 
 /** Tool output may wrap the text of a command in JSON. Returns every string that can hold `ask` output. */

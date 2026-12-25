@@ -2,7 +2,7 @@
 import { createHash } from "node:crypto";
 import { clean } from "./clean";
 import type { Config } from "./config";
-import { askCalls, openedFiles, parseResults, parseShell, hidesAsk, READS_SESSION, searchesSessions, showsSessions, type Problem, type Query } from "./ask";
+import { askCalls, openedFiles, parseResults, parseShell, hidesAsk, READS_SESSION, showsSessions, type Problem, type Query } from "./ask";
 import { join, workdirs } from "./shell";
 import { readSession, type Client, type Event, type SessionFile } from "./sessions";
 
@@ -51,16 +51,18 @@ type Open = { queries: Query[]; opened: Opened[]; elsewhere: number; before: str
  * `boundary` is a fixed point in time. Nothing after it is read, so a session that is still running gives the
  * same episodes tonight and tomorrow. `deferred` tells that an episode was still open at the boundary.
  */
-export function extract(file: SessionFile, project: string, config: Config, boundary: number): { episodes: Episode[]; deferred: boolean } {
+export function extract(file: SessionFile, project: string, config: Config, boundary: number, hasRelatives = false): { episodes: Episode[]; deferred: boolean } {
   const episodes: Episode[] = [];
   const denied = config.deny.map((d) => new RegExp(d.pattern, "iu"));
   let open: Open | null = null, lastText = "";
   // Once text of other sessions came in, the agent may repeat it at any later point. This is never switched off.
-  let foreign = false;
+  // A related session may have passed on what it read, so its relatives start this way.
+  let foreign = hasRelatives;
   const close = () => {
     if (!open) return;
     const e = open; open = null;
-    if (e.queries.some((q) => !q.result && searchesSessions(q.flags))) foreign = true;
+    // What a pipe left of the output may be text without its origin.
+    if (e.queries.some((q) => !q.result || q.piped)) foreign = true;
     let withheld = false;
     // Clean before cutting: half a secret is no longer recognised as one.
     const usable = (text: string, hidden: boolean) => {
@@ -93,14 +95,13 @@ export function extract(file: SessionFile, project: string, config: Config, boun
       const commands = e.commands.flatMap(parseShell);
       if (READS_SESSION.test(e.name + "\n" + e.commands.join("\n") + "\n" + e.files.join("\n") + (e.commands.length ? "" : e.raw))) foreign = true;
       const calls = askCalls(commands);
-      const textWasForeign = foreign;
-      if (hidesAsk(commands)) foreign = true;
       for (const call of calls) {
         if (open && open.opened.length && !call.dynamic && !open.queries.some((q) => related(q.term, call.term))) close();
-        open ??= { queries: [], opened: [], elsewhere: 0, before: lastText, beforeWithheld: textWasForeign, after: "", last: e.t };
+        open ??= { queries: [], opened: [], elsewhere: 0, before: lastText, beforeWithheld: foreign, after: "", last: e.t };
         open.queries.push({ ...call, toolId: e.id, t: e.t });
         open.last = e.t; open.after = "";
       }
+      if (hidesAsk(commands) || config.knowledge.exclude.some((x) => e.raw.includes(x))) foreign = true;
       const files = [...e.files, ...openedFiles(commands, workdirs(e.raw, e.cwd)[0] ?? e.cwd)];
       if (files.some((f) => !config.scratch.some((s) => f.startsWith(s + "/")) && !usableFile(f, config, denied))) foreign = true;
       if (open && open.opened.length < MAX_OPENED) {

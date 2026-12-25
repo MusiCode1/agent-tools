@@ -18,7 +18,7 @@ export function collect(config: Config, state: State, boundary: number, firstDay
   for (const f of files) byId.set(f.id, [...(byId.get(f.id) ?? []), f]);
 
   // A changed rule must judge every session again.
-  const key = createHash("sha256").update(JSON.stringify([config.projects, config.scratch, config.deny, config.routing, "rules-3"])).digest("hex");
+  const key = createHash("sha256").update(JSON.stringify([config.projects, config.scratch, config.deny, config.routing, "rules-4"])).digest("hex");
   const cache = state.scans.key === key ? state.scans.files : {};
   const scans: Record<string, Scan> = {}, relatives: State["relatives"] = {};
   const scan = (f: SessionFile): Scan => {
@@ -55,6 +55,15 @@ export function collect(config: Config, state: State, boundary: number, firstDay
     return true;
   };
 
+  const hasRelatives = (start: string): boolean => {
+    const seen = new Set([start]);
+    for (const id of seen) for (const other of links.get(id) ?? []) {
+      if (other !== start && byId.has(other)) return true;
+      seen.add(other);
+    }
+    return false;
+  };
+
   const deferredBefore = new Set(state.deferred);
   const candidates = files.filter((f) => f.mtimeMs >= from - 60_000 || deferredBefore.has(f.id));
   const counts: Counts = { files: candidates.length, withSearch: 0, accepted: 0, rejected: {}, rejectedByRelative: 0, deferred: 0, repeated: 0, episodes: 0 };
@@ -68,7 +77,7 @@ export function collect(config: Config, state: State, boundary: number, firstDay
     counts.accepted++;
     // A session without a listed directory was rejected above.
     const project = projectOf([...readSession(f, () => {}).cwds][0]!, config)!;
-    const found = extract(f, project, config, boundary);
+    const found = extract(f, project, config, boundary, hasRelatives(f.id));
     if (found.deferred) { deferred.push(f.id); counts.deferred++; }
     for (const e of found.episodes) {
       if (e.end < floor) continue;

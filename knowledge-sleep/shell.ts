@@ -73,6 +73,7 @@ export function parseShell(source: string): Simple[] {
     if (c === '"') {
       word ??= "";
       for (i++; i < source.length && source[i] !== '"'; i++) {
+        if (source[i] === "\\" && source[i + 1] === "\n") { i++; continue; }
         if (source[i] === "\\" && /["\\$`\n]/.test(source[i + 1] ?? "")) { word += source[++i]; continue; }
         if (source[i] === "$" || source[i] === "`") { i = substitution(i); continue; }
         word += source[i];
