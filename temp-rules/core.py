@@ -3,7 +3,7 @@
 Pure: files, network, clock and environment belong to local.py and github.py.
 """
 
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import re
@@ -15,8 +15,12 @@ REQUESTS = "## בקשת המשתמש"
 MAX_TITLE = 80
 MAX_TEXT = 1500
 # Claude Code replaces hook context above 10,000 characters with a preview and
-# Cursor drops it, so everything active together must stay well below that.
-MAX_NOTICES = 8500
+# Cursor drops it. Everything active together stays below that, with room for a few
+# notices about directives that ended.
+MAX_CONTEXT = 9000
+# Codex cuts at 2,500 tokens, which it counts as bytes / 4, unless the hook asks for
+# more. This is 10,000 characters of up to 3 bytes.
+CODEX_LIMIT = 7500
 DAYS = ("שני", "שלישי", "רביעי", "חמישי", "שישי", "שבת", "ראשון")
 DISPATCH = "|".join((
     "Agent", "Task", "mcp__t3-code__delegate_task", "mcp__t3-code__create_threads",
@@ -122,6 +126,11 @@ def moment(when):
     return f"יום {DAYS[when.weekday()]} {when.day}.{when.month}.{when.year} בשעה {when:%H:%M}"
 
 
+def later(now, duration):
+    # Through UTC: adding to a local time ignores a clock change on the way.
+    return (now.astimezone(timezone.utc) + duration).astimezone(now.tzinfo)
+
+
 def parse_duration(text):
     match = re.fullmatch(r"(?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m)?", text.strip())
     if not match or not any(match.groups()):
@@ -153,7 +162,7 @@ def check(directive, now, max_days, environments):
         raise DirectiveError("חסר ציטוט של בקשת המשתמש")
     if directive.valid_until <= now:
         raise DirectiveError(f"המועד כבר עבר: {moment(directive.valid_until)}")
-    if directive.valid_until > now + timedelta(days=max_days):
+    if directive.valid_until > later(now, timedelta(days=max_days)):
         raise DirectiveError(f"הנחיה זמנית מוגבלת ל־{max_days} ימים. להנחיה ארוכה יותר כותבים כלל קבוע")
     unknown = set(directive.machines) - set(environments)
     if unknown:
@@ -171,7 +180,32 @@ def parse_all(files):
     return directives, unreadable
 
 
-def store_change(files, now, put=None, remove=None, keep_requests=True):
+def for_store(directive, store, reads, shared):
+    """The copy that a store gets.
+
+    reads: the store that each environment reads.
+    shared: the stores that other people see. They get no quotes, and no names of
+        environments that read another store.
+    """
+    if store not in shared:
+        return directive
+    readers = [name for name, its_store in reads.items() if its_store == store]
+    chosen = tuple(name for name in readers if name in (directive.machines or readers))
+    times = (re.match(r"\d{4}-\d\d-\d\d \d\d:\d\d", request) for request in directive.requests)
+    return directive._replace(
+        machines=() if len(chosen) == len(readers) else chosen, requests=tuple(time[0] for time in times if time))
+
+
+def unite(copies, reads, shared):
+    """The directive behind the copies that stores hold, with every environment it is meant for."""
+    meant = set()
+    for store, copy in copies.items():
+        meant.update(copy.machines or (name for name, its_store in reads.items() if store not in shared or its_store == store))
+    fullest = copies[min(copies, key=lambda store: store in shared)]
+    return fullest._replace(machines=() if meant >= set(reads) else tuple(name for name in reads if name in meant))
+
+
+def store_change(files, now, put=None, remove=None):
     """What one store needs: contents to write by identifier, and identifiers to delete.
 
     Expired directives leave with whatever change comes next, so expiry itself needs no commit.
@@ -184,10 +218,9 @@ def store_change(files, now, put=None, remove=None, keep_requests=True):
         return {}, tuple(sorted(delete))
     delete.discard(put.id)
     together = [put, *(item for name, item in directives.items() if name not in delete and name != put.id)]
-    if sum(len(_announce(directive, "")) for directive in together) > MAX_NOTICES:
+    longest = [("changed", item.id, _announce(item, CHANGED, "x" * 120)) for item in together]
+    if len(context(longest, "x" * 30, during_tool=True)) > MAX_CONTEXT:
         raise DirectiveError("יותר מדי טקסט בהנחיות שפעילות יחד. סיים הנחיה אחרת או קצר את הנוסח")
-    if not keep_requests:
-        put = put._replace(requests=tuple(request[:16] for request in put.requests))
     content = format_directive(put)
     return ({} if files.get(put.id) == content else {put.id: content}), tuple(sorted(delete))
 
@@ -207,24 +240,42 @@ def version(directive):
     return hashlib.sha256(json.dumps(content).encode()).hexdigest()[:12]
 
 
+CHANGED = " · עודכנה, הנוסח הזה מחליף את הקודם"
+REPEATED = " · זו ההנחיה שהגיעה קודם באמצע העבודה"
+
+
 def decide(active, delivered, now, again=False, during_tool=False, unreadable=(), source=""):
     """Return the notices this conversation needs as (kind, id, text), and what it now knows.
 
     again: the conversation lost its earlier context, so what still applies is told once more.
-    during_tool: the notice arrives next to the result of a tool. Some models doubt an
-        instruction they find there, so it is repeated with the next message of the user.
+    during_tool: the notice arrives next to the result of a tool. Some models doubt what
+        they find there, so it is repeated with the next message of the user.
     source: the command that prints a directive, up to its identifier.
     """
     notices, known = [], {}
+    current = {directive.id for directive in active}
+    overridden = {rule for directive in active for rule in directive.overrides}
+    # Ends come first, so that the last word is about what applies now.
+    for identifier, before in delivered.items():
+        if identifier in current:
+            continue
+        until, kind = datetime.fromisoformat(before["until"]), before.get("farewell")
+        if (kind and during_tool) or (not kind and identifier in unreadable and until > now):
+            known[identifier] = before
+            continue
+        kind = kind or ("ended" if until <= now else "cancelled")
+        notices.append((kind, identifier, _farewell(before, kind, until, overridden)))
+        if during_tool:
+            known[identifier] = {**before, "farewell": kind}
     for directive in active:
-        before = None if again else delivered.get(directive.id)
+        before = delivered.get(directive.id)
         note = ""
-        if before is None:
+        if again or before is None or "farewell" in before:
             kind = "new"
         elif before["version"] != version(directive):
-            kind, note = "changed", " · עודכנה, הנוסח הזה מחליף את הקודם"
+            kind, note = "changed", CHANGED
         elif before["during_tool"] and not during_tool:
-            kind, note = "repeated", " · זו ההנחיה שהגיעה קודם באמצע העבודה"
+            kind, note = "repeated", REPEATED
         else:
             known[directive.id] = before
             continue
@@ -233,21 +284,21 @@ def decide(active, delivered, now, again=False, during_tool=False, unreadable=()
             "version": version(directive), "title": directive.title, "until": directive.valid_until.isoformat(),
             "overrides": list(directive.overrides), "during_tool": during_tool,
         }
-    for identifier, before in delivered.items():
-        if identifier in known:
-            continue
-        if identifier in unreadable:
-            known[identifier] = before
-            continue
-        until = datetime.fromisoformat(before["until"])
-        kind = "ended" if until <= now else "cancelled"
-        how = f"הסתיימה ב{moment(until)}" if kind == "ended" else "בוטלה לפני המועד"
-        rules = f", כולל {', '.join(before['overrides'])}" if before["overrides"] else ""
-        notices.append((kind, identifier, (
-            f"[הנחיה זמנית הסתיימה] {before['title']}\n"
-            f"ההנחיה {how} ואינה חלה יותר. הכללים הקבועים חזרו לתוקף{rules}."
-        )))
     return notices, known
+
+
+def _farewell(before, kind, until, overridden):
+    how = f"הסתיימה ב{moment(until)}" if kind == "ended" else "בוטלה לפני המועד"
+    back = [rule for rule in before["overrides"] if rule not in overridden]
+    taken = [rule for rule in before["overrides"] if rule in overridden]
+    parts = [f"[הנחיה זמנית הסתיימה] {before['title']}\nההנחיה {how} ואינה חלה יותר."]
+    if back:
+        parts.append(f"חזרו לתוקף הכללים הקבועים: {', '.join(back)}.")
+    if taken:
+        parts.append(f"הנחיה זמנית אחרת גוברת עכשיו על: {', '.join(taken)}.")
+    if not back and not taken:
+        parts.append("הכללים הקבועים שסתרו אותה חזרו לתוקף.")
+    return " ".join(parts)
 
 
 def _announce(directive, note, source=""):
@@ -276,7 +327,7 @@ def context(notices, timezone, during_tool=False):
 
 # --- hook entries --------------------------------------------------------------
 
-def add_hooks(settings, command):
+def add_hooks(settings, command, options=()):
     """Return settings with the missing hook entries, and which entries were missing.
 
     New entries go last: Codex remembers its approval of a hook by the position of its entry.
@@ -288,7 +339,17 @@ def add_hooks(settings, command):
         if any(group.get("matcher") == matcher and any(hook.get("command") == command for hook in group.get("hooks", []))
                for group in groups):
             continue
-        group = {"hooks": [{"type": "command", "command": command, "timeout": 10}]}
+        group = {"hooks": [{"type": "command", "command": command, "timeout": 15, **dict(options)}]}
         groups.append(group if matcher is None else {"matcher": matcher, **group})
         missing.append(event if matcher is None else f"{event}:{matcher.split('|')[0]}")
     return settings, missing
+
+
+def positions(settings, command):
+    """Where the entries of a command are, in the words of Codex: event:group:hook."""
+    return [
+        f"{re.sub('(?<!^)(?=[A-Z])', '_', event).lower()}:{group_at}:{hook_at}"
+        for event, groups in settings.get("hooks", {}).items()
+        for group_at, group in enumerate(groups)
+        for hook_at, hook in enumerate(group.get("hooks", [])) if hook.get("command") == command
+    ]

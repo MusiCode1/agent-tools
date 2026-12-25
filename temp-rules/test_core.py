@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import unittest
+from zoneinfo import ZoneInfo
 
 import core
 
@@ -16,6 +17,10 @@ def directive(identifier="quiet-hours", **fields):
         "valid_from": NOW, "valid_until": UNTIL, "overrides": ("30-notify",), "machines": (),
         "requests": ('2026-01-15 17:30: "בלי התראות עד הלילה"',), **fields,
     })
+
+
+def notices(*args, **kwargs):
+    return core.decide(*args, **kwargs)[0]
 
 
 def told(*directives, now=NOW):
@@ -73,6 +78,10 @@ class TimeTest(unittest.TestCase):
             with self.subTest(text), self.assertRaises(core.DirectiveError):
                 core.parse_until(text, ZONE)
 
+    def test_a_duration_counts_real_hours(self):
+        zone = ZoneInfo("Asia/Jerusalem")  # the clock moves from 02:00 to 03:00 on 2026-03-27
+        self.assertEqual(core.later(datetime(2026, 3, 26, 22, tzinfo=zone), timedelta(hours=8)), datetime(2026, 3, 27, 7, tzinfo=zone))
+
     def test_moment(self):
         self.assertEqual(core.moment(UNTIL), "יום שישי 16.1.2026 בשעה 01:30")
         self.assertEqual(core.moment(UNTIL + timedelta(days=2)), "יום ראשון 18.1.2026 בשעה 01:30")
@@ -117,23 +126,55 @@ class StoreTest(unittest.TestCase):
         self.assertEqual(core.store_change(files, NOW, remove="quiet-hours"), ({}, ("quiet-hours",)))
         self.assertEqual(core.store_change({}, NOW, remove="quiet-hours"), ({}, ()))
 
-    def test_shared_store_gets_no_quote(self):
-        write, _ = core.store_change({}, NOW, put=directive(), keep_requests=False)
-        self.assertNotIn("עד הלילה", write["quiet-hours"])
-        stored = core.parse_directive("quiet-hours", write["quiet-hours"])
-        self.assertEqual(stored.requests, ("2026-01-15 17:30",))
-        self.assertEqual(core.version(stored), core.version(directive()))
-
     def test_everything_active_fits_one_notice(self):
-        files, count = {}, 0
-        with self.assertRaises(core.DirectiveError):
-            for count in range(20):
-                item = directive(f"rule-{count}", text="א" * core.MAX_TEXT)
-                files.update(core.store_change(files, NOW, put=item)[0])
-        items = [core.parse_directive(name, content) for name, content in files.items()]
-        notices, _ = core.decide(items, {}, NOW, source="git -C /home/someone/projects/a-repository show origin/main:rules/temporary")
-        self.assertGreater(count, 3)
-        self.assertLess(len(core.context(notices, "UTC", during_tool=True)), 10_000)
+        for length in (core.MAX_TEXT, 1):
+            with self.subTest(length):
+                files = {}
+                with self.assertRaises(core.DirectiveError):
+                    for count in range(200):
+                        item = directive(f"rule-{count}", text="א" * length)
+                        files.update(core.store_change(files, NOW, put=item)[0])
+                before = told(*(directive(name, text="אחר") for name in files))
+                items = [core.parse_directive(name, content) for name, content in files.items()]
+                text = core.context(notices(items, before, NOW, during_tool=True, source="x" * 110), "Asia/Jerusalem", True)
+                self.assertIn("עודכנה", text)
+                self.assertGreater(len(text), core.MAX_CONTEXT * 0.7)
+                self.assertLess(len(text), 9_500)
+                self.assertLess(len(text.encode()) / 4, core.CODEX_LIMIT)
+
+
+class SharedStoreTest(unittest.TestCase):
+    READS = {"laptop": "own", "tablet": "own", "build": "team", "deploy": "team"}
+
+    def stored(self, *machines, **fields):
+        """A directive, and its copy in every store that one of its environments reads."""
+        item = directive(machines=machines, **fields)
+        stores = {self.READS[name] for name in machines or self.READS}
+        return item, {store: core.for_store(item, store, self.READS, {"team"}) for store in stores}
+
+    def test_others_see_no_quotes_and_no_foreign_names(self):
+        for machines, seen in {(): (), ("laptop", "build"): ("build",), ("build", "deploy", "tablet"): ()}.items():
+            with self.subTest(machines):
+                item, copies = self.stored(*machines)
+                self.assertEqual(copies["own"], item)
+                self.assertEqual(copies["team"], item._replace(machines=seen, requests=("2026-01-15 17:30",)))
+                self.assertEqual(core.version(copies["team"]), core.version(item))
+
+    def test_a_request_edited_by_hand_stays_private(self):
+        self.assertEqual(self.stored(requests=("ציטוט בלי מועד",))[1]["team"].requests, ())
+
+    def test_copies_unite(self):
+        for machines in ((), ("laptop", "build"), ("tablet",)):
+            with self.subTest(machines):
+                item, copies = self.stored(*machines)
+                self.assertEqual(core.unite(copies, self.READS, {"team"}), item)
+                self.assertEqual(core.unite({"own": copies["own"]}, self.READS, {"team"}), item)
+
+    def test_only_a_shared_copy(self):
+        for machines in (("build",), ("build", "deploy")):
+            with self.subTest(machines):
+                item, copies = self.stored(*machines)
+                self.assertEqual(core.unite(copies, self.READS, {"team"}).machines, item.machines)
 
 
 class ConversationTest(unittest.TestCase):
@@ -147,20 +188,20 @@ class ConversationTest(unittest.TestCase):
         self.assertEqual(names("west", UNTIL), [])
 
     def test_told_once(self):
-        (kind, _, text), = core.decide([directive()], {}, NOW)[0]
+        (kind, _, text), = notices([directive()], {}, NOW)
         self.assertEqual(kind, "new")
         for part in ("בלי התראות", "גם לא בסיום.", "יום שישי 16.1.2026 בשעה 01:30", "30-notify"):
             self.assertIn(part, text)
         self.assertNotIn("עד הלילה", text)
-        self.assertIn("`git show main:rules/quiet-hours.md`", core.decide([directive()], {}, NOW, source="git show main:rules")[0][0][2])
+        self.assertIn("`git show main:rules/quiet-hours.md`", notices([directive()], {}, NOW, source="git show main:rules")[0][2])
         self.assertEqual(core.decide([directive()], told(directive()), NOW), ([], told(directive())))
 
     def test_told_again_after_the_context_was_lost(self):
-        notices, known = core.decide([directive()], told(directive()), NOW, again=True)
-        self.assertEqual(([kind for kind, *_ in notices], known), (["new"], told(directive())))
+        found, known = core.decide([directive()], told(directive()), NOW, again=True)
+        self.assertEqual(([kind for kind, *_ in found], known), (["new"], told(directive())))
 
     def test_told_during_a_tool_is_repeated_with_the_next_message(self):
-        kinds = lambda known, **event: [kind for kind, *_ in core.decide([directive()], known, NOW, **event)[0]]
+        kinds = lambda known, **event: [kind for kind, *_ in notices([directive()], known, NOW, **event)]
         midway = core.decide([directive()], {}, NOW, during_tool=True)[1]
         self.assertEqual(kinds(midway, during_tool=True), [])
         self.assertEqual(kinds(midway), ["repeated"])
@@ -169,29 +210,42 @@ class ConversationTest(unittest.TestCase):
 
     def test_extended(self):
         later = directive(valid_until=UNTIL + timedelta(hours=4))
-        (kind, _, text), = core.decide([later], told(directive()), NOW)[0]
+        (kind, _, text), = notices([later], told(directive()), NOW)
         self.assertEqual(kind, "changed")
         self.assertIn("בשעה 05:30", text)
-        self.assertEqual(core.decide([later], told(later), NOW)[0], [])
+        self.assertEqual(notices([later], told(later), NOW), [])
 
     def test_a_new_request_alone_is_not_a_change(self):
-        self.assertEqual(core.decide([directive(requests=("אחר",))], told(directive()), NOW)[0], [])
+        self.assertEqual(notices([directive(requests=("אחר",))], told(directive()), NOW), [])
 
     def test_ended_and_cancelled(self):
         for now, kind, words in ((UNTIL, "ended", "הסתיימה ביום שישי 16.1.2026 בשעה 01:30"), (NOW, "cancelled", "בוטלה לפני המועד")):
             with self.subTest(kind):
-                notices, known = core.decide([], told(directive()), now)
-                self.assertEqual((notices[0][0], known), (kind, {}))
-                self.assertIn(words, notices[0][2])
-                self.assertIn("30-notify", notices[0][2])
+                ((found, _, text),), known = core.decide([], told(directive()), now)
+                self.assertEqual((found, known), (kind, {}))
+                self.assertIn(words, text)
+                self.assertIn("חזרו לתוקף הכללים הקבועים: 30-notify", text)
 
-    def test_a_file_that_cannot_be_read_did_not_end(self):
-        known = told(directive())
-        self.assertEqual(core.decide([], known, NOW, unreadable={"quiet-hours": "שגיאה"}), ([], known))
+    def test_an_end_told_during_a_tool_is_repeated_with_the_next_message(self):
+        found, midway = core.decide([], told(directive()), NOW, during_tool=True)
+        self.assertEqual([kind for kind, *_ in found], ["cancelled"])
+        self.assertEqual(core.decide([], midway, NOW, during_tool=True), ([], midway))
+        self.assertEqual(core.decide([], midway, UNTIL), (found, {}))
+        self.assertEqual([kind for kind, *_ in notices([directive()], midway, NOW)], ["new"])
+
+    def test_one_directive_takes_over_from_another(self):
+        ends, starts = notices([directive("silence")], told(directive(overrides=("30-notify", "31-sound"))), NOW)
+        self.assertEqual((ends[0], starts[0]), ("cancelled", "new"))
+        self.assertIn("חזרו לתוקף הכללים הקבועים: 31-sound.", ends[2])
+        self.assertIn("הנחיה זמנית אחרת גוברת עכשיו על: 30-notify.", ends[2])
+
+    def test_a_file_that_cannot_be_read_ends_on_time(self):
+        known, broken = told(directive()), {"quiet-hours": "שגיאה"}
+        self.assertEqual(core.decide([], known, NOW, unreadable=broken), ([], known))
+        self.assertEqual([kind for kind, *_ in notices([], known, UNTIL, unreadable=broken)], ["ended"])
 
     def test_closing_line(self):
-        new, _ = core.decide([directive()], {}, NOW)
-        ended, _ = core.decide([], told(directive()), UNTIL)
+        new, ended = notices([directive()], {}, NOW), notices([], told(directive()), UNTIL)
         self.assertIn("`TZ=UTC date`", core.context(new, "UTC"))
         self.assertNotIn("הפעולה שהתחלת", core.context(new, "UTC"))
         self.assertIn("הפעולה שהתחלת", core.context(new, "UTC", during_tool=True))
@@ -210,6 +264,13 @@ class HooksTest(unittest.TestCase):
         self.assertNotIn("matcher", after["hooks"]["SessionStart"][0])
         self.assertEqual((after["model"], after["hooks"]["Stop"]), ("x", [{"hooks": []}]))
         self.assertEqual(core.add_hooks(after, "gate"), (after, []))
+
+    def test_where_codex_looks_for_an_approval(self):
+        before = {"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"command": "other"}]}]}}
+        after, _ = core.add_hooks(before, "gate", {"additionalContextLimit": 5})
+        self.assertEqual(after["hooks"]["SessionStart"][0]["hooks"][0]["additionalContextLimit"], 5)
+        self.assertEqual(core.positions(after, "gate"), [
+            "pre_tool_use:1:0", "pre_tool_use:2:0", "session_start:0:0", "user_prompt_submit:0:0", "subagent_start:0:0"])
 
     def test_pure(self):
         source = Path(core.__file__).read_text(encoding="utf-8")

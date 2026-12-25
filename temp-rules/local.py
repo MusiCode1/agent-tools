@@ -1,6 +1,6 @@
 """This machine: configuration, the local clone, and what each conversation was told."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import fcntl
 import json
 import os
@@ -11,6 +11,14 @@ import time
 
 
 KEEP_STATE = 30 * 24 * 60 * 60
+LOG_SIZE = 1_000_000
+LOCK_WAIT = 2
+# Left over from work on another repository, these win over git -C.
+GIT_PLACE = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_NAMESPACE")
+
+
+class LocalError(RuntimeError):
+    """The configuration or the clone of this machine cannot be used."""
 
 
 def xdg_path(kind, default, *parts):
@@ -22,12 +30,14 @@ class Config:
         self.timezone = data["timezone"]
         self.max_days = data.get("max_days", 14)
         self.stores = data["stores"]
+        self.shared = {name for name, store in self.stores.items() if store.get("shared")}
         self.environments = data["environments"]
+        self.reads = {name: item["store"] for name, item in self.environments.items()}
         self.routes = data.get("routes", {})
         host = os.uname().nodename
         self.machine = next((name for name, item in self.environments.items() if item["hostname"] == host), None)
         if self.machine is None:
-            raise LookupError(f"המכונה {host} לא מוגדרת בתצורה של temp-rules")
+            raise LocalError(f"המכונה {host} לא מוגדרת בתצורה של temp-rules")
         self.here = self.environments[self.machine]
         self.store = self.stores[self.here["store"]]
         self.clone = os.path.expanduser(self.here["clone"])
@@ -37,13 +47,22 @@ class Config:
 
 def load_config():
     path = xdg_path("CONFIG", "~/.config", "temp-rules", "config.json")
-    return Config(json.loads(path.read_text(encoding="utf-8")))
+    try:
+        return Config(json.loads(path.read_text(encoding="utf-8")))
+    except (OSError, ValueError, KeyError) as error:
+        raise LocalError(f"התצורה {path} לא נקראה: {error!r}") from error
 
 
-def git(clone, *args, content=None, timeout=8):
-    return subprocess.run(
-        ["git", "-C", clone, *args], input=content, capture_output=True, timeout=timeout, check=True,
-    ).stdout
+def git(clone, *args, content=None, timeout=3):
+    try:
+        return subprocess.run(
+            ["git", "-C", clone, *args], input=content, capture_output=True, timeout=timeout, check=True,
+            env={name: value for name, value in os.environ.items() if name not in GIT_PLACE},
+        ).stdout
+    except subprocess.CalledProcessError as error:
+        raise LocalError(f"git {args[0]}: {error.stderr.decode(errors='replace').strip()}") from error
+    except subprocess.TimeoutExpired as error:
+        raise LocalError(f"git {args[0]}: אין תשובה תוך {timeout} שניות") from error
 
 
 def read_directives(config):
@@ -86,8 +105,16 @@ class Conversation:
     def locked(self):
         # Parallel tool calls run this hook in parallel, and only one of them should speak.
         self.folder.mkdir(parents=True, exist_ok=True)
-        with (self.folder.parent / "lock").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+        with self.path.with_suffix(".lock").open("a") as lock:
+            give_up = time.monotonic() + LOCK_WAIT
+            while True:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() > give_up:
+                        raise TimeoutError(f"{lock.name} is held by another hook") from None
+                    time.sleep(0.02)
             yield
 
     def load(self):
@@ -103,13 +130,19 @@ class Conversation:
         temporary = self.path.with_suffix(".tmp")
         temporary.write_text(json.dumps(known, ensure_ascii=False), encoding="utf-8")
         temporary.replace(self.path)
-        for old in self.folder.glob("*.json"):
-            if old.stat().st_mtime < time.time() - KEEP_STATE:
-                old.unlink(missing_ok=True)
+        for old in self.folder.iterdir():
+            with suppress(OSError):  # other conversations save here at the same time
+                if old.stat().st_mtime < time.time() - KEEP_STATE:
+                    old.unlink()
 
 
 def log(**record):
     path = xdg_path("CACHE", "~/.cache", "temp-rules.jsonl")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as target:
-        target.write(json.dumps({"ts": round(time.time(), 3), **record}, ensure_ascii=False) + "\n")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.exists() and path.stat().st_size > LOG_SIZE:
+            path.replace(path.with_suffix(".old.jsonl"))
+        with path.open("a", encoding="utf-8") as target:
+            target.write(json.dumps({"ts": round(time.time(), 3), **record}, ensure_ascii=False) + "\n")
+    except OSError:
+        pass  # the notice matters more than its record

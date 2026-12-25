@@ -5,12 +5,12 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 import json
-import os
 from pathlib import Path
 import shlex
 import subprocess
 import sys
 import time
+import tomllib
 from zoneinfo import ZoneInfo
 
 import core
@@ -19,27 +19,54 @@ import local
 
 
 CLIENTS = {"claude": ".claude/settings.json", "codex": ".codex/hooks.json"}
+OPTIONS = {"claude": {}, "codex": {"additionalContextLimit": core.CODEX_LIMIT}}
 
 
 # --- this machine -----------------------------------------------------------
 
 def hook_command(config):
-    return f'python3 "{config.here["tool"]}/gate.py"'
+    # Python exits with 2 when the file is gone, and from a hook that means "block".
+    return f"python3 \"{config.here['tool']}/gate.py\" || printf '{{}}'"
 
 
 def client_settings(client):
     path = Path.home() / CLIENTS[client]
-    return path, json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    try:
+        return path, json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    except (OSError, ValueError) as error:
+        raise local.LocalError(f"{path} לא נקרא: {error}") from error
+
+
+def approved(path, positions):
+    """Whether Codex has an approval for the hook at each of these positions."""
+    try:
+        state = tomllib.loads(path.with_name("config.toml").read_text(encoding="utf-8"))["hooks"]["state"]
+    except (OSError, ValueError, KeyError):
+        return False
+    entries = [state.get(f"{path}:{position}", {}) for position in positions]
+    return all(entry.get("trusted_hash") and entry.get("enabled", True) for entry in entries)
+
+
+def find_gaps(config):
+    """The clients here whose agents do not hear directives, and why."""
+    gaps, command = {}, hook_command(config)
+    for client in config.here["clients"]:
+        path, settings = client_settings(client)
+        if core.add_hooks(settings, command)[1]:
+            gaps[client] = "אין הוק"
+        elif client == "codex" and not approved(path, core.positions(settings, command)):
+            gaps[client] = "ההוק לא אושר במסך /hooks"
+    return gaps
 
 
 def sync(config):
     """Fetch the store and describe what the hook on this machine now sees."""
-    branch = config.store["branch"]
+    refspec = f"+refs/heads/{config.store['branch']}:{config.ref}"
     for attempt in range(3):
         try:
-            local.git(config.clone, "fetch", "-q", "--no-tags", "origin", f"+refs/heads/{branch}:{config.ref}", timeout=40)
+            local.git(config.clone, "fetch", "-q", "--no-tags", "--no-write-fetch-head", "origin", refspec, timeout=20)
             break
-        except subprocess.CalledProcessError:  # another agent may be fetching the same ref
+        except local.LocalError:  # another agent may be fetching the same ref
             if attempt == 2:
                 raise
             time.sleep(1)
@@ -47,15 +74,22 @@ def sync(config):
     active = core.active_on(directives, config.machine, datetime.now(ZoneInfo(config.timezone)))
     return {
         "active": {directive.id: core.version(directive) for directive in active},
-        "unreadable": unreadable,
-        "no_hook": [client for client in config.here["clients"]
-                    if core.add_hooks(client_settings(client)[1], hook_command(config))[1]],
+        "unreadable": unreadable, "gaps": find_gaps(config),
     }
 
 
+def write_private(path, content):
+    path.unlink(missing_ok=True)
+    path.touch(mode=0o600)
+    path.write_bytes(content)
+
+
 def install(config, client):
+    gate = Path(config.here["tool"], "gate.py")
+    if not gate.is_file():
+        raise local.LocalError(f"אין {gate}, ולכן ההוק לא חווט")
     path, settings = client_settings(client)
-    settings, missing = core.add_hooks(settings, hook_command(config))
+    settings, missing = core.add_hooks(settings, hook_command(config), OPTIONS[client])
     if not missing:
         print(f"ההוק כבר מחווט ב־{path}")
         return 0
@@ -64,12 +98,11 @@ def install(config, client):
     if path.exists():
         backup = local.xdg_path("STATE", "~/.local/state", "temp-rules", "backup", f"{client}-{time.time():.0f}.json")
         backup.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        backup.write_bytes(path.read_bytes())
-        backup.chmod(0o600)
+        write_private(backup, path.read_bytes())
         print(f"גיבוי: {backup}")
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f"{path.name}.temp-rules")
-    temporary.write_text(json.dumps(settings, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    write_private(temporary, (json.dumps(settings, ensure_ascii=False, indent=2) + "\n").encode())
     if path.exists():
         temporary.chmod(path.stat().st_mode & 0o777)
     temporary.replace(path)
@@ -86,9 +119,7 @@ def ask(config, name):
     if name == config.machine:
         try:
             return sync(config)
-        except subprocess.CalledProcessError as error:
-            return error.stderr.decode().strip()
-        except Exception as error:
+        except (local.LocalError, OSError) as error:
             return str(error)
     route = config.routes.get(config.machine, {}).get(name)
     if route is None:
@@ -97,14 +128,15 @@ def ask(config, name):
     try:
         result = subprocess.run(
             [part.replace("{command}", command) for part in route],
-            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=70,
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=80,
         )
         return json.loads(result.stdout)
     except subprocess.TimeoutExpired:
-        return "אין תשובה תוך 70 שניות"
+        return "אין תשובה תוך 80 שניות"
     except (OSError, ValueError) as error:
         lines = (result.stderr if isinstance(error, ValueError) else str(error)).strip().splitlines()
-        return lines[-1] if lines else "אין פלט"
+        reasons = [line for line in lines if line.startswith("temp-rule: ")]
+        return (reasons or lines or ["אין פלט"])[-1]
 
 
 def ask_all(config, names):
@@ -112,94 +144,109 @@ def ask_all(config, names):
         return dict(zip(names, pool.map(lambda name: ask(config, name), names)))
 
 
-def in_force(config, answers, directive):
-    """The environments that have this directive and a hook that tells agents about it."""
-    return [name for name, answer in answers.items() if not isinstance(answer, str)
-            and answer["active"].get(directive.id) == core.version(directive)
-            and len(answer["no_hook"]) < len(config.environments[name]["clients"])]
-
-
-def report_problems(answers):
-    failed = {name: answer for name, answer in answers.items() if isinstance(answer, str)}
-    for name, reason in failed.items():
-        print(f"{name} לא עודכנה: {reason}")
-    gaps = {}
-    for name, answer in answers.items():
-        if name not in failed:
-            for client in answer["no_hook"]:
-                gaps.setdefault(client, []).append(name)
-            for identifier, reason in answer["unreadable"].items():
-                print(f"{name}: הקובץ {identifier}.md לא נקרא: {reason}")
-    for client, names in gaps.items():
-        print(f"בלי הוק ל־{client}: {', '.join(names)}")
-    if failed:
-        print("אחרי שהסיבה נפתרה: temp-rule status")
-    return bool(failed)
-
-
-def publish(config, message, change, stores):
-    """Write to the stores together. Returns the stores that failed."""
-    def write(name):
-        try:
-            github.update(config.stores[name], message(config.stores[name]), lambda files: change(config.stores[name], files))
-        except (core.DirectiveError, github.GitHubError) as error:
-            return f"{config.stores[name]['github']}: {error}"
-
-    with ThreadPoolExecutor(max_workers=len(stores)) as pool:
-        failures = {name: error for name, error in zip(stores, pool.map(write, stores)) if error}
-    for error in failures.values():
-        print(f"הכתיבה נכשלה ב־{error}", file=sys.stderr)
-    return failures
-
-
 def targets(config, directive):
     return [name for name in config.environments if not directive.machines or name in directive.machines]
 
 
-def put(config, directive, now, headline, trailer, new):
+def report(config, directive, answers):
+    """Say where a directive is in force. Returns whether that is everywhere it is meant for."""
+    active = [name for name, answer in answers.items() if not isinstance(answer, str)
+              and answer["active"].get(directive.id) == core.version(directive)
+              and len(answer["gaps"]) < len(config.environments[name]["clients"])]
+    missing = [name for name in targets(config, directive) if name not in active]
+    print(f"{directive.title} ({directive.id})\nבתוקף עד {core.moment(directive.valid_until)}")
+    print(f"פעילה: {', '.join(active) or 'באף סביבה'}")
+    if missing:
+        print(f"לא פעילה: {', '.join(missing)}")
+    return not missing
+
+
+def report_problems(answers):
+    """Say why some agents do not hear directives. Returns whether there are such agents."""
+    gaps, problems = {}, False
+    for name, answer in answers.items():
+        if isinstance(answer, str):
+            print(f"{name} לא עודכנה: {answer}")
+            problems = True
+            continue
+        for identifier, reason in answer["unreadable"].items():
+            print(f"{name}: הקובץ {identifier}.md לא נקרא: {reason}")
+            problems = True
+        for client, reason in answer["gaps"].items():
+            gaps.setdefault((client, reason), []).append(name)
+    for (client, reason), names in gaps.items():
+        print(f"סוכני {client} לא מקבלים הנחיות ב־{', '.join(names)}: {reason}")
+    return problems or bool(gaps)
+
+
+# --- the stores ------------------------------------------------------------------
+
+def read_stores(config):
+    """The files of each store that answers."""
+    def read(store):
+        try:
+            return github.read(store)[1]
+        except github.GitHubError as error:
+            print(f"המאגר {store['github']} לא נקרא: {error}", file=sys.stderr)
+
+    with ThreadPoolExecutor(max_workers=len(config.stores)) as pool:
+        answers = dict(zip(config.stores, pool.map(read, config.stores.values())))
+    return {name: files for name, files in answers.items() if files is not None}
+
+
+def publish(config, stores, message, change):
+    """Write to these stores together. Returns those that failed."""
+    def write(name):
+        try:
+            github.update(config.stores[name], message(name), lambda files: change(name, files))
+        except (core.DirectiveError, github.GitHubError) as error:
+            print(f"הכתיבה ל־{config.stores[name]['github']} נכשלה: {error}", file=sys.stderr)
+            return name
+
+    with ThreadPoolExecutor(max_workers=len(stores) or 1) as pool:
+        return set(filter(None, pool.map(write, stores)))
+
+
+def find(config, files, identifier):
+    copies = {store: core.parse_all(contents)[0].get(identifier) for store, contents in files.items()}
+    copies = {store: copy for store, copy in copies.items() if copy}
+    return core.unite(copies, config.reads, config.shared) if copies else None
+
+
+def not_found(files, identifier):
+    known = sorted({name for contents in files.values() for name in contents})
+    return core.DirectiveError(f"אין הנחיה בשם {identifier}. קיימות: {', '.join(known) or 'אין'}")
+
+
+def put(config, directive, now, headline, trailer, files):
     """Store a directive, bring it to its environments and say where it is in force."""
     directive = core.parse_directive(directive.id, core.format_directive(directive))
     core.check(directive, now, config.max_days, config.environments)
-
-    def change(store, files):
-        existing = core.parse_all(files)[0].get(directive.id)
-        if new and existing and existing.valid_until > now and core.version(existing) != core.version(directive):
-            raise core.DirectiveError(f"כבר יש הנחיה פעילה בשם {directive.id}. להארכה: temp-rule extend")
-        return core.store_change(files, now, put=directive, keep_requests=store.get("requests", True))
-
     names = targets(config, directive)
-    stores = list(dict.fromkeys(config.environments[name]["store"] for name in names))
-    failures = publish(config, lambda store: f"{headline}\n\n{trailer}".strip(), change, stores)
-    if len(failures) == len(stores):
+    stores = set(config.reads[name] for name in names)
+
+    def change(store, contents):
+        return core.store_change(contents, now, put=core.for_store(directive, store, config.reads, config.shared))
+
+    for store in stores & set(files):
+        change(store, files[store])  # a refusal comes before anything is written
+    failed = set(config.stores) - set(files)
+    failed |= publish(config, stores - failed, lambda store: f"{headline}\n\n{trailer}".strip(), change)
+    if failed >= stores:
         return 2
-    answers = ask_all(config, [name for name in names if config.environments[name]["store"] not in failures])
-    print(f"{directive.title} ({directive.id})\nבתוקף עד {core.moment(directive.valid_until)}")
-    active = in_force(config, answers, directive)
-    print(f"פעילה: {', '.join(active) or 'באף סביבה'}")
+    answers = ask_all(config, [name for name in names if config.reads[name] not in failed])
+    complete = report(config, directive, answers)
     problems = report_problems(answers)
-    if failures:
-        until = directive.valid_until.isoformat(sep=" ", timespec="minutes")
-        print(f'להשלמה: temp-rule extend {directive.id} --until "{until}" --quote "..."')
-    return 1 if problems or len(active) < len(names) else 0
-
-
-def find(config, identifier):
-    """The directive from the first store that has it, with the stores that do."""
-    found, known = {}, set()
-    for name, store in config.stores.items():
-        directives, _ = core.parse_all(github.read(store)[1])
-        known |= set(directives)
-        if identifier in directives:
-            found[name] = directives[identifier]
-    if not found:
-        raise core.DirectiveError(f"אין הנחיה בשם {identifier}. קיימות: {', '.join(sorted(known)) or 'אין'}")
-    return next(iter(found.values())), list(found)
+    if failed:
+        print(f'להשלמה: אותה פקודה שוב, עם --until "{directive.valid_until:%Y-%m-%d %H:%M}"')
+    return 0 if complete and not problems and not failed else 1
 
 
 # --- commands -------------------------------------------------------------------
 
 def deadline(args, config, now):
-    until = core.parse_until(args.until, ZoneInfo(config.timezone)) if args.until else now + core.parse_duration(args.duration)
+    zone = ZoneInfo(config.timezone)
+    until = core.parse_until(args.until, zone) if args.until else core.later(now, core.parse_duration(args.duration))
     return until.replace(second=0, microsecond=0)
 
 
@@ -222,48 +269,68 @@ def add(args, config, now):
         args.id, " ".join(args.title.split()), text.strip(), now.replace(second=0, microsecond=0), deadline(args, config, now),
         tuple(args.overrides), tuple(machines), (request(args, now),),
     )
-    return put(config, directive, now, f"הנחיה זמנית: {directive.title} (עד {directive.valid_until:%d.%m.%Y %H:%M})", args.trailer, new=True)
+    files = read_stores(config)
+    existing = find(config, files, directive.id)
+    # The same directive again completes an attempt that did not reach every store.
+    again = existing and core.version(existing) == core.version(directive) and (
+        set(targets(config, existing)) <= set(targets(config, directive)))
+    if existing and existing.valid_until > now and not again:
+        raise core.DirectiveError(
+            f"כבר יש הנחיה פעילה בשם {directive.id}. מועד חדש: temp-rule extend. שינוי אחר: temp-rule end ואז add")
+    headline = f"הנחיה זמנית: {directive.title} (עד {directive.valid_until:%d.%m.%Y %H:%M})"
+    return put(config, directive, now, headline, args.trailer, files)
 
 
 def extend(args, config, now):
-    directive, _ = find(config, args.id)
+    files = read_stores(config)
+    directive = find(config, files, args.id)
+    if directive is None:
+        raise not_found(files, args.id)
     directive = directive._replace(
         valid_until=deadline(args, config, now), requests=(*directive.requests, request(args, now)))
-    return put(config, directive, now, f"הנחיה זמנית: {directive.title}, המועד שונה ל־{directive.valid_until:%d.%m.%Y %H:%M}", args.trailer, new=False)
+    headline = f"הנחיה זמנית: {directive.title}, המועד שונה ל־{directive.valid_until:%d.%m.%Y %H:%M}"
+    return put(config, directive, now, headline, args.trailer, files)
 
 
 def end(args, config, now):
-    directive, stores = find(config, args.id)
+    files = read_stores(config)
+    stores = {store for store, contents in files.items() if args.id in contents}
+    if not stores:
+        raise not_found(files, args.id)
+    directive = find(config, files, args.id)  # None when the file is broken, and it can still be ended
+    title = directive.title if directive else args.id
     quote = request(args, now)
 
     def message(store):
-        body = "\n\n".join(filter(None, (quote if store.get("requests", True) else "", args.trailer)))
-        return f"הנחיה זמנית: {directive.title} בוטלה\n\n{body}".strip()
+        body = "\n\n".join(filter(None, ("" if store in config.shared else quote, args.trailer)))
+        return f"הנחיה זמנית: {title} בוטלה\n\n{body}".strip()
 
-    failures = publish(config, message, lambda store, files: core.store_change(files, now, remove=args.id), stores)
-    if len(failures) == len(stores):
+    failed = set(config.stores) - set(files)
+    failed |= publish(config, stores, message, lambda store, contents: core.store_change(contents, now, remove=args.id))
+    if failed >= stores:
         return 2
-    names = [name for name, item in config.environments.items() if item["store"] in stores]
-    answers = ask_all(config, [name for name in names if config.environments[name]["store"] not in failures])
-    gone = [name for name, answer in answers.items() if not isinstance(answer, str) and args.id not in answer["active"]]
-    print(f"{directive.title} ({directive.id})\nבוטלה: {', '.join(gone) or 'באף סביבה'}")
+    names = [name for name, store in config.reads.items() if store in stores - failed]
+    answers = ask_all(config, names)
+    gone = [name for name, answer in answers.items()
+            if not isinstance(answer, str) and args.id not in {**answer["active"], **answer["unreadable"]}]
+    print(f"{title} ({args.id})\nבוטלה: {', '.join(gone) or 'באף סביבה'}")
     problems = report_problems(answers)
-    return 1 if failures or problems or len(gone) < len(names) else 0
+    if failed:
+        print("להשלמה: אותה פקודה שוב")
+    return 1 if failed or problems or len(gone) < len(names) else 0
 
 
 def status(args, config, now):
+    files = read_stores(config)
     answers = ask_all(config, list(config.environments))
-    directives = {}
-    for store in config.stores.values():
-        for identifier, directive in core.parse_all(github.read(store)[1])[0].items():
-            directives.setdefault(identifier, directive)
-    current = [directive for directive in directives.values() if directive.valid_until > now]
+    identifiers = sorted({name for contents in files.values() for name in contents})
+    directives = filter(None, (find(config, files, identifier) for identifier in identifiers))
+    current = [directive for directive in directives if directive.valid_until > now]
+    complete = [report(config, directive, answers) for directive in current]
     if not current:
         print("אין הנחיות זמניות פעילות")
-    for directive in current:
-        where = ", ".join(in_force(config, answers, directive)) or "באף סביבה"
-        print(f"{directive.title} ({directive.id})\nבתוקף עד {core.moment(directive.valid_until)}\nפעילה: {where}\n")
-    return 1 if report_problems(answers) else 0
+    problems = report_problems(answers)
+    return 0 if all(complete) and not problems and len(files) == len(config.stores) else 1
 
 
 def main():
@@ -301,7 +368,7 @@ def main():
             print(json.dumps(answer, ensure_ascii=False) if args.json else f"פעילות: {', '.join(answer['active']) or 'אין'}")
             return 0
         return {"add": add, "extend": extend, "end": end, "status": status}[args.command](args, config, now)
-    except (core.DirectiveError, github.GitHubError) as error:
+    except (core.DirectiveError, github.GitHubError, local.LocalError, OSError) as error:
         print(f"temp-rule: {error}", file=sys.stderr)
         return 2
 

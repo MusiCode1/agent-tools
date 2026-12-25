@@ -62,13 +62,16 @@ def read(store):
 
 
 def update(store, message, change):
-    """Commit what change(files) returns, on top of whatever is there. Returns whether it committed."""
+    """Commit what change(files) returns, on top of whatever is there."""
     headline, _, body = message.partition("\n\n")
-    for attempt in range(4):
+    failure = None
+    for _ in range(4):
         head, files = read(store)
         write, delete = change(files)
         if not write and not delete:
-            return False
+            return  # also after a commit whose answer was lost on the way
+        if failure and not isinstance(failure, BranchMoved):
+            break
         try:
             _graphql(COMMIT, {"input": {
                 "branch": {"repositoryNameWithOwner": store["github"], "branchName": store["branch"]},
@@ -82,7 +85,7 @@ def update(store, message, change):
                     "deletions": [{"path": f"{store['dir']}/{identifier}.md"} for identifier in delete],
                 },
             }})
-            return True
-        except BranchMoved:
-            if attempt == 3:
-                raise
+            return
+        except GitHubError as error:
+            failure = error
+    raise failure
