@@ -1,4 +1,4 @@
-import type { Chat, Contact, Doorbell, Listener, Menu, Message, registration, scheduledTasks } from "./core";
+import type { Chat, Contact, Doorbell, Extra, Listener, Message, registration, scheduledTasks } from "./core";
 
 export interface Chats {
   /** Finds exactly one chat, and returns its newest messages, oldest first. */
@@ -7,10 +7,14 @@ export interface Chats {
   contacts(query: string): Promise<Contact[]>;
   /** Sends as the user and returns the ref of the new message. */
   send(chat: Chat, text: string): Promise<string>;
-  /** Recent messages that offer something below their text, by ref. */
-  menus(chat: Chat, limit: number): Promise<Map<string, Menu>>;
+  /** The same for a file. `name` is what the other side sees, and only a document shows it. */
+  sendFile(chat: Chat, file: { path: string; name?: string | undefined; caption: string }): Promise<string>;
+  /** Recent messages that hold more than text, by ref. */
+  extras(chat: Chat, limit: number): Promise<Map<string, Extra>>;
   /** Picks a choice as the user and returns the ref of the reply it sends. */
   choose(chat: Chat, messageId: string, optionId: string): Promise<string>;
+  /** Saves the file of a message at `path`. */
+  download(chat: Chat, messageId: string, path: string): Promise<void>;
 }
 
 export interface Bell {
@@ -41,6 +45,8 @@ export interface Store {
   save(listener: Listener): void;
   /** Rereads the listener first, because the timed check and a read can run at the same time. */
   change(id: string, change: (listener: Listener) => Partial<Listener>): void;
+  /** The path for a file that is deleted together with the listener. */
+  place(id: string, name: string): string;
   remove(id: string): void;
 }
 
