@@ -39,7 +39,12 @@ function lineOf(source: Source, quote: string) {
   return wanted.length < 8 ? undefined : source.lines.find((l) => flat(l.text).includes(wanted));
 }
 /** The queries and counters of a case show how the search went, not what is true. The agent's words can. */
-const canContradict = (source: Source, quote: string) => source.kind !== "case" || Boolean(lineOf(source, quote)?.text.startsWith("agent "));
+function canContradict(source: Source, quote: string): boolean {
+  if (source.kind !== "case") return true;
+  const said = /^agent (?:before|after) the search: (?!\[(?:none|withheld)\]$)(.*)$/.exec(flat(lineOf(source, quote)?.text ?? ""))?.[1];
+  const words = flat(quote).replace(/^agent (?:before|after) the search: ?/, "");
+  return said !== undefined && words.length >= 8 && said.includes(words);
+}
 
 const tokens = (s: string) => new Set(s.toLowerCase().match(/[\p{L}\p{N}]{3,}/gu) ?? []);
 export function similar(a: string, b: string): number {

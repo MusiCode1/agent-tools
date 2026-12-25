@@ -15,9 +15,11 @@ const PRIVATE = /^(?:comms|diary)$/;
  * Whether a command can read personal sources. Judged on the parsed words, so line breaks, quotes and spaces do not
  * hide it. A word that is only known when the command runs counts when the same text names such a source.
  */
-export function readsPrivate(commands: Simple[], text: string): boolean {
+export function readsPrivate(commands: Simple[], text: string, depth = 0): boolean {
   const named = /(?<![\w-])(?:comms|diary|msg|chats|contacts)(?![\w-])/.test(text);
   return commands.some(({ argv }) => {
+    // A command for another shell, such as `ssh host "ask …"`, is one word here.
+    if (depth < 4 && argv.some((w) => /\bask\s/.test(w) && readsPrivate(parseShell(w), text, depth + 1))) return true;
     const at = argv.findIndex((w) => basename(w) === "ask");
     if (at < 0) return false;
     const rest = argv.slice(at + 1);
@@ -32,8 +34,11 @@ export function readsPrivate(commands: Simple[], text: string): boolean {
 export const searchesSessions = (flags: string[]) => flags.some((f) => /^--(?:sessions|troubleshoot)$/.test(f) || /^--src=.*sessions/.test(f))
   || !flags.some((f) => /^--(?:knowledge|howto|runbooks|facts|decisions|docs|code|history|src=)/.test(f));
 
+/** Whether a command runs `ask` in a way that `askCalls` does not follow, such as `xargs ask` or `ssh host "ask …"`. */
+export const hidesAsk = (commands: Simple[]) => commands.some(({ argv }) => argv.slice(1).some((w) => basename(w) === "ask" || /(?:^|[\s;&|(/])ask\s/.test(w)));
+
 /** Commands and tools that bring in the text of another session. */
-export const READS_SESSION = /\bask\b[^\n;|&]*\bsession\b|\bsq\s|\.codex\/(?:archived_)?sessions|\.claude\/projects|agent-sessions|thread_(?:read|search|wait)|read_thread|task_status|statev2|list_events/;
+export const READS_SESSION = /session_(?:state|read|get|messages|history|events|wait)|\.(?:codex|claude)\/?["'\s]|rollout-|\bask\b[^\n;|&]*\bsession\b|\bsq\s|\.codex\/(?:archived_)?sessions|\.claude\/projects|agent-sessions|thread_(?:read|search|wait)|read_thread|task_status|statev2|list_events/;
 
 export function askCalls(commands: Simple[]): { term: string; flags: string[]; dynamic: boolean; piped: boolean }[] {
   const calls = [];
@@ -68,6 +73,10 @@ const isEmpty = (sources: SourceResult[]) => {
   return documents.length > 0 && documents.every((s) => s.zero);
 };
 const SESSION_HIT = /^ {2}[^·]+ · ([^·]+) · [^·]+(?: · [^·]+)? {4}ask session /;
+
+/** Whether a tool result shows parts of old sessions, no matter which command printed it. */
+export const showsSessions = (text: string, results: Result[]) => /\bask session [\w-]/.test(text)
+  || results.some((r) => r.sources.some((s) => s.source === "sessions" && !s.zero));
 
 /** Tool output may wrap the text of a command in JSON. Returns every string that can hold `ask` output. */
 export function unwrap(text: string): string[] {

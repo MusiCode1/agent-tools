@@ -2,8 +2,8 @@
 import { createHash } from "node:crypto";
 import { clean } from "./clean";
 import type { Config } from "./config";
-import { askCalls, openedFiles, parseResults, parseShell, READS_SESSION, searchesSessions, type Problem, type Query } from "./ask";
-import { join } from "./shell";
+import { askCalls, openedFiles, parseResults, parseShell, hidesAsk, READS_SESSION, searchesSessions, showsSessions, type Problem, type Query } from "./ask";
+import { join, workdirs } from "./shell";
 import { readSession, type Client, type Event, type SessionFile } from "./sessions";
 
 export type Opened = { project: string; path: string; t: number };
@@ -38,7 +38,14 @@ export function locate(path: string, config: Config): { project: string; path: s
   return null;
 }
 
-type Open = { queries: Query[]; opened: Opened[]; elsewhere: number; before: string; after: string; last: number };
+/** Whether a file is one that the agent's words may be about: in a listed project, and not a page that is kept out. */
+function usableFile(path: string, config: Config, denied: RegExp[]): boolean {
+  const at = locate(path, config);
+  if (!at || denied.some((re) => re.test(path))) return false;
+  return at.project !== config.knowledge.repo.split("/").pop() || !config.knowledge.exclude.some((x) => at.path.startsWith(x));
+}
+
+type Open = { queries: Query[]; opened: Opened[]; elsewhere: number; before: string; beforeWithheld: boolean; after: string; last: number };
 
 /**
  * `boundary` is a fixed point in time. Nothing after it is read, so a session that is still running gives the
@@ -47,7 +54,6 @@ type Open = { queries: Query[]; opened: Opened[]; elsewhere: number; before: str
 export function extract(file: SessionFile, project: string, config: Config, boundary: number): { episodes: Episode[]; deferred: boolean } {
   const episodes: Episode[] = [];
   const denied = config.deny.map((d) => new RegExp(d.pattern, "iu"));
-  const names = new Set(config.projects.map((p) => p.name));
   let open: Open | null = null, lastText = "";
   // Once text of other sessions came in, the agent may repeat it at any later point. This is never switched off.
   let foreign = false;
@@ -55,10 +61,13 @@ export function extract(file: SessionFile, project: string, config: Config, boun
     if (!open) return;
     const e = open; open = null;
     if (e.queries.some((q) => !q.result && searchesSessions(q.flags))) foreign = true;
-    let withheld = foreign, before = "", after = "";
+    let withheld = false;
     // Clean before cutting: half a secret is no longer recognised as one.
-    if (denied.some((re) => re.test(e.before) || re.test(e.after))) withheld = true;
-    if (!withheld) try { before = clean(e.before).slice(-TEXT_CHARS); after = clean(e.after).slice(0, TEXT_CHARS); } catch { withheld = true; before = after = ""; }
+    const usable = (text: string, hidden: boolean) => {
+      try { if (!hidden && !denied.some((re) => re.test(text))) return clean(text); } catch { /* Withheld below. */ }
+      withheld = true; return "";
+    };
+    const before = usable(e.before, e.beforeWithheld).slice(-TEXT_CHARS), after = usable(e.after, foreign).slice(0, TEXT_CHARS);
     episodes.push({
       calls: [...new Set(e.queries.map((q) => q.toolId))], client: file.client, session: file.id, project,
       start: e.queries[0]!.t, end: e.last,
@@ -84,15 +93,18 @@ export function extract(file: SessionFile, project: string, config: Config, boun
       const commands = e.commands.flatMap(parseShell);
       if (READS_SESSION.test(e.name + "\n" + e.commands.join("\n") + "\n" + e.files.join("\n") + (e.commands.length ? "" : e.raw))) foreign = true;
       const calls = askCalls(commands);
+      const textWasForeign = foreign;
+      if (hidesAsk(commands)) foreign = true;
       for (const call of calls) {
         if (open && open.opened.length && !call.dynamic && !open.queries.some((q) => related(q.term, call.term))) close();
-        open ??= { queries: [], opened: [], elsewhere: 0, before: lastText, after: "", last: e.t };
+        open ??= { queries: [], opened: [], elsewhere: 0, before: lastText, beforeWithheld: textWasForeign, after: "", last: e.t };
         open.queries.push({ ...call, toolId: e.id, t: e.t });
         open.last = e.t; open.after = "";
       }
+      const files = [...e.files, ...openedFiles(commands, workdirs(e.raw, e.cwd)[0] ?? e.cwd)];
+      if (files.some((f) => !config.scratch.some((s) => f.startsWith(s + "/")) && !usableFile(f, config, denied))) foreign = true;
       if (open && open.opened.length < MAX_OPENED) {
-        const cwd = /\bworkdir\s*:\s*["'`]([^"'`$]+)["'`]/.exec(e.raw)?.[1] ?? e.cwd;
-        for (const path of [...e.files, ...openedFiles(commands, cwd)]) {
+        for (const path of files) {
           const at = locate(path, config);
           if (!at) open.elsewhere++;
           else if (!open.opened.some((o) => o.path === at.path && o.project === at.project)) open.opened.push({ ...at, t: e.t });
@@ -100,11 +112,14 @@ export function extract(file: SessionFile, project: string, config: Config, boun
       }
       return;
     }
-    if (e.kind !== "result" || !open || !e.text.includes("ctx=") && !e.text.includes('"term"')) return;
+    if (e.kind !== "result") return;
+    const results = e.text.includes("ctx=") || e.text.includes('"term"') ? parseResults(e.text) : [];
+    // The printed parts can come from a session that was refused, so a listed project does not make them usable.
+    if (showsSessions(e.text, results)) foreign = true;
+    if (results.some((r) => r.paths.some((p) => !usableFile(join(config.home, p), config, denied)))) foreign = true;
+    if (!open) return;
     const o: Open = open;
-    const results = parseResults(e.text);
     for (const r of results) {
-      if (r.sessionProjects.some((p) => !names.has(p))) foreign = true;
       r.paths = r.paths.flatMap((p) => { const at = locate(join(config.home, p), config); return at ? [`${at.project}/${at.path}`] : []; });
       const waiting = o.queries.filter((q) => !q.result);
       const q = waiting.find((q) => q.term === r.term) ?? waiting.find((q) => q.toolId === e.id && (q.dynamic || waiting.length === results.length));

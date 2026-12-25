@@ -26,6 +26,11 @@ function excerpt(body: string, terms: string[], denied: (s: string) => boolean):
   const near = new Set(bad.flatMap((i) => [i - 1, i, i + 1]));
   const wanted = new Set<number>();
   const front = lines[0] === "---" ? lines.indexOf("---", 1) : -1;
+  if (bad.some((i) => i <= front)) return []; // The document describes itself this way.
+  // A heading speaks for everything up to the next heading of its level. `#` in a code block is not a heading.
+  let fenced = false;
+  const level = lines.map((line) => { if (/^\s*(?:```|~~~)/.test(line)) fenced = !fenced; return fenced ? 0 : /^(#{1,6})\s/.exec(line)?.[1]!.length ?? 0; });
+  for (const i of bad) if (level[i]) for (let j = i + 1; j < lines.length && !(level[j] && level[j]! <= level[i]!); j++) near.add(j);
   lines.forEach((line, i) => {
     if (i <= front && /^(?:title|description|keywords|aliases|tags|kind|lifecycle|date|name)\s*:/.test(line)) wanted.add(i);
     if (i > front && /^#{1,3} /.test(line) && wanted.size < 20) wanted.add(i);
@@ -84,7 +89,7 @@ export function build(ranked: Omit<Case, "id">[], knowledge: Knowledge, commits:
         ]),
         ...e.opened.map((o) => `opened later: ${o.project}: ${showOpened(o.project, o.path)}`),
         ...(e.openedElsewhere ? [`opened later outside the listed projects: ${e.openedElsewhere}`] : []),
-        `agent before the search: ${e.before ? prose(e.before) : "[none]"}`,
+        `agent before the search: ${e.before ? prose(e.before) : e.textWithheld ? "[withheld]" : "[none]"}`,
         `agent after the search: ${e.after ? prose(e.after) : e.textWithheld ? "[withheld]" : "[none]"}`,
         `documents: ${shown.join(" · ") || "none"}`,
       ];

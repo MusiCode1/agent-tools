@@ -5,7 +5,8 @@
  */
 export type Simple = { argv: string[]; dynamic: boolean; pipedTo?: string };
 
-const KEYWORDS = new Set(["do", "then", "else", "elif", "if", "while", "until", "!", "{", "(", "time", "exec", "command", "nohup", "env"]);
+const KEYWORDS = new Set(["do", "then", "else", "elif", "if", "while", "until", "!", "{", "(", "time", "exec", "command", "nohup", "env", "sudo"]);
+const SHELL = /^(?:.*\/)?(?:ba|z|da)?sh$/;
 
 export function parseShell(source: string): Simple[] {
   const out: Simple[] = [];
@@ -19,6 +20,9 @@ export function parseShell(source: string): Simple[] {
     while (argv.length && (KEYWORDS.has(argv[0]!) || /^[A-Za-z_]\w*=/.test(argv[0]!))) argv.shift();
     if (argv[0] === "timeout") { argv.shift(); while (argv[0]?.startsWith("-")) argv.shift(); argv.shift(); }
     if (argv.length) {
+      // The text after `sh -c` and `eval` is a command too.
+      const body = argv[0] === "eval" ? argv.slice(1).join(" ") : SHELL.test(argv[0]!) ? argv[argv.findIndex((w) => /^-[a-z]*c$/.test(w)) + 1 || argv.length] : undefined;
+      if (body) nested.push(body);
       if (previous?.pipedTo === "") previous.pipedTo = argv[0]!;
       out.push({ argv, dynamic, ...(op === "|" ? { pipedTo: "" } : {}) });
     }
@@ -100,6 +104,7 @@ export function parseShell(source: string): Simple[] {
       i += m![0].length - 1; continue;
     }
     if (c === "&" && source[i + 1] === ">") continue;
+    if (c === "(" && word === null) { endCommand("("); continue; }
     if (c === ";" || c === "&" || c === "|" || c === ")") {
       const pipe = c === "|" && source[i + 1] !== "|";
       endCommand(pipe ? "|" : c);
@@ -152,13 +157,31 @@ export function join(dir: string, path: string): string {
   return "/" + parts.join("/");
 }
 
+/** Every `workdir` in the call of a Codex tool, also one that a variable with a literal value holds. */
+export function workdirs(source: string, cwd: string): string[] {
+  const out: string[] = [];
+  for (const m of source.matchAll(/\bworkdir\b["']?\s*(?:[:=]\s*(?:(["'`])([^"'`$]+)\1|([A-Za-z_]\w*)))?/g)) {
+    if (m[2]) { out.push(join(cwd, m[2])); continue; }
+    for (const v of source.matchAll(new RegExp(`\\b${m[3] ?? "workdir"}\\s*=\\s*(["'\`])([^"'\`$]+)\\1`, "g"))) out.push(join(cwd, v[2]!));
+  }
+  return [...new Set(out)];
+}
+
+/** The path that `git -C` names. After the subcommand, `-C` means something else. */
+function gitDirectory(argv: string[]): string | undefined {
+  for (let i = 1; argv[i]?.startsWith("-"); i++) {
+    if (argv[i] === "-C") return argv[i + 1];
+    if (argv[i] === "-c") i++;
+  }
+}
+
 /** Directories that `cd` and `git -C` name. One that depends on a variable is unknown and left out. */
 export function directories(commands: Simple[], cwd: string): string[] {
   const out: string[] = [];
   let dir = cwd;
   for (const { argv } of commands) {
-    const target = argv[0] === "cd" || argv[0] === "pushd" ? argv.slice(1).find((w) => !w.startsWith("-")) ?? "~" : argv[0] === "git" && argv[1] === "-C" ? argv[2] : undefined;
-    if (target === undefined || target.includes("$") || argv[1] === "-" || !dir && !/^[/~]/.test(target)) continue;
+    const target = argv[0] === "cd" || argv[0] === "pushd" ? argv.slice(1).find((w) => !w.startsWith("-")) ?? "~" : argv[0] === "git" ? gitDirectory(argv) : undefined;
+    if (target === undefined || target.includes("$") || argv[0] !== "git" && argv[1] === "-" || !dir && !/^[/~]/.test(target)) continue;
     const path = join(dir, target);
     out.push(path);
     if (argv[0] !== "git") dir = path;

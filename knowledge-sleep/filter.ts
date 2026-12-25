@@ -6,7 +6,7 @@ import { Database } from "bun:sqlite";
 import type { Config } from "./config";
 import { routeTo } from "./config";
 import { askCalls, parseShell, readsPrivate, resultSources } from "./ask";
-import { directories } from "./shell";
+import { directories, workdirs } from "./shell";
 import { readSession, type SessionFile } from "./sessions";
 
 /** Personal sources of `ask`. These hold on every instance, so they are not configurable. */
@@ -73,14 +73,14 @@ export class Filter {
         if (PRIVATE_SOURCE.some((re) => re.test(text))) reasons.add("private_source");
         if (OWN.test(text)) reasons.add("own_process");
         this.denied(e.name + "\n" + text).forEach((r) => reasons.add(r));
-        const workdir = e.name.startsWith("exec") ? /\bworkdir["']?\s*:\s*["'`](\/[^"'`$]+)["'`]/.exec(e.raw)?.[1] : undefined;
-        if (workdir) visited.add(workdir.replace(/(.)\/$/, "$1"));
+        const started = /^(?:exec|shell|local_shell|unified_exec)/.test(e.name) ? workdirs(e.raw, e.cwd) : [];
+        started.forEach((d) => visited.add(d));
         for (const c of e.commands) {
-          if (!/\bask\b|\bcd\b/.test(c)) continue;
+          if (!/\bask\b|\bcd\b|\bpushd\b|\bgit\b/.test(c)) continue;
           const commands = parseShell(c);
           if (readsPrivate(commands, text)) reasons.add("private_source");
           asks += askCalls(commands).length;
-          for (const d of directories(commands, workdir ?? e.cwd)) visited.add(d);
+          for (const d of directories(commands, started[0] ?? e.cwd)) visited.add(d);
         }
       } else if (e.kind === "result" && e.text.includes("ctx=") || e.kind === "result" && e.text.includes('"sources"')) {
         if (resultSources(e.text).some((s) => PRIVATE_RESULTS.has(s))) reasons.add("private_source");

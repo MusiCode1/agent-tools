@@ -18,7 +18,7 @@ export function collect(config: Config, state: State, boundary: number, firstDay
   for (const f of files) byId.set(f.id, [...(byId.get(f.id) ?? []), f]);
 
   // A changed rule must judge every session again.
-  const key = createHash("sha256").update(JSON.stringify([config.projects, config.scratch, config.deny, config.routing, "rules-2"])).digest("hex");
+  const key = createHash("sha256").update(JSON.stringify([config.projects, config.scratch, config.deny, config.routing, "rules-3"])).digest("hex");
   const cache = state.scans.key === key ? state.scans.files : {};
   const scans: Record<string, Scan> = {}, relatives: State["relatives"] = {};
   const scan = (f: SessionFile): Scan => {
@@ -42,13 +42,15 @@ export function collect(config: Config, state: State, boundary: number, firstDay
     const seen = new Set([start]);
     for (const id of seen) {
       const own = byId.get(id);
-      if (!own && !/^(?:t3|provider):/.test(id)) return false;
+      const near = [...links.get(id) ?? []];
+      // A T3 thread that leads to no session file cannot be judged.
+      if (id.startsWith("t3:") ? !near.some((n) => n.startsWith("provider:")) : id.startsWith("provider:") ? !near.some((n) => !/^(?:t3|provider):/.test(n)) : !own) return false;
       for (const f of own ?? []) {
         const s = scan(f);
         if (s.reasons.length) return false;
         for (const other of s.relatives) { link(id, other); seen.add(other); }
       }
-      for (const other of links.get(id) ?? []) seen.add(other);
+      for (const other of near) seen.add(other);
     }
     return true;
   };

@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { afterAll, describe, expect, test } from "bun:test";
 import { appendFileSync, existsSync, readFileSync, readdirSync, renameSync, rmSync, statSync, utimesSync } from "node:fs";
 import { basename, join } from "node:path";
@@ -9,7 +10,7 @@ import { score } from "./episodes";
 import { ask, HOUR, Machine, NOW, uuid, type Step } from "./fixture";
 import { night } from "./main";
 import { load } from "./state";
-import { jsStrings, parseShell } from "./shell";
+import { jsStrings, parseShell, workdirs } from "./shell";
 
 const machines: Machine[] = [];
 const machine = (change?: (raw: any) => void) => { const m = new Machine(change); machines.push(m); return m; };
@@ -113,7 +114,7 @@ for (const client of ["claude", "codex"] as const) describe(`${client} sessions`
 
   test("withholds agent text after results from another project", () => {
     const m = machine();
-    m.session({ client, id: uuid(1), steps: [{ text: "CANARY_A" }, { run: "ask widget", out: ask("widget", { projects: ["elsewhere"] }) }, { text: "CANARY_B" }] });
+    m.session({ client, id: uuid(1), steps: [{ text: "Written before." }, { run: "ask widget", out: ask("widget", { projects: ["elsewhere"] }) }, { text: "CANARY" }] });
     const { episodes } = gather(m);
     expect(episodes[0]!.textWithheld).toBe(true);
     expect(JSON.stringify(episodes)).not.toContain("CANARY");
@@ -223,6 +224,70 @@ describe("findings of the review", () => {
     const source = { id: "D1", kind: "document" as const, label: "a.md", lines: [{ n: 3, text: "the first line" }, { n: 90, text: "the last line" }] };
     expect(find(source, "90| the last line")).toBe("a.md:90");
     expect(find(source, "first line the last")).toBeNull();
+  });
+
+  test("text is withheld after any printed part of an old session or of a page that is kept out", () => {
+    const hits = ask("widget", { projects: ["app"] });
+    const sources: Step[] = [{ run: "ask widget", out: hits }, { run: "(ask --sessions widget)", out: hits }, { run: 'bash -c "ask widget"', out: hits }, { run: "ssh host ask widget", out: "x" },
+      { run: 'ssh host "ask widget"', out: "x" }, { run: "echo widget | xargs ask", out: "x" }, { run: "./script", out: hits }, { run: "./script", out: "  2030-01-01 10:00 · app · codex · user    ask session abc" },
+      { tool: "mcp__drive_coding__session_state", input: {} }, { run: "find ~/.codex -name '*.jsonl'" }, { run: "ls ~/.claude" },
+      { run: "ask --docs widget", out: ask("widget", { paths: ["wiki/people/someone.md"] }) }, { run: "ask --docs widget", out: ask("widget", { paths: ["Projects/elsewhere/a.md"] }) }, { read: "/srv/elsewhere/a.md" }];
+    for (const client of ["claude", "codex"] as const) for (const source of sources) {
+      const m = machine();
+      m.session({ client, id: uuid(1), steps: [source, { text: "CANARY" }, { wait: HOUR }, search, { text: "CANARY" }] });
+      const { episodes } = gather(m);
+      expect(episodes.length).toBeGreaterThan(0);
+      expect([source, JSON.stringify(episodes).includes("CANARY")]).toEqual([source, false]);
+    }
+  });
+
+  test("text from before the old sessions were printed is kept", () => {
+    const m = machine();
+    m.session({ client: "codex", id: uuid(1), steps: [{ text: "Looking." }, { run: "ask widget", out: ask("widget", { projects: ["app"] }) }, { text: "CANARY" }] });
+    expect(gather(m).episodes[0]).toMatchObject({ before: "Looking.", after: "", textWithheld: true });
+  });
+
+  test("a directory that is not listed is found in every form", () => {
+    for (const client of ["claude", "codex"] as const) for (const run of ["git -C /srv/other log", "git -c a=b -C /srv/other log", "(cd /srv/other && ls)", "bash -lc 'cd /srv/other && ls'", "eval 'cd /srv/other'"]) {
+      const m = machine();
+      m.session({ client, id: uuid(1), steps: [search, { run }] });
+      expect([run, gather(m).counts.rejected]).toEqual([run, { unlisted_directory: 1 }]);
+    }
+    const at = "/home/a";
+    expect(workdirs('exec({cmd: "a", workdir: "/x"}); exec({cmd: "b", workdir: "/y/"})', at)).toEqual(["/x", "/y"]);
+    expect(workdirs('const d = "/x"; exec({cmd: "a", workdir: d})', at)).toEqual(["/x"]);
+    expect(workdirs("const workdir = '/x'; exec({cmd: 'a', workdir})", at)).toEqual(["/x"]);
+    expect(workdirs('{"cmd":"a","workdir":"sub"}', at)).toEqual(["/home/a/sub"]);
+  });
+
+  test("a personal subcommand inside another shell", () => {
+    for (const run of ["bash -c 'ask \\\n msg abc'", "ssh host 'ask \\\n msg abc'"]) {
+      const m = machine();
+      m.session({ client: "claude", id: uuid(1), steps: [search, { run }] });
+      expect([run, gather(m).counts.rejected]).toEqual([run, { private_source: 1 }]);
+    }
+  });
+
+  test("a T3 child that leads to no session refuses its parent", () => {
+    const m = machine();
+    m.session({ client: "codex", id: uuid(1), steps: [search] });
+    m.session({ client: "codex", id: uuid(2), steps: [search] });
+    m.link(uuid(1), uuid(2));
+    expect(gather(m).counts.accepted).toBe(2);
+    const db = new Database(join(m.home, "t3.sqlite"));
+    db.query("INSERT INTO orchestration_v2_projection_subagents VALUES (?,?)").run("p-" + uuid(1), "c-unknown"); db.close();
+    expect(gather(m).counts).toMatchObject({ accepted: 0, rejectedByRelative: 2 });
+  });
+
+  test("a section under a denied heading is left out, and a document with a denied front matter", () => {
+    const m = machine();
+    m.page("wiki/tools/widget.md", "# Widget\n\nThe widget is fine.\n\n## About diary-place\n\ntext\n\nCANARY widget\n\n```\n# comment\n```\n\nCANARY widget\n\n### More\n\nCANARY widget\n\n## Next\n\nAnother widget here.\n");
+    m.page("wiki/tools/gear.md", "---\ntitle: diary-place\n---\n# Gear\n\nCANARY widget\n");
+    m.commit("second"); m.git("fetch", "-q", "origin");
+    m.session({ client: "codex", id: uuid(1), steps: [{ run: "ask widget", out: ask("widget") }, ...["widget.md", "gear.md"].map((f) => ({ read: join(m.repo, "wiki/tools", f) }))] });
+    expect(run(m).status).toBe("complete");
+    for (const kept of ["The widget is fine.", "Another widget here."]) expect(seen(m)).toContain(kept);
+    expect(seen(m)).not.toContain("CANARY");
   });
 
   test("names of session files are not kept", () => {
@@ -340,6 +405,7 @@ describe("analysis", () => {
     ["no_case_evidence", { evidence: [{ source: "D1", quote: "The widget listens on port 1111.", shows: "x" }] }],
     ["stale_without_contradiction", { evidence: [{ source: "C1", quote: "query 1: widget port", shows: "x" }] }],
     ["stale_without_contradiction", { evidence: [{ source: "C1", quote: "query 1: widget port", shows: "x" }, { source: "D1", quote: "The widget listens on port 1111.", shows: "x" }] }],
+    ["stale_without_contradiction", { evidence: [{ source: "C1", quote: "agent before the search: [none]", shows: "x" }, { source: "D1", quote: "The widget listens on port 1111.", shows: "x" }] }],
     ["private_content", { change: "write to someone@example.test" }],
   ];
   test("drops proposals that cannot be proved, by reason", () => {
