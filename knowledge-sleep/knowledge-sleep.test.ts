@@ -102,16 +102,39 @@ for (const client of ["claude", "codex"] as const) describe(`${client} sessions`
     expect(Object.keys(counts.rejected)).toContain(reason);
   });
 
-  test("refuses the whole family of a private session, also through a middle one", () => {
+  test("a private relative does not refuse a clean session, but the agent's text is withheld", () => {
     const m = machine();
-    m.session({ client, id: uuid(1), steps: [search] });
+    m.session({ client, id: uuid(1), steps: [{ text: "CANARY" }, search] });
     m.session({ client, id: uuid(2), steps: [{ text: "x" }], start: NOW - 90 * 24 * HOUR });
     m.session({ client: "codex", id: uuid(3), steps: [{ run: "ls /diary-place" }], start: NOW - 90 * 24 * HOUR });
     m.link(uuid(2), uuid(1));
-    const before = gather(m);
-    expect(before.counts.accepted).toBe(1);
-    m.link(uuid(3), uuid(2));
-    expect(gather(m).counts).toMatchObject({ accepted: 0, rejectedByRelative: 1 });
+    expect(gather(m).counts).toMatchObject({ accepted: 1, searches: { clean: 1 } });
+    m.thread("other", [uuid(3)]); m.t3(["orchestration_v2_projection_subagents", "p-" + uuid(2), "other"]);
+    const { counts, episodes } = gather(m);
+    expect(counts).toMatchObject({ accepted: 1, searches: { related: 1 } });
+    expect(JSON.stringify(episodes)).not.toContain("CANARY");
+  });
+
+  const before: [string, Step][] = [["a private path", { run: "ls /mnt/diary-place" }], ["a directory that is not listed", { run: "cd /srv/other" }], ["a private tool", { tool: "mcp__mail_read", input: {} }],
+    ["private results", { run: "./script", out: ask("x", { sources: "comms" }) }], ["words of the user", { user: "look in diary-place" }], ["a notice in the user's name", { user: "<task-notification>diary-place</task-notification>" }]];
+  test("only what ended before the first private event is taken, also on later nights", () => {
+    for (const [name, event] of before) {
+      const m = machine(), late: Step = { run: "ask 'CANARY late'", out: ask("CANARY late") };
+      m.session({ client, id: uuid(1), steps: [search, { user: "next" }, late, ...("user" in event && !event.user.startsWith("<") ? [{ user: "x" }] : []), event, { user: "next" }, late] });
+      const first = gather(m), terms = first.episodes.map((e) => e.queries[0]!.term);
+      if (name !== "words of the user") expect([name, terms]).toEqual([name, ["widget port"]]);
+      else expect(terms).toEqual(["widget port", "CANARY late"]); // The message before it had closed the second one.
+      expect(first.counts).toMatchObject({ partly: 1, accepted: 0 });
+      m.session({ client, id: uuid(1), steps: [search, { user: "next" }, late, event, { user: "next" }, late, { wait: 20 * HOUR }, late] });
+      const later = gather(m, first.next, NOW + 24 * HOUR).episodes.flatMap((e) => e.queries.map((q) => q.term));
+      expect([name, later]).toEqual([name, name === "words of the user" ? ["widget port", "CANARY late"] : ["widget port"]]); // The fixture gives every call a new id.
+    }
+  });
+
+  test("a start that is not listed leaves nothing, and neither does an event without a time", () => {
+    const m = machine();
+    m.session({ client, id: uuid(1), cwd: join(m.home, "Projects/other"), steps: [search, { user: "next" }, search] });
+    expect(gather(m).counts).toMatchObject({ partly: 0, accepted: 0, rejected: { unlisted_directory: 1 } });
   });
 
   test("withholds agent text after results from another project", () => {
@@ -135,22 +158,94 @@ for (const client of ["claude", "codex"] as const) describe(`${client} sessions`
 });
 
 describe("findings of the review", () => {
-  test("a private child that did not change still refuses its parent the next night", () => {
+  test("a private child leaves its parent usable, and a private parent does not leave its fork usable", () => {
     for (const client of ["claude", "codex"] as const) {
       const m = machine();
-      m.session({ client, id: uuid(1), steps: [{ text: "CANARY" }, search] });
-      m.session(client === "claude" ? { client, id: "agent-x", dir: `-app/${uuid(1)}/subagents`, steps: [{ run: "ls /diary-place" }] } : { client, id: uuid(2), parent: uuid(1), steps: [{ run: "ls /diary-place" }] });
-      const first = gather(m);
-      expect(first.counts).toMatchObject({ accepted: 0, rejectedByRelative: 1 });
-      m.session({ client, id: uuid(1), steps: [{ text: "CANARY" }, search, { wait: 20 * HOUR }, search] });
-      expect(gather(m, first.next, NOW + 24 * HOUR).counts).toMatchObject({ files: 1, accepted: 0, rejectedByRelative: 1 });
+      const child = client === "claude" ? { client, id: "agent-x", dir: `-app/${uuid(1)}/subagents` } : { client, id: uuid(2), parent: uuid(1) };
+      m.session({ client, id: uuid(1), steps: [{ text: "x" }, search] });
+      m.session({ ...child, steps: [{ run: "ls /diary-place" }] });
+      expect(gather(m).counts).toMatchObject({ accepted: 1, searches: { related: 1 } });
+      const n = machine();
+      n.session({ client, id: uuid(1), steps: [{ text: "x" }, { run: "ls /diary-place" }] });
+      n.session({ ...child, steps: [search] });
+      expect(gather(n).counts).toMatchObject({ accepted: 0, partly: 0, rejectedByOrigin: { inherited: 1 } });
     }
   });
 
-  test("a relative without a file refuses the session", () => {
+  test("a session is refused when anything above it started elsewhere, is unknown, or is about a private subject", () => {
+    const other = (m: Machine) => m.session({ client: "codex", id: uuid(2), cwd: join(m.home, "Projects/other"), steps: [{ text: "x" }] });
+    const good = (m: Machine) => m.session({ client: "codex", id: uuid(2), steps: [{ text: "x" }] });
+    const child = { lineage: { parentThreadId: "p", relationshipToParent: "subagent" } };
+    const cases: [string, string | null, (m: Machine) => void][] = [
+      ["good parent", null, (m) => { good(m); m.thread("p", [uuid(2)]); m.thread("c", [uuid(1)], { payload: child }); }],
+      ["parent elsewhere", "private_origin", (m) => { other(m); m.thread("p", [uuid(2)]); m.thread("c", [uuid(1)], { payload: child }); }],
+      ["project of the parent elsewhere", "private_origin", (m) => { good(m); m.thread("p", [uuid(2)], { project: "other" }); m.thread("c", [uuid(1)], { payload: child }); }],
+      ["parent of a client that is not read", null, (m) => { m.thread("p", [uuid(8)]); m.thread("c", [uuid(1)], { payload: child }); }],
+      ["parent that is gone", "private_origin", (m) => { m.thread("c", [uuid(1)], { payload: child }); }],
+      ["grandparent elsewhere", "private_origin", (m) => { good(m); m.thread("g", [uuid(9)], { project: "other" }); m.thread("p", [uuid(2)], { payload: { lineage: { parentThreadId: "g", relationshipToParent: "subagent" } } }); m.thread("c", [uuid(1)], { payload: child }); }],
+      ["opened by an unknown agent", "private_origin", (m) => m.thread("c", [uuid(1)], { payload: { createdBy: "agent" } })],
+      ["opened by an agent elsewhere", "private_origin", (m) => { other(m); m.thread("p", [uuid(2)]); m.thread("c", [uuid(1)], { payload: { createdBy: "agent" } }); m.t3(["orchestration_v2_projection_messages", "c", "user", "2030", JSON.stringify({ senderThreadId: "p" })]); }],
+      ["opened by the user", null, (m) => m.thread("c", [uuid(1)], { payload: { createdBy: "user" } })],
+      ["private title", "denied_thread", (m) => m.thread("c", [uuid(1)], { payload: { title: "about diary-place" } })],
+      ["private title above", "denied_thread", (m) => { good(m); m.thread("p", [uuid(2)], { payload: { title: "about diary-place" } }); m.thread("c", [uuid(1)], { payload: child }); }],
+      ["fork of a thread that was rejected", "inherited", (m) => { m.session({ client: "codex", id: uuid(2), steps: [{ run: "ls /diary-place" }] }); m.thread("p", [uuid(2)]); m.thread("c", [uuid(1)], { payload: { lineage: { parentThreadId: "p", relationshipToParent: "fork" } } }); }],
+      ["fork of a session that is gone", "inherited", (m) => { m.thread("p", [uuid(8)]); m.thread("c", [uuid(1)], { payload: { lineage: { parentThreadId: "p", relationshipToParent: "fork" } } }); }],
+      ["took over a thread from a rejected session", "inherited", (m) => { m.session({ client: "claude", id: uuid(2), steps: [{ run: "ls /diary-place" }] }); m.thread("c", [uuid(2), uuid(1)]); }],
+      ["a rejected session took over later", null, (m) => { m.session({ client: "claude", id: uuid(2), steps: [{ run: "ls /diary-place" }] }); m.thread("c", [uuid(1), uuid(2)]); }],
+    ];
+    for (const [name, reason, prepare] of cases) {
+      const m = machine();
+      m.session({ client: "codex", id: uuid(1), steps: [search] }); prepare(m);
+      const { counts } = gather(m);
+      expect([name, counts.rejectedByOrigin, counts.accepted]).toEqual([name, reason ? { [reason]: 1 } : {}, reason ? 0 : 1]);
+    }
+  });
+
+  test("in a doubtful family a term that needs any correction drops the episode", () => {
+    for (const [term, kept] of [["widget port", true], ["mail a.b@example.test", false], ["call 050-123-4567", false]] as const) {
+      const m = machine();
+      m.session({ client: "codex", id: uuid(1), steps: [{ run: `ask '${term}'`, out: ask(term) }] });
+      m.session({ client: "codex", id: uuid(2), steps: [{ run: "ls /diary-place" }] });
+      expect(gather(m).counts).toMatchObject({ episodes: 1 });
+      m.link(uuid(2), uuid(1));
+      expect([term, gather(m).counts]).toMatchObject([term, { episodes: kept ? 1 : 0, rejectedTerms: kept ? 0 : 1 }]);
+    }
+    const m = machine(); // The printed term is known only from the output.
+    m.session({ client: "codex", id: uuid(1), steps: [{ run: 'ask "$T"', out: ask("diary-place") }] });
+    m.session({ client: "codex", id: uuid(2), steps: [{ run: "ls /diary-place" }] }); m.link(uuid(2), uuid(1));
+    expect(gather(m).counts).toMatchObject({ episodes: 0, rejectedTerms: 1 });
+  });
+
+  test("a message that was sent while the agent worked is judged", () => {
+    const m = machine(), path = m.session({ client: "claude", id: uuid(1), steps: [search, { user: "next" }, search] });
+    const lines = readFileSync(path, "utf8").trim().split("\n");
+    lines.splice(4, 0, JSON.stringify({ type: "attachment", timestamp: new Date(NOW - 5 * HOUR + 3500).toISOString(), attachment: { type: "queued_command", commandMode: "prompt", prompt: "see diary-place" } }));
+    m.file("claude/projects/-app/" + basename(path), lines.join("\n") + "\n"); utimesSync(path, (NOW - HOUR) / 1000, (NOW - HOUR) / 1000);
+    expect(gather(m).counts).toMatchObject({ partly: 1, episodes: 1 });
+  });
+
+  test("standing instructions do not count as words of the user", () => {
+    const m = machine();
+    m.session({ client: "codex", id: uuid(1), steps: [{ user: "# AGENTS.md instructions\ndiary-place" }, { user: "<environment_context>diary-place</environment_context>" }, search] });
+    expect(gather(m).counts.accepted).toBe(1);
+  });
+
+  test("a worktree belongs to its repository only when Git says so", () => {
+    const m = machine(), tree = join(m.home, "elsewhere/any-name"), fake = join(m.home, "elsewhere/kb");
+    m.git("worktree", "add", "-q", tree, "-b", "side");
+    m.file("elsewhere/kb/.git", readFileSync(join(tree, ".git"), "utf8")); // Points to a real worktree of the repository, from another place.
+    m.session({ client: "codex", id: uuid(1), cwd: join(tree, "wiki"), steps: [{ run: "ask widget", out: ask("widget") }, { read: join(tree, "wiki/tools/widget.md") }] });
+    m.session({ client: "codex", id: uuid(2), cwd: fake, steps: [search] });
+    m.session({ client: "codex", id: uuid(3), cwd: join(m.home, "elsewhere"), steps: [search] });
+    const { counts, episodes } = gather(m);
+    expect(counts).toMatchObject({ accepted: 1, rejected: { unlisted_directory: 2 } });
+    expect(episodes[0]).toMatchObject({ project: "kb", opened: [{ project: "kb", path: "wiki/tools/widget.md" }] });
+  });
+
+  test("a parent without a file refuses the session", () => {
     const m = machine();
     m.session({ client: "codex", id: uuid(1), parent: uuid(9), steps: [search] });
-    expect(gather(m).counts).toMatchObject({ accepted: 0, rejectedByRelative: 1 });
+    expect(gather(m).counts).toMatchObject({ accepted: 0, rejectedByOrigin: { private_origin: 1 } });
   });
 
   test("output of another command is not taken for a result", () => {
@@ -181,17 +276,19 @@ describe("findings of the review", () => {
     const path = m.session({ client: "codex", id: uuid(1), steps: [search] });
     appendFileSync(path, JSON.stringify({ timestamp: new Date(NOW - HOUR).toISOString(), type: "response_item", payload: { type: "function_call", namespace: "mcp__mail", name: "_find", call_id: "z", arguments: "{}" } }) + "\n");
     utimesSync(path, (NOW - HOUR) / 1000, (NOW - HOUR) / 1000);
-    expect(gather(m).counts.rejected).toEqual({ "deny:messages": 1 });
+    expect(gather(m).counts).toMatchObject({ partly: 1, accepted: 0, episodes: 1 }); // The search was over hours before.
   });
 
-  test("a waiting case is dropped when its session became private, and counted when it expired", () => {
+  test("a waiting case stays when its session became private later, is dropped when the session was refused whole, and counted when it expired", () => {
     const m = machine();
     const empty: Step = { run: "ask widget", out: ask("widget") };
-    m.session({ client: "codex", id: uuid(1), steps: [empty] });
+    const path = m.session({ client: "codex", id: uuid(1), steps: [empty] });
     m.client({ used: 90 });
     run(m);
-    m.session({ client: "codex", id: uuid(1), steps: [empty, { wait: 20 * HOUR }, { run: "ls /diary-place" }] });
-    expect(run(m, { now: NOW + 24 * HOUR })).toMatchObject({ carried: 0, withdrawnCases: 1, selected: 0 });
+    appendFileSync(path, JSON.stringify({ timestamp: new Date(NOW + 15 * HOUR).toISOString(), type: "response_item", payload: { type: "function_call", name: "x", call_id: "z", arguments: "diary-place" } }) + "\n");
+    expect(run(m, { now: NOW + 24 * HOUR })).toMatchObject({ carried: 1, withdrawnCases: 0, selected: 1 });
+    m.thread("c", [uuid(1)], { payload: { createdBy: "agent" } });
+    expect(run(m, { now: NOW + 48 * HOUR })).toMatchObject({ carried: 0, withdrawnCases: 1, selected: 0 });
     const n = machine();
     n.session({ client: "codex", id: uuid(1), steps: [empty] });
     n.client({ used: 90 });
@@ -293,15 +390,14 @@ describe("findings of the review", () => {
     }
   });
 
-  test("a T3 child that leads to no session refuses its parent", () => {
+  test("a T3 child that leads to no session makes its family doubtful", () => {
     const m = machine();
     m.session({ client: "codex", id: uuid(1), steps: [search] });
     m.session({ client: "codex", id: uuid(2), steps: [search] });
     m.link(uuid(1), uuid(2));
-    expect(gather(m).counts.accepted).toBe(2);
-    const db = new Database(join(m.home, "t3.sqlite"));
-    db.query("INSERT INTO orchestration_v2_projection_subagents VALUES (?,?)").run("p-" + uuid(1), "c-unknown"); db.close();
-    expect(gather(m).counts).toMatchObject({ accepted: 0, rejectedByRelative: 2 });
+    expect(gather(m).counts).toMatchObject({ accepted: 2, searches: { clean: 2 } });
+    m.t3(["orchestration_v2_projection_subagents", "p-" + uuid(1), "c-unknown"]);
+    expect(gather(m).counts).toMatchObject({ accepted: 2, searches: { related: 2 } });
   });
 
   test("a section under a denied heading is left out, and a document with a denied front matter", () => {
@@ -480,7 +576,7 @@ describe("privacy", () => {
     const p = Bun.spawnSync([process.execPath, join(import.meta.dir, "main.ts"), `--config=${m.configPath}`], { stdout: "pipe", stderr: "pipe", env: { ...process.env, HOME: m.home } });
     const printed = p.stdout.toString() + p.stderr.toString();
     expect(p.exitCode).toBe(0);
-    expect(JSON.parse(p.stdout.toString())).toMatchObject({ status: "complete", selected: 2, collected: { accepted: 2, rejectedByRelative: 1 } });
+    expect(JSON.parse(p.stdout.toString())).toMatchObject({ status: "complete", selected: 3, collected: { accepted: 3 } });
     const everything = [seen(m), printed, readFileSync(join(m.home, "seen/calls"), "utf8"), ...files(join(m.home, "state")).map((f) => f + readFileSync(f, "utf8"))];
     expect(everything[0]).toContain("widget port");
     for (const text of everything) {
