@@ -72,6 +72,7 @@ describe("the timed check", () => {
     ["the doorbell is still trying", false, { doorbell: ring({}) }],
     ["it rang and the thread is working", false, { doorbell: { ...ring({ delivered: true })!, rang_at: NOW - 600 } }],
     ["it rang long ago and nobody read", true, { doorbell: { ...ring({ delivered: true })!, rang_at: NOW - 2 * HOUR } }],
+    ["it rang, but only for messages that were read since", true, { doorbell: { seq: 2, rang_at: NOW - 600, ring: null } }],
     ["this check already woke the thread", false, { listener: listener({ since: NOW - HOUR, wakes: 1, wokenAt: NOW - 1800 }) }],
     ["that wake came to nothing", true, { listener: listener({ since: NOW - HOUR, wakes: 1, wokenAt: NOW - HOUR }) }],
     ["so did two more, and the pauses grow", false, { listener: listener({ since: NOW - HOUR, wakes: 3, wokenAt: NOW - 3 * HOUR }) }],
@@ -171,6 +172,19 @@ test("what the agent sends does not come back to it, also when the user's own me
   expect(w.state.sent).toEqual(["on my way"]);
 });
 
+test("a message that nobody reads wakes the thread less and less often", async () => {
+  const w = world(), wakes = [];
+  await w.add();
+  w.state.chat.push(message("a"));
+  for (let minutes = 15; minutes <= 12 * 60; minutes += 15) {
+    w.state.now = NOW + minutes * 60;
+    if (await w.check()) wakes.push(minutes);
+  }
+  expect(wakes).toEqual([15, 75, 195, 435]);
+  await w.read();
+  expect(w.only()).toMatchObject({ wakes: 0, wokenAt: null });
+});
+
 test("reading that keeps failing wakes the thread once", async () => {
   const w = world();
   await w.add();
@@ -178,6 +192,7 @@ test("reading that keeps failing wakes the thread once", async () => {
   const wakes = [];
   for (let i = 0; i < 6; i++) wakes.push(await w.check());
   expect(wakes).toEqual([false, false, false, true, false, false]);
+  expect(w.only()).toMatchObject({ failures: 6, checkedAt: NOW });
   w.state.down.clear();
   await w.check();
   expect(w.only().failures).toBe(0);
