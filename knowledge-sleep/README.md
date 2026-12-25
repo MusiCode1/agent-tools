@@ -97,6 +97,7 @@ bun test
 
 התקנת הטיימר: קישור שני הקבצים שב־`systemd/` אל `~/.config/systemd/user/`, ואז `systemctl --user daemon-reload` ו־
 `systemctl --user enable --now knowledge-sleep.timer`. כיבוי: `systemctl --user disable --now knowledge-sleep.timer`.
+הוא מוחק גם את הקישור, ולכן בהפעלה מחדש נותנים ל־`enable --now` את הנתיב המלא של קובץ הטיימר.
 
 ## מה לא מזוהה
 
