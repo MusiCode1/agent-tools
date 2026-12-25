@@ -1,5 +1,5 @@
-import { describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, statSync } from "node:fs";
+import { afterAll, describe, expect, test } from "bun:test";
+import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as commands from "./commands";
@@ -10,6 +10,10 @@ import type { Ports, Thread } from "./ports";
 const NOW = 1_800_000_000, HOUR = 3600;
 const CHAT = { id: "120000000000000001@g.us", name: "Book club", channel: "wa", account: "personal" };
 const DANA = { id: "15555550101@s.whatsapp.net", name: "Dana" };
+
+const SCRATCH = mkdtempSync(join(tmpdir(), "chat-listen-"));
+const folder = () => mkdtempSync(join(SCRATCH, "store-"));
+afterAll(() => rmSync(SCRATCH, { recursive: true }));
 
 const message = (ref: string, ts = NOW, fields: Partial<Message> = {}): Message => ({ ref, ts, sender: "Dana", fromMe: false, text: `text of ${ref}`, ...fields });
 const listener = (fields: Partial<Listener> = {}): Listener => ({
@@ -50,7 +54,7 @@ function world() {
       save: async (_thread, task) => { up("t3"); state.tasks.set(task.id, task); return task.schedule.type === "webhook" ? `/api/hooks/${task.id}/token` : undefined; },
       remove: async (id) => { up("t3"); state.tasks.delete(id); },
     },
-    store: fileStore(mkdtempSync(join(tmpdir(), "chat-listen-"))),
+    store: fileStore(folder()),
     now: () => state.now, time: (ts) => `@${ts - NOW}`, random: (bytes) => String(++ids).padStart(bytes * 2, "0"), checkCommand: (id) => `check ${id}`,
   };
   const add = (fields: Partial<commands.AddInput> = {}) => commands.add(ports, {
@@ -298,7 +302,7 @@ test("a removal that failed halfway can run again", async () => {
 });
 
 test("saved listeners are private, and an id cannot leave the folder", () => {
-  const dir = join(mkdtempSync(join(tmpdir(), "chat-listen-")), "state"), store = fileStore(dir);
+  const dir = join(folder(), "state"), store = fileStore(dir);
   store.save(listener());
   expect([statSync(dir).mode & 0o777, statSync(join(dir, "abc123.json")).mode & 0o777]).toEqual([0o700, 0o600]);
   expect(store.get("../state/abc123")).toBeUndefined();
