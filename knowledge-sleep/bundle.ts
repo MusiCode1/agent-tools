@@ -17,32 +17,49 @@ export function render(source: Source): string {
   return `[${source.id}] ${source.label}\n` + source.lines.map((l) => (l.n === null ? "" : `${l.n}| `) + l.text).join("\n");
 }
 
-function excerpt(body: string, terms: string[], denied: (s: string) => boolean): { n: number; text: string }[] {
-  if (body.includes("PRIVATE KEY-----")) return []; // Its lines are not recognisable one by one.
-  const lines = body.split("\n");
+/** Which lines of a page may be shown, or null when the page is left out whole. */
+function permitted(lines: string[], denied: (s: string) => boolean): { hidden: Set<number>; front: number } | null {
+  if (lines.some((l) => l.includes("PRIVATE KEY-----"))) return null; // Its lines are not recognisable one by one.
   const bad = lines.flatMap((line, i) => denied(line) ? [i] : []);
   // One mention is a mention. Several mean that this is what the document is about.
-  if (bad.length >= DENIED_LINES) return [];
-  const near = new Set(bad.flatMap((i) => [i - 1, i, i + 1]));
-  const wanted = new Set<number>();
+  if (bad.length >= DENIED_LINES) return null;
+  const hidden = new Set(bad.flatMap((i) => [i - 1, i, i + 1]));
   const front = lines[0] === "---" ? lines.indexOf("---", 1) : -1;
-  if (bad.some((i) => i <= front)) return []; // The document describes itself this way.
+  if (bad.some((i) => i <= front)) return null; // The document describes itself this way.
   // A heading speaks for everything up to the next heading of its level. `#` in a code block is not a heading.
   let fenced = false;
   const level = lines.map((line) => { if (/^\s*(?:```|~~~)/.test(line)) fenced = !fenced; return fenced ? 0 : /^(#{1,6})\s/.exec(line)?.[1]!.length ?? 0; });
-  for (const i of bad) if (level[i]) for (let j = i + 1; j < lines.length && !(level[j] && level[j]! <= level[i]!); j++) near.add(j);
+  for (const i of bad) if (level[i]) for (let j = i + 1; j < lines.length && !(level[j] && level[j]! <= level[i]!); j++) hidden.add(j);
+  return { hidden, front };
+}
+
+const FRONT = /^(?:title|description|keywords|aliases|tags|kind|lifecycle|date|name)\s*:/;
+const shown = (line: string, max = LINE_CHARS) => clean(line).slice(0, max);
+
+/** A whole page without the lines that may not be shown. Null when nothing of it may be. */
+export function shownLines(body: string, denied: (s: string) => boolean): { n: number; text: string }[] | null {
+  const lines = body.split("\n"), p = permitted(lines, denied);
+  if (!p) return null;
+  try { return lines.flatMap((line, i) => line.trim() && !p.hidden.has(i) && (i > p.front || FRONT.test(line)) ? [{ n: i + 1, text: shown(line, 3000) }] : []); }
+  catch { return null; } // A line that cannot be cleaned.
+}
+
+function excerpt(body: string, terms: string[], denied: (s: string) => boolean): { n: number; text: string }[] {
+  const lines = body.split("\n"), p = permitted(lines, denied);
+  if (!p) return [];
+  const wanted = new Set<number>();
   lines.forEach((line, i) => {
-    if (i <= front && /^(?:title|description|keywords|aliases|tags|kind|lifecycle|date|name)\s*:/.test(line)) wanted.add(i);
-    if (i > front && /^#{1,3} /.test(line) && wanted.size < 20) wanted.add(i);
+    if (i <= p.front && FRONT.test(line)) wanted.add(i);
+    if (i > p.front && /^#{1,3} /.test(line) && wanted.size < 20) wanted.add(i);
   });
   const tokens = [...new Set(terms.join(" ").toLowerCase().match(/[\p{L}\p{N}_.-]{3,}/gu) ?? [])];
-  const weight = lines.map((line, i) => ({ i, hits: i > front ? tokens.filter((t) => line.toLowerCase().includes(t)).length : 0 }))
+  const weight = lines.map((line, i) => ({ i, hits: i > p.front ? tokens.filter((t) => line.toLowerCase().includes(t)).length : 0 }))
     .filter((w) => w.hits).sort((a, b) => b.hits - a.hits || a.i - b.i);
   for (const { i } of weight) {
     if (wanted.size >= DOCUMENT_LINES) break;
     for (const j of [i - 1, i, i + 1]) if (lines[j]?.trim()) wanted.add(j);
   }
-  return [...wanted].sort((a, b) => a - b).filter((i) => !near.has(i)).slice(0, DOCUMENT_LINES + 2).map((i) => ({ n: i + 1, text: clean(lines[i]!).slice(0, LINE_CHARS) }));
+  return [...wanted].sort((a, b) => a - b).filter((i) => !p.hidden.has(i)).slice(0, DOCUMENT_LINES + 2).map((i) => ({ n: i + 1, text: shown(lines[i]!) }));
 }
 
 export function build(ranked: Omit<Case, "id">[], knowledge: Knowledge, commits: ReturnType<Knowledge["commits"]>, config: Config): Bundle {
@@ -68,16 +85,16 @@ export function build(ranked: Omit<Case, "id">[], knowledge: Knowledge, commits:
       const terms = e.queries.map((q) => q.term);
       const opened = e.opened.filter((o) => o.project === inRepo).map((o) => o.path);
       const listed = [...e.queries[0]!.paths.slice(0, 3), ...e.queries.at(-1)!.paths.slice(0, 2)].map(relative);
-      const shown: string[] = [];
+      const included: string[] = [];
       for (const path of [...new Set([...opened.slice(0, 4), ...listed])]) {
-        if (!visible(path) || shown.length >= 6) continue;
+        if (!visible(path) || included.length >= 6) continue;
         const known = documents.get(path);
-        if (known) { shown.push(`${known.id}=${path}`); continue; }
+        if (known) { included.push(`${known.id}=${path}`); continue; }
         const body = knowledge.read(path);
         if (body === null) continue;
         const doc: Source = { id: `D${documents.size + added.length + 1}`, kind: "document", label: path, lines: excerpt(body, terms, denied) };
         if (!doc.lines.length) continue;
-        added.push([path, doc]); shown.push(`${doc.id}=${path}`);
+        added.push([path, doc]); included.push(`${doc.id}=${path}`);
       }
       const text = [
         `client: ${e.client} · project: ${e.project} · signals: ${candidate.signals.join(", ") || "none"}`,
@@ -91,7 +108,7 @@ export function build(ranked: Omit<Case, "id">[], knowledge: Knowledge, commits:
         ...(e.openedElsewhere ? [`opened later outside the listed projects: ${e.openedElsewhere}`] : []),
         `agent before the search: ${e.before ? prose(e.before) : e.textWithheld ? "[withheld]" : "[none]"}`,
         `agent after the search: ${e.after ? prose(e.after) : e.textWithheld ? "[withheld]" : "[none]"}`,
-        `documents: ${shown.join(" · ") || "none"}`,
+        `documents: ${included.join(" · ") || "none"}`,
       ];
       own = { id, kind: "case", label: "search episode", lines: text.map((t) => ({ n: null, text: t.slice(0, 900) })) };
     } catch { rejected++; continue; }

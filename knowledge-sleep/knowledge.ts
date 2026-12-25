@@ -43,6 +43,24 @@ export class Knowledge {
     if (!r.ok || r.stdout.length > 2_000_000 || r.stdout.includes(0)) return null;
     return r.stdout.toString("utf8");
   }
+  /** All pages that may be shown, read in one call. */
+  pages(): { path: string; blob: string; body: string }[] {
+    const list = this.git(["ls-tree", "-r", this.revision]).stdout.toString().split("\n").flatMap((line) => {
+      const m = /^100\d+ blob (\w+)\t(.+)$/.exec(line);
+      return m && this.allowed(m[2]!) ? [{ blob: m[1]!, path: m[2]! }] : [];
+    });
+    const out = this.git(["cat-file", "--batch"], list.map((p) => p.blob).join("\n") + "\n").stdout;
+    const pages = [];
+    let at = 0;
+    for (const p of list) {
+      const end = out.indexOf(10, at), [hash, , size] = out.subarray(at, end).toString().split(" ");
+      if (hash !== p.blob) throw new Error("git cat-file failed");
+      const body = out.subarray(end + 1, end + 1 + Number(size));
+      at = end + 2 + Number(size);
+      if (!body.includes(0)) pages.push({ ...p, body: body.toString("utf8") });
+    }
+    return pages;
+  }
   commits(since: number, until: number): { hash: string; subject: string; paths: string[] }[] {
     const r = this.git(["log", `--since=${new Date(since).toISOString()}`, `--until=${new Date(until).toISOString()}`, "--no-merges",
       "--format=%x01%h%x02%s", "--name-only", this.revision, "--", ...this.config.commits]);

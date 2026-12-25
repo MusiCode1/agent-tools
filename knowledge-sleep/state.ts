@@ -3,6 +3,7 @@ import { chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readF
 import { dirname, join } from "node:path";
 import type { Previous } from "./validate";
 import type { ScanCache } from "./filter";
+import type { Coverage } from "./pages";
 
 export type State = {
   version: 1;
@@ -19,6 +20,8 @@ export type State = {
   proposals: (Previous & { run: string })[];
   /** What each session file was judged to be. The keys are hashes, so names of rejected projects are not kept. */
   scans: { key: string; files: ScanCache };
+  /** Pairs of page versions that were compared. Missing in a state from before the page check. */
+  pages?: Coverage;
   relatives: Record<string, { size: number; mtimeMs: number; ids: string[] }>;
 };
 

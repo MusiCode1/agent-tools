@@ -13,4 +13,5 @@ CPUWeight=20
 MemoryMax=1500M
 MemorySwapMax=512M
 TasksMax=128
-TimeoutStartSec=30min
+# Two analyses, each with its own limit in the configuration.
+TimeoutStartSec=40min

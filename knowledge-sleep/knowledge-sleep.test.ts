@@ -9,6 +9,8 @@ import { collect } from "./collect";
 import { score } from "./episodes";
 import { ask, HOUR, Machine, NOW, uuid, type Step } from "./fixture";
 import { night } from "./main";
+import { choose, covers, current, readPages } from "./pages";
+import { Knowledge } from "./knowledge";
 import { load } from "./state";
 import { jsStrings, parseShell, workdirs } from "./shell";
 
@@ -440,7 +442,7 @@ describe("analysis", () => {
 
   test("shows at most the configured number", () => {
     const m = machine((raw) => { raw.limits.proposals = 1; }); one(m);
-    m.client({ answer: { verdicts: [], proposals: [proposal({ confidence: "low" }), proposal({ target: "wiki/tools/gear.md", category: "hard_to_find" })] } });
+    m.client({ answer: { verdicts: [], proposals: [proposal({ confidence: "low" }), proposal({ target: "wiki/tools/gear.md", category: "hard_to_find", evidence: proposal().evidence.filter((e) => e.source !== "D1") })] } });
     expect(run(m)).toMatchObject({ shown: 1, rejectedProposals: { over_limit: 1 } });
     expect(load(join(m.home, "state")).proposals[0]!.target).toBe("wiki/tools/gear.md");
   });
@@ -499,5 +501,110 @@ describe("privacy", () => {
     for (const f of files(join(m.home, "state"))) expect(statSync(f).mode & 0o777).toBe(0o600);
     for (const d of ["state", "state/raw", "state/reports", `state/raw/${summary.run}`]) expect(statSync(join(m.home, d)).mode & 0o777).toBe(0o700);
     for (const f of files(join(m.home, "state/reports"))) expect(readFileSync(f, "utf8")).not.toContain("CANARY");
+  });
+});
+
+describe("the page check", () => {
+  const limits = { proposals: 5, inputChars: 50_000, pageChars: 5000, timeoutSeconds: 20, changedDays: 14 };
+  const pagesSeen = (m: Machine) => existsSync(join(m.home, "seen/pages")) ? readFileSync(join(m.home, "seen/pages"), "utf8") : "";
+  const wiki = (more: (raw: any) => void = () => {}) => {
+    const m = machine((raw) => { raw.pages = { ...limits }; more(raw); });
+    m.page("wiki/tools/widget.md", "---\ntitle: Widget\n---\n# Widget\n\nThe widget listens on port 1111. See [[Old gear]].\n\nSECRETLINE diary-place holds more.\n");
+    m.page("wiki/tools/gear.md", "# Gear\n\nThe gear moved the widget to port 2222. See [the widget](widget.md) and [someone](../people/someone.md).\n");
+    m.page("wiki/tools/old.md", "---\ntitle: Old gear\nlifecycle: history\n---\n# Old gear\n\nRemoved in 2029.\n");
+    m.page("wiki/tools/lonely.md", "# Lonely\n\nNo links.\n");
+    m.page("wiki/people/someone.md", "# Someone\n\nCANARY_PERSON [[Widget]]\n");
+    m.commit("second"); m.git("fetch", "-q", "origin");
+    return m;
+  };
+  const proposal = (change = {}) => ({ cases: ["G1"], category: "contradiction", target: "wiki/tools/widget.md", problem: "הפורט שונה", change: "לכתוב 2222",
+    evidence: [{ source: "D1", quote: "The widget listens on port 1111.", shows: "a" }, { source: "D3", quote: "The gear moved the widget to port 2222.", shows: "b" }], could_refute: "ג", confidence: "high", ...change });
+  const ids = (m: Machine) => Object.fromEntries([...readFileSync(files(join(m.home, "state/raw")).find((f) => f.endsWith("pages-input.txt"))!, "utf8").matchAll(/^\[(D\d+)\] (.+)$/gm)].map((x) => [x[2]!, x[1]!]));
+  /** The proposal with the ids that this night gave to the pages. */
+  const real = (m: Machine, change = {}) => { run(m, { analysis: false, only: "pages" }); const id = ids(m); const p = proposal(); p.evidence[0]!.source = id["wiki/tools/widget.md"]!; p.evidence[1]!.source = id["wiki/tools/gear.md"]!; return { ...p, ...change }; };
+
+  test("links are found by name and by path, and a forbidden page is not one of them", () => {
+    const m = wiki(), pages = readPages(new Knowledge(m.config.knowledge, false));
+    expect([...pages.keys()].sort()).toEqual(["gear", "lonely", "old", "widget"].map((n) => `wiki/tools/${n}.md`));
+    expect([...pages.get("wiki/tools/widget.md")!.links]).toEqual(["wiki/tools/old.md"]);
+    expect([...pages.get("wiki/tools/gear.md")!.links]).toEqual(["wiki/tools/widget.md"]);
+    expect(pages.get("wiki/tools/old.md")!.history).toBe(true);
+  });
+
+  test("the choice is fixed, advances, and returns to a page only when it or its neighbour changed", () => {
+    const m = wiki(), read = () => readPages(new Knowledge(m.config.knowledge, false)), pages = read();
+    const all = [...choose(pages, ["wiki/tools/gear.md"], {})];
+    expect(all).toEqual([...choose(read(), ["wiki/tools/gear.md"], {})]);
+    expect(all).toEqual([{ queue: "changed", paths: ["wiki/tools/gear.md", "wiki/tools/widget.md"] }, { queue: "history", paths: ["wiki/tools/widget.md", "wiki/tools/old.md"] }]);
+    const covered = covers(all.map((g, i) => ({ id: `G${i}`, ...g })), pages, "r");
+    expect([...choose(pages, ["wiki/tools/gear.md"], covered)]).toEqual([]);
+    m.page("wiki/tools/gear.md", "# Gear\n\nNow port 3333. See [the widget](widget.md).\n"); m.commit("third"); m.git("fetch", "-q", "origin");
+    const later = read(), kept = current(covered, later);
+    expect(Object.keys(kept.covered)).toHaveLength(1);
+    expect([...choose(later, [], kept.covered)].map((g) => g.paths.toSorted())).toEqual([["wiki/tools/gear.md", "wiki/tools/widget.md"]]);
+  });
+
+  test("a night shows a proposal with both sides, remembers it, and does not compare the same versions again", () => {
+    const m = wiki(), p = real(m);
+    m.client({ pages: { verdicts: [{ case: "G1", verdict: "contradiction", reason: "r" }, { case: "G2", verdict: "no_problem", reason: "r" }], proposals: [p] } });
+    const s = run(m);
+    expect(s.pages).toMatchObject({ status: "complete", groups: 2, shown: 1, unjudged: 0, coveredBefore: 0, coveredAfter: 2, links: 2, sessionSaved: false });
+    expect(pagesSeen(m)).toContain("6| The widget listens on port 1111.");
+    expect(pagesSeen(m)).not.toMatch(/CANARY|diary-place|SECRETLINE/);
+    const report = readFileSync(files(join(m.home, "state/reports")).filter((f) => f.endsWith(".md")).at(-1)!, "utf8");
+    expect(report).toContain("wiki/tools/widget.md:6"); expect(report).toContain("wiki/tools/gear.md:3");
+    expect(run(m, { now: NOW + 24 * HOUR }).pages).toMatchObject({ status: "analysis_skipped", reason: "no_groups", coveredBefore: 2 });
+  });
+
+  test("a group without a verdict and a night without analysis are compared again", () => {
+    const m = wiki();
+    m.client({ used: 90 });
+    expect(run(m).pages).toMatchObject({ status: "analysis_skipped", reason: "low_quota", coveredAfter: 0 });
+    m.client({ pages: { verdicts: [{ case: "G1", verdict: "no_problem", reason: "r" }], proposals: [] } });
+    expect(run(m, { now: NOW + 24 * HOUR }).pages).toMatchObject({ groups: 2, unjudged: 1, coveredAfter: 1 });
+    expect(run(m, { now: NOW + 48 * HOUR }).pages).toMatchObject({ groups: 1, coveredBefore: 1 });
+  });
+
+  test("one part fails without the other", () => {
+    const search = (m: Machine) => m.session({ client: "codex", id: uuid(1), steps: [{ run: "ask widget", out: ask("widget") }] });
+    const m = wiki(); search(m); m.client({ pagesExit: 3 });
+    expect(run(m)).toMatchObject({ status: "complete", pages: { status: "analysis_failed", coveredAfter: 0 } });
+    const n = wiki(); search(n); n.client({ exit: 3 });
+    // The fake client exits for both, so only the reading of the sessions is broken here.
+    rmSync(join(n.home, "t3.sqlite")); n.client({});
+    expect(run(n)).toMatchObject({ status: "failed", pages: { status: "complete" } });
+    expect(load(join(n.home, "state"))).toMatchObject({ cursor: null, pending: [] });
+    const o = wiki(); search(o); o.client({ pages: "CANARY_ANSWER" });
+    expect(run(o)).toMatchObject({ status: "complete", pages: { status: "failed", reason: "validate:Error" } });
+    expect(load(join(o.home, "state")).cursor).toBe(NOW);
+  });
+
+  test("drops page proposals that cannot be proved, by reason", () => {
+    const one = (m: Machine, i: number) => real(m).evidence[i]!;
+    const bad: [string, (m: Machine) => object][] = [
+      ["one_sided", (m) => ({ evidence: [one(m, 0)] })], ["one_sided", (m) => ({ evidence: [one(m, 1)] })],
+      ["schema", () => ({ category: "stale_knowledge" })], ["target_path", () => ({ target: "wiki/tools/lonely.md" })], ["target_path", () => ({ target: "wiki/people/someone.md" })],
+      ["unknown_case", () => ({ cases: ["G7"] })], ["quote_not_found", (m) => ({ evidence: [one(m, 0), { ...one(m, 1), quote: "The gear moved nothing." }] })],
+    ];
+    for (const [reason, change] of bad) {
+      const m = wiki(); m.client({ pages: { verdicts: [], proposals: [real(m, change(m))] } });
+      expect([reason, run(m).pages!.rejectedProposals]).toEqual([reason, { [reason]: 1 }]);
+    }
+  });
+
+  test("the same finding from both parts is shown once", () => {
+    const m = wiki();
+    m.session({ client: "codex", id: uuid(1), steps: [{ run: "ask 'widget port'", out: ask("widget port", { paths: ["wiki/tools/gear.md"], warning: "sessions לא זמין" }) }, { read: join(m.repo, "wiki/tools/widget.md") }] });
+    const p = real(m);
+    m.client({ pages: { verdicts: [], proposals: [{ ...p, problem: "ניסוח אחר לגמרי", change: "משהו אחר" }] }, answer: { verdicts: [], proposals: [{ ...p, cases: ["C1"], category: "stale_knowledge",
+      evidence: [{ source: "C1", quote: "query 1: widget port", shows: "a" }, { source: "D1", quote: "The widget listens on port 1111.", shows: "a" }, { source: "D2", quote: "The gear moved the widget to port 2222.", shows: "b" }] }] } });
+    expect(run(m)).toMatchObject({ shown: 1, pages: { shown: 0, rejectedProposals: { duplicate: 1 } } });
+  });
+
+  test("a state from before the page check is read, and a long page is cut and counted", () => {
+    const m = wiki((raw) => { raw.pages.pageChars = 60; });
+    m.file("state/state.json", JSON.stringify({ ...fresh, cursor: NOW - HOUR }));
+    expect(run(m).pages).toMatchObject({ status: "complete", cut: 3 });
+    expect(pagesSeen(m)).toContain("[the rest of this page is not shown]");
   });
 });

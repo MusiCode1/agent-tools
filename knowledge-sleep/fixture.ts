@@ -75,9 +75,10 @@ export class Machine {
   }
 
   /** The fake client keeps its input in `seen/`, so a test can look for what must not be there. */
-  client(o: { used?: number; usage?: string; account?: object; answer?: unknown; exit?: number; save?: boolean; sleep?: number }) {
+  client(o: { used?: number; usage?: string; account?: object; answer?: unknown; exit?: number; save?: boolean; sleep?: number; pages?: unknown; pagesExit?: number }) {
     const usage = o.usage ?? `Current session: 3% used · resets\nCurrent week (all models): ${o.used ?? 10}% used · resets`;
     this.file("answer.json", JSON.stringify(o.answer ?? { verdicts: [], proposals: [] }));
+    this.file("pages-answer.json", JSON.stringify(o.pages ?? { verdicts: [], proposals: [] }));
     const path = this.file("bin/claude", `#!${process.execPath}
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 const args = process.argv.slice(2), home = ${JSON.stringify(this.home)};
@@ -85,11 +86,13 @@ appendFileSync(home + "/seen/calls", JSON.stringify({ args, env: Object.keys(pro
 if (args[0] === "auth") console.log(${JSON.stringify(JSON.stringify(o.account ?? { email: "agent@example.test", authMethod: "claude.ai", apiProvider: "firstParty", subscriptionType: "max" }))});
 else if (args[1] === "/usage") console.log(JSON.stringify({ result: ${JSON.stringify(usage)} }));
 else {
-  appendFileSync(home + "/seen/input", readFileSync(0, "utf8"));
+  const pages = args[args.indexOf("--system-prompt") + 1].startsWith("You compare pages");
+  appendFileSync(home + (pages ? "/seen/pages" : "/seen/input"), readFileSync(0, "utf8"));
+  if (pages && ${o.pagesExit ?? 0}) process.exit(${o.pagesExit ?? 0});
   if (${Boolean(o.save)}) { mkdirSync(home + "/claude/projects/x"); writeFileSync(home + "/claude/projects/x/session-7.jsonl", ""); }
   if (${o.sleep ?? 0}) await Bun.sleep(${o.sleep ?? 0});
   if (${o.exit ?? 0}) { console.error("CANARY_STDERR"); process.exit(${o.exit ?? 0}); }
-  console.log(JSON.stringify({ type: "result", subtype: "success", is_error: false, session_id: "session-7", modelUsage: { "model-x": {} }, usage: { input_tokens: 5, output_tokens: 7 }, structured_output: JSON.parse(readFileSync(home + "/answer.json", "utf8")) }));
+  console.log(JSON.stringify({ type: "result", subtype: "success", is_error: false, session_id: "session-7", modelUsage: { "model-x": {} }, usage: { input_tokens: 5, output_tokens: 7 }, structured_output: JSON.parse(readFileSync(home + (pages ? "/pages-answer.json" : "/answer.json"), "utf8")) }));
 }
 `);
     chmodSync(path, 0o755);

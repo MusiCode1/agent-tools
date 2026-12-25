@@ -27,6 +27,8 @@ export type Config = {
   };
   claude: { bin: string; account: string; model: string; effort: string; minFreePercent: number; timeoutSeconds: number };
   limits: { cases: number; proposals: number; inputChars: number; rawDays: number };
+  /** The check of the pages themselves, with its own budget. Without it the check is off. */
+  pages?: { proposals: number; inputChars: number; pageChars: number; timeoutSeconds: number; changedDays: number };
 };
 
 const expand = (p: string) => p.replace(/^~(?=\/|$)/, process.env.HOME ?? homedir());
@@ -37,6 +39,9 @@ export function loadConfig(path: string): Config {
     if (c[key] === undefined) throw new Error(`config: missing ${key}`);
   }
   if (c.t3Database === undefined) throw new Error("config: missing t3Database");
+  if (c.pages) for (const key of ["proposals", "inputChars", "pageChars", "timeoutSeconds", "changedDays"] as const) {
+    if (!(c.pages[key] > 0)) throw new Error(`config: missing pages.${key}`);
+  }
   c.home ??= expand("~");
   c.stateDir = expand(c.stateDir);
   c.sessions = { claude: expand(c.sessions.claude), codex: c.sessions.codex.map(expand) };
