@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# One run at a time. A second one leaves with status 75 and changes nothing.
+set -euo pipefail
+here=$(dirname "$(readlink -f "$0")")
+exec flock --no-fork -n -E 75 "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/knowledge-sleep.lock" bun "$here/main.ts" "$@"

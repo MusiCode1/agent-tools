@@ -1,0 +1,9 @@
+[Unit]
+Description=Nightly review of agents' knowledge searches
+
+[Timer]
+OnCalendar=*-*-* 01:30
+Persistent=true
+
+[Install]
+WantedBy=timers.target

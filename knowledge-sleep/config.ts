@@ -1,0 +1,65 @@
+/** Instance settings. Paths, projects and private markers belong to the instance, not to this repository. */
+import { readFileSync, realpathSync } from "node:fs";
+import { homedir } from "node:os";
+
+export type Config = {
+  /** Where private output is kept. Outside Git and outside every search index. */
+  stateDir: string;
+  sessions: { claude: string; codex: string[] };
+  /** T3 Code state database, for parent and child threads. `null` when the machine has none. */
+  t3Database: string | null;
+  /** The session exporter's routing. Only its technical repository is accepted. */
+  routing: { config: string; repo: string };
+  /** Allow list. A session is read only when its working directory is inside one of these. */
+  projects: { name: string; paths: string[] }[];
+  /** Working directories that are fine to visit during a session, such as scratch directories. */
+  scratch: string[];
+  /** Regular expressions. A match in a working directory, a tool input or a tool name rejects the session. */
+  deny: { name: string; pattern: string }[];
+  knowledge: {
+    repo: string; ref: string;
+    /** Path prefixes whose text may be shown to the model, and exceptions to them. */
+    include: string[]; exclude: string[];
+    /** Directories whose commits are reported. */
+    commits: string[];
+  };
+  claude: { bin: string; account: string; model: string; effort: string; minFreePercent: number; timeoutSeconds: number };
+  limits: { cases: number; proposals: number; inputChars: number; rawDays: number };
+};
+
+const expand = (p: string) => p.replace(/^~(?=\/|$)/, process.env.HOME ?? homedir());
+
+export function loadConfig(path: string): Config {
+  const c = JSON.parse(readFileSync(path, "utf8")) as Config;
+  for (const key of ["stateDir", "sessions", "routing", "projects", "scratch", "deny", "knowledge", "claude", "limits"] as const) {
+    if (c[key] === undefined) throw new Error(`config: missing ${key}`);
+  }
+  if (c.t3Database === undefined) throw new Error("config: missing t3Database");
+  c.stateDir = expand(c.stateDir);
+  c.sessions = { claude: expand(c.sessions.claude), codex: c.sessions.codex.map(expand) };
+  c.t3Database &&= expand(c.t3Database);
+  c.routing.config = expand(c.routing.config);
+  const home = expand("~");
+  c.projects = c.projects.map((p) => ({ name: p.name, paths: p.paths.map(expand) }));
+  for (const p of c.projects) for (const path of p.paths) {
+    if (path === "/" || home === path || home.startsWith(path + "/")) throw new Error(`config: ${path} is not a project`);
+  }
+  c.scratch = c.scratch.map(expand);
+  c.knowledge.repo = expand(c.knowledge.repo);
+  c.claude.bin = expand(c.claude.bin);
+  c.deny.forEach((d) => new RegExp(d.pattern));
+  return c;
+}
+
+type Route = { match?: string; match_source?: string; repo: string | null };
+const glob = (g: string) => new RegExp("^" + g.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*") + "$");
+
+/** Same decision as `routeOf` in agent-sessions-export/export.ts, for a known working directory. */
+export function routeTo(path: string): (cwd: string) => string | null {
+  const cfg = JSON.parse(readFileSync(path, "utf8")) as { default: string; routes?: Route[]; resolve_symlinks?: boolean };
+  return (cwd) => {
+    if (cfg.resolve_symlinks) try { cwd = realpathSync(cwd); } catch { /* The directory may be gone. */ }
+    for (const r of cfg.routes ?? []) if (r.match && (glob(r.match).test(cwd) || glob(r.match + "/*").test(cwd))) return r.repo;
+    return cfg.default;
+  };
+}

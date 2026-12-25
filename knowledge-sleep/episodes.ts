@@ -1,0 +1,154 @@
+/** Turns the events of one accepted session into search episodes. */
+import { createHash } from "node:crypto";
+import { clean } from "./clean";
+import type { Config } from "./config";
+import { askCalls, openedFiles, parseResults, parseShell, type Problem, type Query } from "./ask";
+import { readSession, type Client, type Event, type SessionFile } from "./sessions";
+
+export type Opened = { project: string; path: string; t: number };
+export type Episode = {
+  /** Ids of the `ask` tool calls. A forked session copies them, so they identify an episode across files. */
+  calls: string[];
+  client: Client; session: string; project: string;
+  start: number; end: number;
+  queries: { term: string; flags: string[]; problems: Problem[]; sources: Record<string, number>; paths: string[]; observed: boolean; piped: boolean }[];
+  opened: Opened[]; openedElsewhere: number;
+  before: string; after: string; textWithheld: boolean;
+};
+
+/** An episode ends when the user speaks, after this long without a search, or when the subject changes. */
+export const QUIET_MS = 30 * 60_000;
+const GAP_MS = 15 * 60_000;
+const MAX_OPENED = 15;
+const TEXT_CHARS = 500;
+
+const words = (term: string) => new Set(term.toLowerCase().match(/[\p{L}\p{N}]{3,}/gu) ?? []);
+const related = (a: string, b: string) => { const other = words(b); return [...words(a)].some((w) => other.has(w)); };
+
+/** Position of a file inside its project, with worktree directories removed. */
+export function locate(path: string, config: Config): { project: string; path: string } | null {
+  for (const p of config.projects) for (const root of p.paths) {
+    if (!path.startsWith(root + "/")) continue;
+    let rel = path.slice(root.length + 1);
+    if (root.includes("/worktrees/")) rel = rel.replace(/^[^/]+\/?/, "");
+    rel = rel.replace(/^(?:.*\/)?\.worktrees\/[^/]+\//, "");
+    if (rel) return { project: p.name, path: rel };
+  }
+  return null;
+}
+
+type Open = { queries: Query[]; opened: Opened[]; elsewhere: number; before: string; after: string; private: boolean; last: number };
+
+/**
+ * `boundary` is a fixed point in time. Nothing after it is read, so a session that is still running gives the
+ * same episodes tonight and tomorrow. `deferred` tells that an episode was still open at the boundary.
+ */
+export function extract(file: SessionFile, project: string, config: Config, boundary: number): { episodes: Episode[]; deferred: boolean } {
+  const episodes: Episode[] = [];
+  const denied = config.deny.map((d) => new RegExp(d.pattern, "iu"));
+  const names = new Set(config.projects.map((p) => p.name));
+  let open: Open | null = null, lastText = "", privateSeen = false;
+  const close = () => {
+    if (!open) return;
+    const e = open; open = null;
+    let withheld = e.private || privateSeen, before = "", after = "";
+    // Clean before cutting: half a secret is no longer recognised as one.
+    if (denied.some((re) => re.test(e.before) || re.test(e.after))) withheld = true;
+    if (!withheld) try { before = clean(e.before).slice(-TEXT_CHARS); after = clean(e.after).slice(0, TEXT_CHARS); } catch { withheld = true; before = after = ""; }
+    episodes.push({
+      calls: [...new Set(e.queries.map((q) => q.toolId))], client: file.client, session: file.id, project,
+      start: e.queries[0]!.t, end: e.last,
+      queries: e.queries.map((q) => ({
+        term: q.result?.term ?? q.term, flags: q.flags, piped: q.piped, observed: Boolean(q.result),
+        problems: q.result?.problems ?? [], paths: q.result?.paths ?? [],
+        sources: Object.fromEntries((q.result?.sources ?? []).map((s) => [s.source, s.hits])),
+      })),
+      opened: e.opened, openedElsewhere: e.elsewhere,
+      before, after, textWithheld: withheld,
+    });
+  };
+  const visit = (e: Event) => {
+    if (!(e.t < boundary)) return;
+    if (open && e.t - open.last > GAP_MS && e.kind !== "result") close();
+    if (e.kind === "user") { close(); lastText = ""; return; }
+    if (e.kind === "text") {
+      lastText = e.text;
+      if (open && !open.after && open.queries.some((q) => q.result)) open.after = e.text;
+      return;
+    }
+    if (e.kind === "tool") {
+      const commands = e.commands.flatMap(parseShell);
+      // Reading another session can bring in text from any project.
+      if (commands.some((c) => c.argv[0] === "ask" && c.argv.includes("session"))) privateSeen = true;
+      const calls = askCalls(commands);
+      for (const call of calls) {
+        if (open && open.opened.length && !call.dynamic && !open.queries.some((q) => related(q.term, call.term))) close();
+        open ??= { queries: [], opened: [], elsewhere: 0, before: lastText, after: "", private: false, last: e.t };
+        open.queries.push({ ...call, toolId: e.id, t: e.t });
+        open.last = e.t; open.after = "";
+      }
+      if (open && open.opened.length < MAX_OPENED) {
+        const cwd = /\bworkdir\s*:\s*["'`]([^"'`$]+)["'`]/.exec(e.raw)?.[1] ?? e.cwd;
+        for (const path of [...e.files, ...openedFiles(commands, cwd)]) {
+          const at = locate(path, config);
+          if (!at) open.elsewhere++;
+          else if (!open.opened.some((o) => o.path === at.path && o.project === at.project)) open.opened.push({ ...at, t: e.t });
+        }
+      }
+      return;
+    }
+    if (e.kind !== "result" || !open || !e.text.includes("ctx=") && !e.text.includes('"term"')) return;
+    const o: Open = open;
+    const results = parseResults(e.text);
+    for (const r of results) {
+      if (r.sessionProjects.some((p) => !names.has(p))) o.private = true;
+      const waiting = o.queries.filter((q) => !q.result);
+      const q = waiting.find((q) => q.term === r.term) ?? waiting.find((q) => q.toolId === e.id && (q.dynamic || waiting.length === results.length));
+      if (!q) continue;
+      q.result = r;
+      if (e.truncated && !r.problems.includes("truncated")) r.problems.push("truncated");
+    }
+  };
+  readSession(file, visit);
+  const last = (open as Open | null)?.last;
+  const deferred = last !== undefined && last + QUIET_MS >= boundary;
+  if (!deferred) close();
+  return { episodes: episodes.filter((e) => e.queries.length), deferred };
+}
+
+/** Removes secrets and contact details before anything is stored. Throws when that is not possible. */
+export const cleanEpisode = (e: Episode): Episode => ({
+  ...e,
+  queries: e.queries.map((q) => ({ ...q, term: clean(q.term), flags: q.flags.map(clean), paths: q.paths.map(clean) })),
+});
+
+export const fingerprint = (call: string) => createHash("sha256").update(call).digest("hex").slice(0, 24);
+
+/**
+ * Deterministic order of interest. Every signal is something that was observed, and "the last file opened" is only
+ * a candidate for the answer. The weights are listed in the README.
+ */
+export function score(e: Episode): { score: number; signals: string[] } {
+  const signals: string[] = [];
+  let total = 0;
+  const add = (points: number, name: string) => { total += points; signals.push(name); };
+  const has = (p: Problem) => e.queries.some((q) => q.problems.includes(p));
+  if (has("zero")) add(3, "zero_results");
+  if (has("error")) add(3, "error");
+  if (has("truncated")) add(1, "truncated");
+  if (e.queries.length > 1) add(2 * Math.min(e.queries.length - 1, 4), "reformulated");
+  const files = e.opened.map((o) => o.path);
+  const listed = (paths: string[]) => (file: string) => paths.some((p) => p === file || p.endsWith("/" + file));
+  if (files.length && e.queries[0]!.observed) {
+    if (!files.some(listed(e.queries.flatMap((q) => q.paths)))) add(3, "opened_file_never_listed");
+    else if (!files.some(listed(e.queries[0]!.paths))) add(2, "opened_file_missing_from_first_list");
+    else if (total && !files.some(listed(e.queries[0]!.paths.slice(0, 3)))) add(1, "opened_file_ranked_low");
+  }
+  if (!files.length && !e.openedElsewhere && e.queries.some((q) => q.observed && q.paths.length)) add(1, "nothing_opened");
+  return { score: total, signals };
+}
+
+export function rank(episodes: Episode[]) {
+  return episodes.map((episode) => ({ episode, ...score(episode) }))
+    .sort((a, b) => b.score - a.score || a.episode.start - b.episode.start || (a.episode.calls[0]! < b.episode.calls[0]! ? -1 : 1));
+}

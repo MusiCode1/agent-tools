@@ -1,0 +1,16 @@
+[Unit]
+Description=Nightly review of agents' knowledge searches (proposals only)
+Documentation=file:%h/Projects/agent-tools/knowledge-sleep/README.md
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.bun/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/Projects/agent-tools/knowledge-sleep/knowledge-sleep --config=%h/.config/knowledge-sleep/config.json --scheduled
+UMask=0077
+Nice=15
+IOSchedulingClass=idle
+CPUWeight=20
+MemoryMax=1500M
+MemorySwapMax=512M
+TasksMax=128
+TimeoutStartSec=30min

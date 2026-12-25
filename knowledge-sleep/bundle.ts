@@ -1,0 +1,102 @@
+/** Builds the only text that the model receives. Every part has an id, so a quotation can be checked later. */
+import { clean } from "./clean";
+import type { Config } from "./config";
+import type { Episode } from "./episodes";
+import type { Knowledge } from "./knowledge";
+
+export type Case = { id: string; episode: Episode; score: number; signals: string[] };
+/** `lines` keeps the line number in the source file. A case has none. */
+export type Source = { id: string; kind: "case" | "document" | "commit"; label: string; lines: { n: number | null; text: string }[] };
+export type Bundle = { text: string; sources: Source[]; cases: Case[]; rejected: number; overBudget: number };
+
+const DOCUMENT_LINES = 45;
+const LINE_CHARS = 400;
+
+export function render(source: Source): string {
+  return `[${source.id}] ${source.label}\n` + source.lines.map((l) => (l.n === null ? "" : `${l.n}| `) + l.text).join("\n");
+}
+
+function excerpt(body: string, terms: string[], denied: (s: string) => boolean): { n: number; text: string }[] {
+  if (body.includes("PRIVATE KEY-----")) return []; // Its lines are not recognisable one by one.
+  const lines = body.split("\n");
+  const wanted = new Set<number>();
+  const front = lines[0] === "---" ? lines.indexOf("---", 1) : -1;
+  lines.forEach((line, i) => {
+    if (i <= front && /^(?:title|description|keywords|aliases|tags|kind|lifecycle|date|name)\s*:/.test(line)) wanted.add(i);
+    if (i > front && /^#{1,3} /.test(line) && wanted.size < 20) wanted.add(i);
+  });
+  const tokens = [...new Set(terms.join(" ").toLowerCase().match(/[\p{L}\p{N}_.-]{3,}/gu) ?? [])];
+  const weight = lines.map((line, i) => ({ i, hits: i > front ? tokens.filter((t) => line.toLowerCase().includes(t)).length : 0 }))
+    .filter((w) => w.hits).sort((a, b) => b.hits - a.hits || a.i - b.i);
+  for (const { i } of weight) {
+    if (wanted.size >= DOCUMENT_LINES) break;
+    for (const j of [i - 1, i, i + 1]) if (lines[j]?.trim()) wanted.add(j);
+  }
+  return [...wanted].sort((a, b) => a - b).filter((i) => !denied(lines[i]!)).slice(0, DOCUMENT_LINES + 2).map((i) => ({ n: i + 1, text: clean(lines[i]!).slice(0, LINE_CHARS) }));
+}
+
+export function build(ranked: Omit<Case, "id">[], knowledge: Knowledge, commits: ReturnType<Knowledge["commits"]>, config: Config): Bundle {
+  const deny = config.deny.map((d) => new RegExp(d.pattern, "iu"));
+  const denied = (s: string) => deny.some((re) => re.test(s));
+  const inRepo = config.knowledge.repo.split("/").pop()!;
+  const relative = (path: string) => path.replace(new RegExp(`^(?:.*/)?(?:Projects/)?${inRepo}/`), "");
+  const showPath = (path: string) => denied(path) || config.knowledge.exclude.some((p) => relative(path).startsWith(p)) ? "[path withheld]" : clean(path);
+  const documents = new Map<string, Source>();
+  const cases: Case[] = [], sources: Source[] = [];
+  let used = 0, rejected = 0, overBudget = 0;
+
+  for (const candidate of ranked) {
+    if (cases.length >= config.limits.cases) break;
+    const e = candidate.episode;
+    const id = `C${cases.length + 1}`;
+    let own: Source, added: [string, Source][] = [];
+    try {
+      const prose = (text: string) => denied(text) ? "[withheld]" : clean(text).replace(/\s+/g, " ");
+      const terms = e.queries.map((q) => q.term);
+      const opened = e.opened.filter((o) => o.project === inRepo).map((o) => o.path);
+      const listed = [...e.queries[0]!.paths.slice(0, 3), ...e.queries.at(-1)!.paths.slice(0, 2)].map(relative);
+      const shown: string[] = [];
+      for (const path of [...new Set([...opened.slice(0, 4), ...listed])]) {
+        if (denied(path) || shown.length >= 6) continue;
+        const known = documents.get(path);
+        if (known) { shown.push(`${known.id}=${path}`); continue; }
+        const body = knowledge.read(path);
+        if (body === null) continue;
+        const doc: Source = { id: `D${documents.size + added.length + 1}`, kind: "document", label: path, lines: excerpt(body, terms, denied) };
+        added.push([path, doc]); shown.push(`${doc.id}=${path}`);
+      }
+      const text = [
+        `client: ${e.client} · project: ${e.project} · signals: ${candidate.signals.join(", ") || "none"}`,
+        ...e.queries.flatMap((q, i) => [
+          `query ${i + 1}: ${prose(q.term)}`,
+          `  flags: ${clean(q.flags.join(" ")) || "none"} · result: ${q.observed ? Object.entries(q.sources).map(([s, n]) => `${s}=${n}`).join(" ") || "no sources" : "not observed"}` +
+            `${q.problems.length ? ` · problems: ${q.problems.join(",")}` : ""}${q.piped ? " · output cut by a pipe" : ""}`,
+          ...q.paths.slice(0, 8).map((p) => `  listed: ${showPath(p)}`),
+        ]),
+        ...e.opened.map((o) => `opened later: ${o.project}: ${showPath(o.path)}`),
+        ...(e.openedElsewhere ? [`opened later outside the listed projects: ${e.openedElsewhere}`] : []),
+        `agent before the search: ${e.before ? prose(e.before) : "[none]"}`,
+        `agent after the search: ${e.after ? prose(e.after) : e.textWithheld ? "[withheld]" : "[none]"}`,
+        `documents: ${shown.join(" · ") || "none"}`,
+      ];
+      own = { id, kind: "case", label: "search episode", lines: text.map((t) => ({ n: null, text: t.slice(0, 900) })) };
+    } catch { rejected++; continue; }
+    const size = [own, ...added.map(([, d]) => d)].reduce((n, s) => n + render(s).length, 0);
+    if (used + size > config.limits.inputChars) { overBudget++; continue; }
+    used += size;
+    cases.push({ id, ...candidate });
+    sources.push(own);
+    added.forEach(([path, doc]) => documents.set(path, doc));
+  }
+  sources.push(...documents.values());
+  // Commits that touched a document in the bundle can show that it changed. Others are only counted in the report.
+  for (const c of commits) {
+    const touched = c.paths.filter((p) => documents.has(p));
+    if (!touched.length || denied(c.subject)) continue;
+    try {
+      sources.push({ id: `K${sources.filter((s) => s.kind === "commit").length + 1}`, kind: "commit", label: `commit ${c.hash}`,
+        lines: [{ n: null, text: clean(c.subject) }, ...touched.map((p) => ({ n: null, text: `changed: ${p}` }))] });
+    } catch { /* A subject that cannot be cleaned is left out. */ }
+  }
+  return { text: sources.map(render).join("\n\n"), sources, cases, rejected, overBudget };
+}
