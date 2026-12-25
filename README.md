@@ -9,6 +9,7 @@
 | `agents-kb-tools/` | כלי בסיס-הידע (`kb-build-agents`, `kb-wiki-index`, `kb-hygiene`…) |
 | `linux-gui/` | קונטיינר דפדפן (webtop+Chrome+playwright-cli) |
 | `android-unlock/` | הזנת תבנית/PIN/סיסמה למכשיר אנדרואיד מרוחק — TS/Bun, SSH או ADB, מסלול עץ-נגישות (קרדנציאל מביטוורדן או ישיר) |
+| [`shizuku-sshd/`](shizuku-sshd/README.md) | שרת SSH סטטי וקל־משקל (`dropbear`, ‏`aarch64`) שרץ על Android תחת `uid 2000` דרך Shizuku+ בלי Termux ברקע |
 | [`bw-mcp/`](bw-mcp/README.md) | עטיפת Bitwarden CLI ופקודות לפתיחה ונעילה של סשן משותף עם MCP |
 | [`sessions-scrub/`](sessions-scrub/README.md) | הסתרת סודות שכבר נמצאים במסד הסשנים, עם דוח בלי ערכים והמלצה על מפתחות להחלפה |
 | `ask/` | חיפוש מאוחד בכל מאגרי הידע, עם הקשר סביב המילה (`ask "מונח"`) |

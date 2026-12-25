@@ -1,0 +1,88 @@
+--- a/src/common-session.c
++++ b/src/common-session.c
+@@ -662,6 +662,22 @@
+ 
+ 	pw = getpwnam(username);
+ 	if (!pw) {
++		const char *allowed = getenv("SHIZUKU_SSH_USER");
++		if (!allowed || !allowed[0]) {
++			allowed = "shell";
++		}
++		if (strcmp(username, allowed) == 0) {
++			const char *home = getenv("HOME");
++			if (!home || !home[0]) {
++				home = "/data/local/tmp/shizuku-sshd";
++			}
++			ses.authstate.pw_uid = geteuid();
++			ses.authstate.pw_gid = getegid();
++			ses.authstate.pw_name = m_strdup(username);
++			ses.authstate.pw_dir = m_strdup(home);
++			ses.authstate.pw_shell = m_strdup("/system/bin/sh");
++			ses.authstate.pw_passwd = m_strdup("!!");
++		}
+ 		return;
+ 	}
+ 	ses.authstate.pw_uid = pw->pw_uid;
+--- a/src/loginrec.c
++++ b/src/loginrec.c
+@@ -268,10 +268,11 @@
+ 	if (username) {
+ 		strlcpy(li->username, username, sizeof(li->username));
+ 		pw = getpwnam(li->username);
+-		if (pw == NULL)
+-			dropbear_exit("login_init_entry: Cannot find user \"%s\"",
+-					li->username);
+-		li->uid = pw->pw_uid;
++		if (pw == NULL) {
++			li->uid = geteuid();
++		} else {
++			li->uid = pw->pw_uid;
++		}
+ 	}
+ 
+ 	if (hostname)
+--- a/src/svr-auth.c
++++ b/src/svr-auth.c
+@@ -315,6 +315,9 @@
+ 	/* check the shell is valid. If /etc/shells doesn't exist, getusershell()
+ 	 * should return some standard shells like "/bin/sh" and "/bin/csh" (this
+ 	 * is platform-specific) */
++	if (strcmp(usershell, "/system/bin/sh") == 0) {
++		goto goodshell;
++	}
+ 	setusershell();
+ 	while ((listshell = getusershell()) != NULL) {
+ 		TRACE(("test shell is '%s'", listshell))
+--- a/src/svr-chansession.c
++++ b/src/svr-chansession.c
+@@ -624,10 +624,12 @@
+ 		dropbear_exit("Out of memory"); /* TODO disconnect */
+ 	}
+ 
+-	pw = getpwnam(ses.authstate.pw_name);
+-	if (!pw)
+-		dropbear_exit("getpwnam failed after succeeding previously");
+-	pty_setowner(pw, chansess->tty);
++	if (getuid() == 0) {
++		pw = getpwnam(ses.authstate.pw_name);
++		if (!pw)
++			dropbear_exit("getpwnam failed after succeeding previously");
++		pty_setowner(pw, chansess->tty);
++	}
+ 
+ 	/* Set up the rows/col counts */
+ 	sessionwinchange(chansess);
+--- a/src/svr-main.c
++++ b/src/svr-main.c
+@@ -148,6 +148,11 @@
+ 	(void)argv;
+ 	(void)multipath;
+ 
++	/* Close inherited parent FDs (e.g. ShizukuRemoteProcess pipes) so callers don't hang waiting for EOF */
++	for (i = 3; i < 1024; i++) {
++		close(i);
++	}
++
+ 	/* Note: commonsetup() must happen before we daemon()ise. Otherwise
+ 	   daemon() will chdir("/"), and we won't be able to find local-dir
+ 	   hostkeys. */

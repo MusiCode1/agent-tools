@@ -1,0 +1,5 @@
+dist/
+build/
+.zig-cache/
+*.tar.bz2
+*.tar.gz

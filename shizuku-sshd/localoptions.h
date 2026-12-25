@@ -1,0 +1,15 @@
+#define DROPBEAR_SVR_MULTIUSER 1
+#define DROPBEAR_SVR_PASSWORD_AUTH 0
+#define DROPBEAR_SVR_PAM_AUTH 0
+#define DROPBEAR_SVR_PUBKEY_AUTH 1
+#define DROPBEAR_SVR_PUBKEY_OPTIONS 1
+#define DROPBEAR_DSS 0
+#define DO_MOTD 0
+#define DROPBEAR_X11FWD 0
+#define DROPBEAR_SFTPSERVER 0
+#define DROPBEAR_DEFPORT "2222"
+#define DROPBEAR_PIDFILE "/data/local/tmp/shizuku-sshd/dropbear.pid"
+#define ED25519_PRIV_FILENAME "/data/local/tmp/shizuku-sshd/host_ed25519_key"
+#define ECDSA_PRIV_FILENAME "/data/local/tmp/shizuku-sshd/host_ecdsa_key"
+#define RSA_PRIV_FILENAME "/data/local/tmp/shizuku-sshd/host_rsa_key"
+#define DEFAULT_PATH "/data/local/tmp/shizuku-sshd:/product/bin:/apex/com.android.runtime/bin:/apex/com.android.art/bin:/apex/com.android.virt/bin:/system_ext/bin:/system/bin:/system/xbin:/odm/bin:/vendor/bin:/vendor/xbin"
