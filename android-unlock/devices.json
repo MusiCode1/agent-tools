@@ -10,8 +10,8 @@
   },
   "myphone": {
     "transport": "ssh",
-    "ssh": "myphone-wg",
-    "via": "rish",
+    "ssh": "myphone-shell",
+    "via": "auto",
     "bw_item": "myphone"
   }
 }

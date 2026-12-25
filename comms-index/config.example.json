@@ -8,6 +8,7 @@
     "pull_interval_min": 15,
     "job_id": 4701,
     "routes": [
+      {"type": "ssh", "host": "<phone-address>", "port": 2222, "user": "shell", "run_as": "com.termux", "key": "~/.ssh/<key>", "connect_timeout": 8},
       {"type": "ssh", "host": "<phone-address>", "port": 8022, "user": "<termux-user>", "key": "~/.ssh/<key>", "connect_timeout": 8},
       {"type": "adb", "serial": "<phone-address>:<adb-port>", "server_port": 5041}
     ]

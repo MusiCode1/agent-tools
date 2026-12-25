@@ -476,8 +476,7 @@ class Adb:
         return False
 
     def termux_sh(self, script, timeout=300, stdin=None):
-        # run-as מתחיל בתיקיית האפליקציה ולא ב-$HOME — הנתיבים היחסיים מניחים $HOME
-        cmd = f"run-as {self.package} sh -c {shlex.quote(f'{TERMUX_ENV}; cd {TERMUX_HOME} && {script}')}"
+        cmd = termux_run_as_cmd(self.package, script)
         return self.run("-s", self.serial, "shell", cmd, timeout=timeout, capture_output=True,
                         stdin=subprocess.DEVNULL if stdin is None else stdin, text=stdin is None)
 
@@ -487,6 +486,11 @@ class Adb:
                            timeout=timeout, stdout=f, stderr=subprocess.PIPE)
         if out.returncode != 0:
             raise PullError(f"adb cat: rc={out.returncode} {out.stderr.decode(errors='replace').strip()[:160]}")
+
+
+def termux_run_as_cmd(package, script):
+    # run-as מתחיל בתיקיית האפליקציה ולא ב-$HOME — הנתיבים היחסיים מניחים $HOME
+    return f"run-as {shlex.quote(package)} sh -c {shlex.quote(f'{TERMUX_ENV}; cd {TERMUX_HOME} && {script}')}"
 
 
 def ssh_cmd(route):
@@ -500,13 +504,16 @@ def ssh_cmd(route):
 
 
 def route_label(route):
+    if route["type"] == "ssh":
+        return f"ssh:{route['host']}:{route.get('port', 8022)}"
     return f"{route['type']}:{route.get('host') or route.get('serial')}"
 
 
 def phone_exec(route, script, timeout=300, stdin=None):
     """פקודת shell בתוך Termux. ‏stdin: קובץ פתוח להעלאה, או None."""
     if route["type"] == "ssh":
-        out = subprocess.run(ssh_cmd(route) + [script], timeout=timeout, capture_output=True,
+        remote = termux_run_as_cmd(route["run_as"], script) if route.get("run_as") else script
+        out = subprocess.run(ssh_cmd(route) + [remote], timeout=timeout, capture_output=True,
                              stdin=subprocess.DEVNULL if stdin is None else stdin, text=stdin is None)
     else:
         with Adb(route) as adb:
@@ -519,8 +526,12 @@ def phone_exec(route, script, timeout=300, stdin=None):
 
 def phone_fetch(route, dest):
     if route["type"] == "ssh":
+        if route.get("run_as"):
+            remote = f"run-as {shlex.quote(route['run_as'])} cat files/home/{SNAPSHOT}"
+        else:
+            remote = f"cat {SNAPSHOT}"
         with open(dest, "wb") as f:
-            out = subprocess.run(ssh_cmd(route) + [f"cat {SNAPSHOT}"], timeout=300, stdout=f,
+            out = subprocess.run(ssh_cmd(route) + [remote], timeout=300, stdout=f,
                                  stderr=subprocess.PIPE, stdin=subprocess.DEVNULL)
         if out.returncode != 0:
             raise PullError(f"rc={out.returncode} {out.stderr.decode(errors='replace').strip()[:160]}")

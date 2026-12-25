@@ -531,6 +531,35 @@ class CliTest(unittest.TestCase):
             src = json.loads(r.stdout)["sources"][0]
             self.assertEqual((src["source"], src["account"], src["messages"]), ("wa", "personal", 3))
 
+    def test_ssh_run_as_route_wraps_exec_and_fetch(self):
+        captured = []
+
+        def fake_run(cmd, **kw):
+            captured.append(cmd)
+            if kw.get("stdout") and hasattr(kw["stdout"], "write"):
+                kw["stdout"].write(b"SQLite format 3\x00")
+                return subprocess.CompletedProcess(cmd, 0, None, b"")
+            return subprocess.CompletedProcess(cmd, 0, "ok", "")
+
+        route = {"type": "ssh", "host": "192.0.2.10", "port": 2222, "user": "shell",
+                 "run_as": "com.termux", "key": "~/.ssh/k"}
+        self.assertEqual(ci.route_label(route), "ssh:192.0.2.10:2222")
+        orig = ci.subprocess.run
+        ci.subprocess.run = fake_run
+        self.addCleanup(setattr, ci.subprocess, "run", orig)
+        rc, so, _ = ci.phone_exec(route, "echo hi")
+        self.assertEqual((rc, so), (0, "ok"))
+        self.assertIn("-p", captured[0])
+        self.assertIn("2222", captured[0])
+        self.assertIn("shell@192.0.2.10", captured[0])
+        self.assertIn("run-as com.termux sh -c", captured[0][-1])
+        self.assertIn("echo hi", captured[0][-1])
+        with tempfile.TemporaryDirectory() as d:
+            dest = Path(d) / "snap.db"
+            ci.phone_fetch(route, str(dest))
+            self.assertEqual(dest.read_bytes(), b"SQLite format 3\x00")
+        self.assertEqual(captured[1][-1], f"run-as com.termux cat files/home/{ci.SNAPSHOT}")
+
 
 if __name__ == "__main__":
     unittest.main()
