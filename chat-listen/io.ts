@@ -3,22 +3,22 @@ import { createHash, randomBytes } from "node:crypto";
 import { chmodSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import type { Chat, Doorbell, Listener, Message } from "./core";
+import { type Chat, type Doorbell, type Listener, type Message, menuOptions } from "./core";
 import type { Bell, Chats, Store, T3, Thread } from "./ports";
 
-export type Config = { doorbell: { url: string; tokenFile: string }; send: string[]; timeZone?: string; t3?: { home?: string } };
+export type Config = { doorbell: { url: string; tokenFile: string }; wacli: string[]; timeZone?: string; t3?: { home?: string } };
 
 const expand = (path: string) => path.replace(/^~(?=\/)/, homedir());
 
 export function loadConfig(path: string): Config {
   const config = JSON.parse(readFileSync(path, "utf8")) as Partial<Config>;
   if (typeof config.doorbell?.url !== "string" || typeof config.doorbell.tokenFile !== "string") throw new Error(`${path}: missing doorbell`);
-  if (!Array.isArray(config.send) || !config.send.length) throw new Error(`${path}: missing send`);
+  if (!Array.isArray(config.wacli) || !config.wacli.length) throw new Error(`${path}: missing wacli`);
   return config as Config;
 }
 
-async function run(command: string[], stdin = "", timeout = 20_000): Promise<string> {
-  const child = Bun.spawn(command, { stdin: Buffer.from(stdin), stdout: "pipe", stderr: "pipe", timeout });
+async function run(command: string[], timeout = 20_000): Promise<string> {
+  const child = Bun.spawn(command, { stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout });
   const [out, err, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
   if (code !== 0) throw new Error(`${command[0]}: ${err.trim() || out.trim() || `exit ${code}`}`);
   return out;
@@ -26,7 +26,16 @@ async function run(command: string[], stdin = "", timeout = 20_000): Promise<str
 
 type AskMessage = { ref: string; ts: number; sender: string; from_me: boolean | number; text: string };
 
-export function askChats(send: string[]): Chats {
+/** `ask` finds a chat by its name and reads it. `wacli` sends, and knows the buttons, which `ask` leaves out. */
+export function askChats(wacli: string[]): Chats {
+  // The ref that `ask` gives the same message.
+  const refOf = (chat: Chat, messageId: string) =>
+    createHash("sha1").update(`${chat.channel}|${chat.account}|${chat.id}/${messageId}`).digest("hex").slice(0, 12);
+  const sent = async (chat: Chat, args: string[]) => {
+    const reply = JSON.parse(await run([...wacli, "send", ...args, "--to", chat.id, "--json"], 60_000)) as { data?: { id?: string }; error?: string | null };
+    if (!reply.data?.id) throw new Error(`ההודעה לא נשלחה: ${reply.error ?? "אין מזהה בתשובה"}`);
+    return refOf(chat, reply.data.id);
+  };
   const read = async (chat: string, limit: number, sender?: string) => {
     const out = await run(["ask", "--comms", "--chat", chat, ...(sender ? ["--from", sender] : []), "--live", "--json", "-n", String(limit)]);
     const reply = JSON.parse(out) as { conversation: Chat; messages: AskMessage[] };
@@ -45,11 +54,13 @@ export function askChats(send: string[]): Chats {
       const { contacts } = JSON.parse(await run(["ask", "contacts", "--comms", "--json", query])) as { contacts: { channel: string; jid: string | null; name: string }[] };
       return contacts.flatMap((c) => c.channel === "wa" && c.jid ? [{ id: c.jid, name: c.name }] : []);
     },
-    send: async (chat, text) => {
-      const reply = JSON.parse(await run(send.map((part) => part.replaceAll("{chat}", chat.id)), text, 60_000)) as { data?: { id?: string }; error?: string | null };
-      if (!reply.data?.id) throw new Error(`ההודעה לא נשלחה: ${reply.error ?? "אין מזהה בתשובה"}`);
-      // The ref that `ask` will give this message.
-      return createHash("sha1").update(`${chat.channel}|${chat.account}|${chat.id}/${reply.data.id}`).digest("hex").slice(0, 12);
+    send: (chat, text) => sent(chat, ["text", "--message", text]),
+    choose: (chat, messageId, optionId) => sent(chat, ["select", "--id", messageId, "--button-id", optionId]),
+    menus: async (chat, limit) => {
+      const out = await run([...wacli, "--read-only", "messages", "list", "--chat", chat.id, "--limit", String(limit), "--json"]);
+      const { data } = JSON.parse(out) as { data: { messages: { MsgID: string; Buttons?: Parameters<typeof menuOptions>[0] }[] | null } };
+      return new Map((data.messages ?? []).flatMap((m) => m.Buttons?.length
+        ? [[refOf(chat, m.MsgID), { messageId: m.MsgID, options: menuOptions(m.Buttons) }] as const] : []));
     },
   };
 }

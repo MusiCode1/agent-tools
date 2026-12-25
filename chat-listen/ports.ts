@@ -1,4 +1,4 @@
-import type { Chat, Contact, Doorbell, Listener, Message, registration, scheduledTasks } from "./core";
+import type { Chat, Contact, Doorbell, Listener, Menu, Message, registration, scheduledTasks } from "./core";
 
 export interface Chats {
   /** Finds exactly one chat, and returns its newest messages, oldest first. */
@@ -7,6 +7,10 @@ export interface Chats {
   contacts(query: string): Promise<Contact[]>;
   /** Sends as the user and returns the ref of the new message. */
   send(chat: Chat, text: string): Promise<string>;
+  /** Recent messages that offer something below their text, by ref. */
+  menus(chat: Chat, limit: number): Promise<Map<string, Menu>>;
+  /** Picks a choice as the user and returns the ref of the reply it sends. */
+  choose(chat: Chat, messageId: string, optionId: string): Promise<string>;
 }
 
 export interface Bell {

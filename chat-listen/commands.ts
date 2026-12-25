@@ -1,7 +1,7 @@
 /** Each command collects through the ports, lets `core` decide, and carries out the decision. */
 import {
-  type Contact, type Listener, type Message, CHECK_MINUTES, FETCH, MAX_DAYS,
-  decideCheck, describeWaking, distinctContacts, label, registration, remember, renderListener, renderRead, scheduledTasks, taskIds, unread,
+  type Contact, type Listener, type Menu, type Message, CHECK_MINUTES, FETCH, MAX_DAYS,
+  choices, decideCheck, describeWaking, distinctContacts, label, registration, remember, renderListener, renderRead, scheduledTasks, taskIds, toPrint, unread,
 } from "./core";
 import type { Ports } from "./ports";
 
@@ -67,12 +67,18 @@ const load = (ports: Ports, id: string): Listener => {
 };
 
 /** Prints before it reports the read, so a failure in between repeats messages instead of losing them. */
-export async function read(ports: Ports, id: string, limit: number, print: (text: string) => void): Promise<void> {
+export async function read(ports: Ports, id: string, { limit = 50, last = 0 }, print: (text: string) => void): Promise<void> {
   const { chats, bell, store } = ports, listener = load(ports, id);
   const before = await bell.status(id).catch(() => null);
   const messages = await chats.latest(listener.chat, FETCH);
+  // Asked after the messages, so that every message above is already covered here.
+  let menus = new Map<string, Menu>(), blind = "";
+  if (toPrint(listener, messages, last).length) {
+    try { menus = await chats.menus(listener.chat, FETCH); }
+    catch (error) { blind = `\n\n⚠️ לא ידוע אם יש בהודעות כפתורים או רשימות לבחירה: ${(error as Error).message}`; }
+  }
   const ended = ports.now() >= listener.until;
-  print(renderRead({ listener, fresh: unread(listener, messages), limit, ended, time: ports.time }));
+  print(renderRead({ listener, messages, menus, limit, last, ended, time: ports.time }) + blind);
   store.change(id, (l) => ({ shown: remember(l.shown, refs(messages)), failures: 0, wakes: 0, wokenAt: null }));
   if (ended) return finish(ports, id);
   await bell.put(id, registration(listener, { seq: before?.seq ?? 0, refs: refs(messages) })).catch((error: Error) =>
@@ -82,9 +88,19 @@ export async function read(ports: Ports, id: string, limit: number, print: (text
 export async function send(ports: Ports, id: string, text: string): Promise<string> {
   const listener = load(ports, id);
   if (!text.trim()) throw new UserError("אין טקסט לשליחה.");
-  const ref = await ports.chats.send(listener.chat, text);
+  const ref = await ports.chats.send(listener.chat, text.trimEnd());
   ports.store.change(id, (l) => ({ shown: remember(l.shown, [ref]) }));
   return `נשלח לשיחה "${label(listener.chat.name)}" · ${ref}`;
+}
+
+/** Answers a message with one of its choices, by the number that `read` printed next to it. */
+export async function choose(ports: Ports, id: string, ref: string, number: number): Promise<string> {
+  const listener = load(ports, id), menu = (await ports.chats.menus(listener.chat, FETCH)).get(ref);
+  const picks = choices(menu), pick = picks[number - 1];
+  if (!menu || !pick) throw new UserError(picks.length ? `בהודעה ${ref} אפשר לבחור מספר מ־1 עד ${picks.length}.` : `אין אפשרויות לבחירה בהודעה ${ref}.`);
+  const sent = await (pick.id ? ports.chats.choose(listener.chat, menu.messageId, pick.id) : ports.chats.send(listener.chat, pick.label));
+  ports.store.change(id, (l) => ({ shown: remember(l.shown, [sent]) }));
+  return `נבחר "${label(pick.label)}" בשיחה "${label(listener.chat.name)}" · ${sent}`;
 }
 
 /** Runs inside T3 before a timed wake. True lets the wake through. */

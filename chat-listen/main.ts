@@ -9,8 +9,9 @@ import type { Ports } from "./ports";
 
 const USAGE = `chat-listen add "<שם, מספר או מזהה שיחה>" [--until 24h] [--do "מה לעשות כשמגיעה הודעה"]
                 [--from "<שולח>"]... [--contains "<מילים>"]... [--include-me] [--gap 10m] [--thread ID]
-chat-listen read <id> [-n 50]
+chat-listen read <id> [-n 50] [--last N]     עם --last: גם הודעות קודמות, לפחות N בסך הכול
 chat-listen send <id> ["<טקסט>"]     בלי טקסט: קורא מ־stdin
+chat-listen choose <id> <הודעה> <מספר>     בחירה בכפתור או בשורה מרשימה, לפי מה ש־read הציג
 chat-listen list
 chat-listen remove <id>`;
 
@@ -22,7 +23,7 @@ const { values, positionals } = (() => {
       options: {
         until: { type: "string", default: "24h" }, do: { type: "string" }, thread: { type: "string" }, gap: { type: "string" },
         from: { type: "string", multiple: true }, contains: { type: "string", multiple: true },
-        "include-me": { type: "boolean" }, limit: { type: "string", short: "n", default: "50" }, help: { type: "boolean", short: "h" },
+        "include-me": { type: "boolean" }, limit: { type: "string", short: "n", default: "50" }, last: { type: "string", default: "0" }, help: { type: "boolean", short: "h" },
       },
     });
   } catch (error) {
@@ -55,7 +56,7 @@ async function main(): Promise<number> {
   if (config.timeZone) process.env.TZ = config.timeZone;
   await using t3 = new T3Server(config.t3?.home);
   const ports: Ports = {
-    chats: askChats(config.send), bell: httpBell(config.doorbell), t3,
+    chats: askChats(config.wacli), bell: httpBell(config.doorbell), t3,
     store: fileStore(join(homedir(), ".local/state/chat-listen")), now, time, random,
     checkCommand: (listener) => `${quote(join(import.meta.dir, "chat-listen"))} check ${listener}`,
   };
@@ -68,11 +69,16 @@ async function main(): Promise<number> {
       }));
       return 0;
     case "read": {
-      const limit = Number(values.limit);
+      const limit = Number(values.limit), last = Number(values.last);
       if (!Number.isInteger(limit) || limit < 1) throw new UserError("-n צריך להיות מספר חיובי.");
-      await commands.read(ports, id(), limit, console.log);
+      if (!Number.isInteger(last) || last < 0) throw new UserError("--last צריך להיות מספר חיובי.");
+      await commands.read(ports, id(), { limit, last }, console.log);
       return 0;
     }
+    case "choose":
+      if (rest.length !== 2) throw new UserError(`חסרים מזהה הודעה ומספר.\n\n${USAGE}`);
+      console.log(await commands.choose(ports, id(), rest[0]!, Number(rest[1])));
+      return 0;
     case "send": console.log(await commands.send(ports, id(), rest.length ? rest.join(" ") : await Bun.stdin.text())); return 0;
     case "check": return await commands.check(ports, id()) ? 0 : 1;
     case "list": console.log(await commands.list(ports, process.env.T3CODE_THREAD_ID)); return 0;
