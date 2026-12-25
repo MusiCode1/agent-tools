@@ -1,0 +1,310 @@
+#!/usr/bin/env python3
+"""הנחיות זמניות לכל הסוכנים: כתיבה ל־GitHub, עדכון הסביבות ודיווח איפה ההנחיה פעילה."""
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+import json
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+import time
+from zoneinfo import ZoneInfo
+
+import core
+import github
+import local
+
+
+CLIENTS = {"claude": ".claude/settings.json", "codex": ".codex/hooks.json"}
+
+
+# --- this machine -----------------------------------------------------------
+
+def hook_command(config):
+    return f'python3 "{config.here["tool"]}/gate.py"'
+
+
+def client_settings(client):
+    path = Path.home() / CLIENTS[client]
+    return path, json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+
+
+def sync(config):
+    """Fetch the store and describe what the hook on this machine now sees."""
+    branch = config.store["branch"]
+    for attempt in range(3):
+        try:
+            local.git(config.clone, "fetch", "-q", "--no-tags", "origin", f"+refs/heads/{branch}:{config.ref}", timeout=40)
+            break
+        except subprocess.CalledProcessError:  # another agent may be fetching the same ref
+            if attempt == 2:
+                raise
+            time.sleep(1)
+    directives, unreadable = core.parse_all(local.read_directives(config))
+    active = core.active_on(directives, config.machine, datetime.now(ZoneInfo(config.timezone)))
+    return {
+        "active": {directive.id: core.version(directive) for directive in active},
+        "unreadable": unreadable,
+        "no_hook": [client for client in config.here["clients"]
+                    if core.add_hooks(client_settings(client)[1], hook_command(config))[1]],
+    }
+
+
+def install(config, client):
+    path, settings = client_settings(client)
+    settings, missing = core.add_hooks(settings, hook_command(config))
+    if not missing:
+        print(f"ההוק כבר מחווט ב־{path}")
+        return 0
+    if path.is_symlink():
+        raise core.DirectiveError(f"{path} הוא קישור. מוסיפים את ההוק במקור: {path.resolve()}")
+    if path.exists():
+        backup = local.xdg_path("STATE", "~/.local/state", "temp-rules", "backup", f"{client}-{time.time():.0f}.json")
+        backup.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        backup.write_bytes(path.read_bytes())
+        backup.chmod(0o600)
+        print(f"גיבוי: {backup}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f"{path.name}.temp-rules")
+    temporary.write_text(json.dumps(settings, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    if path.exists():
+        temporary.chmod(path.stat().st_mode & 0o777)
+    temporary.replace(path)
+    print(f"נוספו ל־{path}: {', '.join(missing)}")
+    if client == "codex":
+        print("Codex מריץ הוק חדש רק אחרי אישור במסך /hooks")
+    return 0
+
+
+# --- every machine -------------------------------------------------------------
+
+def ask(config, name):
+    """Run sync on an environment. Returns its answer, or the reason there is none."""
+    if name == config.machine:
+        try:
+            return sync(config)
+        except subprocess.CalledProcessError as error:
+            return error.stderr.decode().strip()
+        except Exception as error:
+            return str(error)
+    route = config.routes.get(config.machine, {}).get(name)
+    if route is None:
+        return f"אין מ־{config.machine} דרך להגיע אליה"
+    command = shlex.join([f"{config.environments[name]['tool']}/temp-rule", "sync", "--json"])
+    try:
+        result = subprocess.run(
+            [part.replace("{command}", command) for part in route],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=70,
+        )
+        return json.loads(result.stdout)
+    except subprocess.TimeoutExpired:
+        return "אין תשובה תוך 70 שניות"
+    except (OSError, ValueError) as error:
+        lines = (result.stderr if isinstance(error, ValueError) else str(error)).strip().splitlines()
+        return lines[-1] if lines else "אין פלט"
+
+
+def ask_all(config, names):
+    with ThreadPoolExecutor(max_workers=len(names) or 1) as pool:
+        return dict(zip(names, pool.map(lambda name: ask(config, name), names)))
+
+
+def in_force(config, answers, directive):
+    """The environments that have this directive and a hook that tells agents about it."""
+    return [name for name, answer in answers.items() if not isinstance(answer, str)
+            and answer["active"].get(directive.id) == core.version(directive)
+            and len(answer["no_hook"]) < len(config.environments[name]["clients"])]
+
+
+def report_problems(answers):
+    failed = {name: answer for name, answer in answers.items() if isinstance(answer, str)}
+    for name, reason in failed.items():
+        print(f"{name} לא עודכנה: {reason}")
+    gaps = {}
+    for name, answer in answers.items():
+        if name not in failed:
+            for client in answer["no_hook"]:
+                gaps.setdefault(client, []).append(name)
+            for identifier, reason in answer["unreadable"].items():
+                print(f"{name}: הקובץ {identifier}.md לא נקרא: {reason}")
+    for client, names in gaps.items():
+        print(f"בלי הוק ל־{client}: {', '.join(names)}")
+    if failed:
+        print("אחרי שהסיבה נפתרה: temp-rule status")
+    return bool(failed)
+
+
+def publish(config, message, change, stores):
+    """Write to the stores together. Returns the stores that failed."""
+    def write(name):
+        try:
+            github.update(config.stores[name], message(config.stores[name]), lambda files: change(config.stores[name], files))
+        except (core.DirectiveError, github.GitHubError) as error:
+            return f"{config.stores[name]['github']}: {error}"
+
+    with ThreadPoolExecutor(max_workers=len(stores)) as pool:
+        failures = {name: error for name, error in zip(stores, pool.map(write, stores)) if error}
+    for error in failures.values():
+        print(f"הכתיבה נכשלה ב־{error}", file=sys.stderr)
+    return failures
+
+
+def targets(config, directive):
+    return [name for name in config.environments if not directive.machines or name in directive.machines]
+
+
+def put(config, directive, now, headline, trailer, new):
+    """Store a directive, bring it to its environments and say where it is in force."""
+    directive = core.parse_directive(directive.id, core.format_directive(directive))
+    core.check(directive, now, config.max_days, config.environments)
+
+    def change(store, files):
+        existing = core.parse_all(files)[0].get(directive.id)
+        if new and existing and existing.valid_until > now and core.version(existing) != core.version(directive):
+            raise core.DirectiveError(f"כבר יש הנחיה פעילה בשם {directive.id}. להארכה: temp-rule extend")
+        return core.store_change(files, now, put=directive, keep_requests=store.get("requests", True))
+
+    names = targets(config, directive)
+    stores = list(dict.fromkeys(config.environments[name]["store"] for name in names))
+    failures = publish(config, lambda store: f"{headline}\n\n{trailer}".strip(), change, stores)
+    if len(failures) == len(stores):
+        return 2
+    answers = ask_all(config, [name for name in names if config.environments[name]["store"] not in failures])
+    print(f"{directive.title} ({directive.id})\nבתוקף עד {core.moment(directive.valid_until)}")
+    active = in_force(config, answers, directive)
+    print(f"פעילה: {', '.join(active) or 'באף סביבה'}")
+    problems = report_problems(answers)
+    if failures:
+        until = directive.valid_until.isoformat(sep=" ", timespec="minutes")
+        print(f'להשלמה: temp-rule extend {directive.id} --until "{until}" --quote "..."')
+    return 1 if problems or len(active) < len(names) else 0
+
+
+def find(config, identifier):
+    """The directive from the first store that has it, with the stores that do."""
+    found, known = {}, set()
+    for name, store in config.stores.items():
+        directives, _ = core.parse_all(github.read(store)[1])
+        known |= set(directives)
+        if identifier in directives:
+            found[name] = directives[identifier]
+    if not found:
+        raise core.DirectiveError(f"אין הנחיה בשם {identifier}. קיימות: {', '.join(sorted(known)) or 'אין'}")
+    return next(iter(found.values())), list(found)
+
+
+# --- commands -------------------------------------------------------------------
+
+def deadline(args, config, now):
+    until = core.parse_until(args.until, ZoneInfo(config.timezone)) if args.until else now + core.parse_duration(args.duration)
+    return until.replace(second=0, microsecond=0)
+
+
+def request(args, now):
+    quote = " ".join(args.quote.split()).strip('"')
+    if not quote:
+        raise core.DirectiveError("חסר ציטוט של בקשת המשתמש (--quote)")
+    return f'{now:%Y-%m-%d %H:%M}: "{quote}"'
+
+
+def add(args, config, now):
+    if args.only and args.skip:
+        raise core.DirectiveError("בוחרים אחד מהשניים: --only או --skip")
+    unknown = set(args.skip) - set(config.environments)
+    if unknown:
+        raise core.DirectiveError(f"סביבה לא מוכרת: {', '.join(sorted(unknown))}")
+    machines = args.only or ([name for name in config.environments if name not in args.skip] if args.skip else [])
+    text = sys.stdin.read() if args.text == "-" else args.text
+    directive = core.Directive(
+        args.id, " ".join(args.title.split()), text.strip(), now.replace(second=0, microsecond=0), deadline(args, config, now),
+        tuple(args.overrides), tuple(machines), (request(args, now),),
+    )
+    return put(config, directive, now, f"הנחיה זמנית: {directive.title} (עד {directive.valid_until:%d.%m.%Y %H:%M})", args.trailer, new=True)
+
+
+def extend(args, config, now):
+    directive, _ = find(config, args.id)
+    directive = directive._replace(
+        valid_until=deadline(args, config, now), requests=(*directive.requests, request(args, now)))
+    return put(config, directive, now, f"הנחיה זמנית: {directive.title}, המועד שונה ל־{directive.valid_until:%d.%m.%Y %H:%M}", args.trailer, new=False)
+
+
+def end(args, config, now):
+    directive, stores = find(config, args.id)
+    quote = request(args, now)
+
+    def message(store):
+        body = "\n\n".join(filter(None, (quote if store.get("requests", True) else "", args.trailer)))
+        return f"הנחיה זמנית: {directive.title} בוטלה\n\n{body}".strip()
+
+    failures = publish(config, message, lambda store, files: core.store_change(files, now, remove=args.id), stores)
+    if len(failures) == len(stores):
+        return 2
+    names = [name for name, item in config.environments.items() if item["store"] in stores]
+    answers = ask_all(config, [name for name in names if config.environments[name]["store"] not in failures])
+    gone = [name for name, answer in answers.items() if not isinstance(answer, str) and args.id not in answer["active"]]
+    print(f"{directive.title} ({directive.id})\nבוטלה: {', '.join(gone) or 'באף סביבה'}")
+    problems = report_problems(answers)
+    return 1 if failures or problems or len(gone) < len(names) else 0
+
+
+def status(args, config, now):
+    answers = ask_all(config, list(config.environments))
+    directives = {}
+    for store in config.stores.values():
+        for identifier, directive in core.parse_all(github.read(store)[1])[0].items():
+            directives.setdefault(identifier, directive)
+    current = [directive for directive in directives.values() if directive.valid_until > now]
+    if not current:
+        print("אין הנחיות זמניות פעילות")
+    for directive in current:
+        where = ", ".join(in_force(config, answers, directive)) or "באף סביבה"
+        print(f"{directive.title} ({directive.id})\nבתוקף עד {core.moment(directive.valid_until)}\nפעילה: {where}\n")
+    return 1 if report_problems(answers) else 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    parsers = {name: commands.add_parser(name, help=text) for name, text in {
+        "add": "הנחיה חדשה", "extend": "מועד סיום חדש להנחיה קיימת", "end": "ביטול לפני המועד",
+        "status": "מה פעיל ואיפה, אחרי עדכון של כל הסביבות", "sync": "עדכון המכונה הזאת בלבד",
+        "install": "חיווט ההוק במכונה הזאת",
+    }.items()}
+    for name in ("add", "extend", "end"):
+        parsers[name].add_argument("id", help="שם קצר באנגלית, למשל only-claude")
+        parsers[name].add_argument("--quote", required=True, help="ציטוט בקשת המשתמש")
+        parsers[name].add_argument("--trailer", default="", help="שורה לסוף הודעת הקומיט")
+    for name in ("add", "extend"):
+        when = parsers[name].add_mutually_exclusive_group(required=True)
+        when.add_argument("--for", dest="duration", help="משך מעכשיו: 8h, 90m, 1d12h")
+        when.add_argument("--until", help='מועד בשעון המקומי: "2026-01-31 22:00"')
+    parsers["add"].add_argument("--title", required=True)
+    parsers["add"].add_argument("--text", default="-", help="נוסח ההוראה לסוכנים. בלי הדגל הוא נקרא מ־stdin")
+    parsers["add"].add_argument("--overrides", nargs="+", default=[], metavar="RULE", help="כללים קבועים שההנחיה גוברת עליהם")
+    parsers["add"].add_argument("--only", nargs="+", default=[], metavar="ENV", help="רק בסביבות האלה")
+    parsers["add"].add_argument("--skip", nargs="+", default=[], metavar="ENV", help="בכל הסביבות חוץ מאלה")
+    parsers["sync"].add_argument("--json", action="store_true")
+    parsers["install"].add_argument("client", choices=CLIENTS)
+    args = parser.parse_args()
+
+    try:
+        config = local.load_config()
+        now = datetime.now(ZoneInfo(config.timezone))
+        if args.command == "install":
+            return install(config, args.client)
+        if args.command == "sync":
+            answer = sync(config)
+            print(json.dumps(answer, ensure_ascii=False) if args.json else f"פעילות: {', '.join(answer['active']) or 'אין'}")
+            return 0
+        return {"add": add, "extend": extend, "end": end, "status": status}[args.command](args, config, now)
+    except (core.DirectiveError, github.GitHubError) as error:
+        print(f"temp-rule: {error}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
