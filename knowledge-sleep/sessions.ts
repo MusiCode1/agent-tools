@@ -4,12 +4,15 @@ import { basename, join } from "node:path";
 import { jsStrings } from "./shell";
 
 export type Client = "claude" | "codex";
+/** `note` is text that came in without ending an episode. Text of `user` and `note` is only judged, never kept. */
 export type Event =
-  | { kind: "user" | "text"; t: number; text: string }
+  | { kind: "cwd" | "user" | "note" | "text"; t: number; text: string }
   | { kind: "tool"; t: number; id: string; name: string; commands: string[]; files: string[]; cwd: string; raw: string }
   | { kind: "result"; t: number; id: string; text: string; truncated: boolean };
 export type SessionFile = { client: Client; id: string; path: string; size: number; mtimeMs: number };
-export type Head = { cwds: Set<string>; relatives: Set<string>; bad: number };
+/** A session that this one came from. `inherits` tells that its history was copied, not only that it gave the task. */
+export type Parent = { id: string; inherits: boolean };
+export type Head = { cwds: Set<string>; cwd: string; parents: Map<string, boolean>; bad: number };
 
 const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g;
 
@@ -64,12 +67,25 @@ const textOf = (content: unknown): string => typeof content === "string" ? conte
 
 /** Text that the client adds in the user's name. It does not end an episode. */
 const injected = (text: string) => /^\s*(?:<|# AGENTS\.md|Caveat:|\[Request interrupted)/.test(text);
+/** Standing instructions name private sources in every session, so they say nothing about this one. */
+const standing = (text: string) => /^\s*(?:# AGENTS\.md|<(?:environment_context|user_instructions|system-reminder|local-command-caveat)\b|Caveat:)/.test(text);
+
+const parent = (head: Head, id: unknown, inherits: boolean) => { if (typeof id === "string") head.parents.set(id, inherits || head.parents.get(id) === true); };
+function moved(head: Head, cwd: unknown, t: number, visit: (e: Event) => void) {
+  if (typeof cwd !== "string") return;
+  head.cwd = cwd;
+  if (head.cwds.has(cwd)) return;
+  head.cwds.add(cwd); visit({ kind: "cwd", t, text: cwd });
+}
+function said(text: string, t: number, visit: (e: Event) => void) {
+  if (!standing(text)) visit({ kind: injected(text) ? "note" : "user", t, text });
+}
 
 /** Reads the whole file: a session is judged by everything in it, not only by the night's window. */
 export function readSession(file: SessionFile, visit: (event: Event) => void): Head {
-  const head: Head = { cwds: new Set(), relatives: new Set(), bad: 0 };
+  const head: Head = { cwds: new Set(), cwd: "", parents: new Map(), bad: 0 };
   const read = file.client === "claude" ? claudeRecord : codexRecord;
-  if (file.client === "claude") for (const id of file.path.match(UUID) ?? []) if (id !== file.id) head.relatives.add(id);
+  if (file.client === "claude") for (const id of file.path.match(UUID) ?? []) parent(head, id, true); // A subagent can start with a copy.
   for (const line of lines(file.path)) {
     if (!line.length) continue;
     if (!INTERESTING[file.client].some((key) => line.includes(key))) continue;
@@ -77,44 +93,45 @@ export function readSession(file: SessionFile, visit: (event: Event) => void): H
     try { record = JSON.parse(line.toString("utf8")); } catch { head.bad++; continue; }
     read(record, file, head, visit);
   }
-  head.relatives.delete(file.id);
+  head.parents.delete(file.id);
   return head;
 }
 
-/** Relations that one file declares, without reading its events. Every file is asked, also those that did not change. */
-export function relativesOf(file: SessionFile): string[] {
-  const ids = new Set<string>();
+/** The parents that one file declares, without judging its events. Every file is asked, also those that did not change. */
+export function parentsOf(file: SessionFile): Parent[] {
+  const head: Head = { cwds: new Set(), cwd: "", parents: new Map(), bad: 0 };
   if (file.client === "claude") {
-    for (const id of file.path.match(UUID) ?? []) ids.add(id);
-    for (const line of lines(file.path)) if (line.includes('"type":"derived-from"')) for (const id of line.toString("utf8").match(UUID) ?? []) ids.add(id);
-  } else for (const line of lines(file.path, 1 << 16)) {
-    const head: Head = { cwds: new Set(), relatives: ids, bad: 0 };
+    for (const id of file.path.match(UUID) ?? []) parent(head, id, true);
+    for (const line of lines(file.path)) if (line.includes('"type":"derived-from"')) for (const id of line.toString("utf8").match(UUID) ?? []) parent(head, id, true);
+  } else for (const line of lines(file.path, 1 << 16)) { // The first record names them all.
     try { codexRecord(JSON.parse(line.toString("utf8")), file, head, () => {}); } catch { /* The full scan reports it. */ }
     break;
   }
-  ids.delete(file.id);
-  return [...ids];
+  head.parents.delete(file.id);
+  return [...head.parents].map(([id, inherits]) => ({ id, inherits }));
 }
 
 const INTERESTING: Record<Client, string[]> = {
-  claude: ['"type":"user"', '"type":"assistant"', '"type":"derived-from"'],
+  claude: ['"type":"user"', '"type":"assistant"', '"type":"derived-from"', '"queued_command"'],
   codex: ['"type":"session_meta"', '"type":"turn_context"', '"type":"response_item"'],
 };
 
 function claudeRecord(r: any, _file: SessionFile, head: Head, visit: (e: Event) => void) {
-  if (typeof r.cwd === "string" && (r.type === "user" || r.type === "assistant")) head.cwds.add(r.cwd);
-  if (r.type === "derived-from") { for (const id of JSON.stringify(r).match(UUID) ?? []) head.relatives.add(id); return; }
-  if (r.type !== "user" && r.type !== "assistant") return;
+  if (r.type === "derived-from") { for (const id of JSON.stringify(r).match(UUID) ?? []) parent(head, id, true); return; }
   const t = Date.parse(r.timestamp);
+  // What the user, or a finished background task, said while the agent was working.
+  if (r.type === "attachment" && r.attachment?.type === "queued_command") { visit({ kind: "note", t, text: textOf(r.attachment.prompt) }); return; }
+  if (r.type !== "user" && r.type !== "assistant") return;
+  moved(head, r.cwd, t, visit);
   const content = r.message?.content;
   if (typeof content === "string") {
     if (r.type === "assistant") visit({ kind: "text", t, text: content });
-    else if (!r.isMeta && !injected(content)) visit({ kind: "user", t, text: "" });
+    else if (!r.isMeta) said(content, t, visit);
     return;
   }
   for (const b of Array.isArray(content) ? content : []) {
     if (b.type === "text" && r.type === "assistant") visit({ kind: "text", t, text: b.text });
-    else if (b.type === "text" && !r.isMeta && !injected(b.text)) visit({ kind: "user", t, text: "" });
+    else if (b.type === "text" && !r.isMeta) said(b.text, t, visit);
     else if (b.type === "tool_use") {
       const input = b.input ?? {};
       visit({
@@ -130,26 +147,26 @@ function claudeRecord(r: any, _file: SessionFile, head: Head, visit: (e: Event) 
 
 function codexRecord(r: any, _file: SessionFile, head: Head, visit: (e: Event) => void) {
   const p = r.payload ?? {};
+  const t = Date.parse(r.timestamp);
   if (r.type === "session_meta") {
-    if (typeof p.cwd === "string") head.cwds.add(p.cwd);
     // A fork starts with a copy of its parent's records, including the parent's own session_meta.
-    for (const id of [p.id, p.session_id, p.parent_thread_id, p.forked_from_id, p.source?.subagent?.thread_spawn?.parent_thread_id]) {
-      if (typeof id === "string") head.relatives.add(id);
-    }
+    parent(head, p.id, true); parent(head, p.forked_from_id, true);
+    for (const id of [p.session_id, p.parent_thread_id, p.source?.subagent?.thread_spawn?.parent_thread_id]) parent(head, id, false);
+    moved(head, p.cwd, t, visit);
     return;
   }
-  if (r.type === "turn_context") { if (typeof p.cwd === "string") head.cwds.add(p.cwd); return; }
+  if (r.type === "turn_context") { moved(head, p.cwd, t, visit); return; }
   if (r.type !== "response_item") return;
-  const t = Date.parse(r.timestamp);
   if (p.type === "message") {
     const text = textOf(p.content);
     if (p.role === "assistant") visit({ kind: "text", t, text });
-    else if (p.role === "user" && !injected(text)) visit({ kind: "user", t, text: "" });
-  } else if (p.type === "custom_tool_call" || p.type === "function_call" || p.type === "local_shell_call") {
+    else if (p.role === "user") for (const part of Array.isArray(p.content) ? p.content : [p.content]) said(textOf([part]), t, visit);
+  } else if (p.type === "agent_message") visit({ kind: "note", t, text: JSON.stringify(p) });
+  else if (p.type === "custom_tool_call" || p.type === "function_call" || p.type === "local_shell_call") {
     const raw = typeof p.input === "string" ? p.input : typeof p.arguments === "string" ? p.arguments : JSON.stringify(p.action ?? {});
     const called = [...raw.matchAll(/tools\.(\w+)\(/g)].map((m) => m[1]);
     visit({
-      kind: "tool", t, id: p.call_id, name: [p.namespace, p.namespace && `${p.namespace}${p.name}`, p.name, ...called].filter(Boolean).join(" "), raw, files: [], cwd: [...head.cwds].at(-1) ?? "",
+      kind: "tool", t, id: p.call_id, name: [p.namespace, p.namespace && `${p.namespace}${p.name}`, p.name, ...called].filter(Boolean).join(" "), raw, files: [], cwd: head.cwd,
       commands: p.name === "exec" ? jsStrings(raw).filter((s) => !s.startsWith("*** Begin Patch"))
         : p.type === "local_shell_call" ? [(p.action?.command ?? []).at(-1) ?? ""] : jsStrings(raw),
     });

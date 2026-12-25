@@ -3,6 +3,7 @@ import { chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readF
 import { dirname, join } from "node:path";
 import type { Previous } from "./validate";
 import type { ScanCache } from "./filter";
+import type { Parent } from "./sessions";
 import type { Coverage } from "./pages";
 
 export type State = {
@@ -22,7 +23,9 @@ export type State = {
   scans: { key: string; files: ScanCache };
   /** Pairs of page versions that were compared. Missing in a state from before the page check. */
   pages?: Coverage;
-  relatives: Record<string, { size: number; mtimeMs: number; ids: string[] }>;
+  /** Used by older versions only. It stays empty, so that one of them can still read the file. */
+  relatives: object;
+  parents?: Record<string, { size: number; mtimeMs: number; parents: Parent[] }>;
 };
 
 export function directory(path: string): string {

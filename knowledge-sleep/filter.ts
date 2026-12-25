@@ -1,13 +1,14 @@
 /**
- * Decides which sessions may be used at all. The default answer is no.
- * A session is judged by its whole file and by every session it is related to.
+ * Decides which part of a session may be used. The default answer is no.
+ * A session has to start in a listed project. It may be used up to the first event that touches anything else.
  */
 import { Database } from "bun:sqlite";
 import type { Config } from "./config";
 import { routeTo } from "./config";
 import { askCalls, parseShell, readsPrivate, resultSources } from "./ask";
+import { inside, projectOf } from "./places";
 import { directories, workdirs } from "./shell";
-import { readSession, type SessionFile } from "./sessions";
+import { readSession, type Parent, type SessionFile } from "./sessions";
 
 /** Personal sources of `ask`. These hold on every instance, so they are not configurable. */
 const PRIVATE_SOURCE = [
@@ -19,14 +20,17 @@ const PRIVATE_RESULTS = new Set(["comms", "diary"]);
 /** This process must never read its own sessions. */
 const OWN = /knowledge-sleep/;
 
-export type Scan = { size: number; mtimeMs: number; reasons: string[]; relatives: string[]; asks: number };
+export type Scan = {
+  size: number; mtimeMs: number;
+  /** Whether it started in a listed project. */
+  origin: boolean;
+  /** The first event that must not be used, by its place in the file and its time. Null when there is none. */
+  until: { n: number; t: number } | null;
+  /** Why. Names of rules, never content. */
+  reasons: string[];
+  parents: Parent[]; asks: number;
+};
 export type ScanCache = Record<string, Scan>;
-
-const inside = (path: string, root: string) => path === root || path.startsWith(root + "/");
-
-export function projectOf(cwd: string, config: Config): string | null {
-  return config.projects.find((p) => p.paths.some((root) => inside(cwd, root)))?.name ?? null;
-}
 
 export class Filter {
   private deny: { name: string; re: RegExp }[];
@@ -37,78 +41,109 @@ export class Filter {
     this.route = routeTo(config.routing.config);
   }
 
-  private denied(text: string): string[] {
+  denied(text: string): string[] {
     return this.deny.filter((d) => d.re.test(text)).map((d) => `deny:${d.name}`);
   }
 
-  cwdReasons(cwds: Iterable<string>): string[] {
-    const reasons = new Set<string>();
-    let index = 0;
-    for (const cwd of cwds) {
-      this.denied(cwd).forEach((r) => reasons.add(r));
-      if (OWN.test(cwd)) reasons.add("own_process");
-      if (projectOf(cwd, this.config)) {
-        if (this.route(cwd) !== this.config.routing.repo) reasons.add("routed_elsewhere");
-      } else if (index === 0 || !this.config.scratch.some((s) => inside(cwd, s))) reasons.add("unlisted_directory");
-      index++;
-    }
-    if (!index) reasons.add("no_directory");
-    return [...reasons];
-  }
-
-  /** Directories that a command moved to. The client does not always record them. */
-  private visited(paths: Iterable<string>): string[] {
-    const inScratch = (p: string) => this.config.scratch.some((s) => inside(p, s));
-    return [...new Set([...paths].filter((p) => !inScratch(p)).flatMap((p) => this.cwdReasons([p])))];
+  /** Why a directory may not be worked in. A session can visit a scratch directory, but not start there. */
+  directory(path: string, start = false): string[] {
+    const reasons = this.denied(path);
+    if (OWN.test(path)) reasons.push("own_process");
+    if (projectOf(path, this.config)) { if (this.route(path) !== this.config.routing.repo) reasons.push("routed_elsewhere"); }
+    else if (start || !this.config.scratch.some((s) => inside(path, s))) reasons.push("unlisted_directory");
+    return reasons;
   }
 
   /** Reads one file completely. The result holds reasons and ids, never content. */
   scan(file: SessionFile): Scan {
-    const reasons = new Set<string>();
-    const visited = new Set<string>();
-    let asks = 0;
+    let n = 0, asks = 0, origin = false, until: Scan["until"] = null, reasons: string[] = [];
     const head = readSession(file, (e) => {
+      n++;
+      const why: string[] = [];
+      let commands: ReturnType<typeof parseShell>[] = [];
+      if (e.kind === "tool") {
+        commands = e.commands.map((c) => /\bask\b|\bcd\b|\bpushd\b|\bgit\b/.test(c) ? parseShell(c) : []);
+        asks += commands.reduce((sum, c) => sum + askCalls(c).length, 0);
+      }
+      if (until) return;
+      if (e.kind === "cwd") { why.push(...this.directory(e.text, n === 1)); origin ||= n === 1 && !why.length; }
+      else if (!origin) why.push("no_directory");
+      // The user may bring in private content before any tool touches it. The text itself is never used.
+      if (e.kind === "user" || e.kind === "note") { why.push(...this.denied(e.text)); if (OWN.test(e.text)) why.push("own_process"); }
       if (e.kind === "tool") {
         const text = e.raw + "\n" + e.commands.join("\n");
-        if (PRIVATE_SOURCE.some((re) => re.test(text))) reasons.add("private_source");
-        if (OWN.test(text)) reasons.add("own_process");
-        this.denied(e.name + "\n" + text).forEach((r) => reasons.add(r));
+        if (PRIVATE_SOURCE.some((re) => re.test(text)) || commands.some((c) => readsPrivate(c, text))) why.push("private_source");
+        if (OWN.test(text)) why.push("own_process");
+        why.push(...this.denied(e.name + "\n" + text));
         const started = /^(?:exec|shell|local_shell|unified_exec)/.test(e.name) ? workdirs(e.raw, e.cwd) : [];
-        started.forEach((d) => visited.add(d));
-        for (const c of e.commands) {
-          if (!/\bask\b|\bcd\b|\bpushd\b|\bgit\b/.test(c)) continue;
-          const commands = parseShell(c);
-          if (readsPrivate(commands, text)) reasons.add("private_source");
-          asks += askCalls(commands).length;
-          for (const d of directories(commands, started[0] ?? e.cwd)) visited.add(d);
-        }
-      } else if (e.kind === "result" && e.text.includes("ctx=") || e.kind === "result" && e.text.includes('"sources"')) {
-        if (resultSources(e.text).some((s) => PRIVATE_RESULTS.has(s))) reasons.add("private_source");
+        for (const d of [...started, ...commands.flatMap((c) => directories(c, started[0] ?? e.cwd))]) why.push(...this.directory(d));
       }
+      if (e.kind === "result" && (e.text.includes("ctx=") || e.text.includes('"sources"')) && resultSources(e.text).some((s) => PRIVATE_RESULTS.has(s))) why.push("private_source");
+      if (!why.length) return;
+      // A time that cannot be read is before everything.
+      until = { n, t: Number.isFinite(e.t) ? e.t : 0 }; reasons = why;
     });
-    this.visited(visited).forEach((r) => reasons.add(r));
-    this.cwdReasons(head.cwds).forEach((r) => reasons.add(r));
-    if (head.bad) reasons.add("unreadable_records");
-    return { size: file.size, mtimeMs: file.mtimeMs, reasons: [...reasons].sort(), relatives: [...head.relatives], asks };
+    if (!n) { until = { n: 0, t: 0 }; reasons = ["no_directory"]; }
+    if (head.bad) { until = { n: 0, t: 0 }; reasons = ["unreadable_records"]; }
+    return { size: file.size, mtimeMs: file.mtimeMs, origin, until, reasons: [...new Set(reasons)].sort(), asks, parents: [...head.parents].map(([id, inherits]) => ({ id, inherits })) };
   }
 }
 
-/** Parent, child and fork relations that T3 Code knows about. Throws when the database cannot be read. */
-export function threadLinks(path: string): [string, string][] {
+/** What T3 Code knows about its threads. An unreadable database throws. */
+export type Threads = {
+  /** Sessions of each thread, in the order in which they took it over. */
+  sessions: Map<string, string[]>;
+  /** Where the project of a thread is. */
+  root: Map<string, string>;
+  title: Map<string, string>;
+  parents: { child: string; parent: string; inherits: boolean }[];
+  /** Threads that exchanged messages. */
+  links: [string, string][];
+};
+/** Stands for a parent that is not known. It never has a session. */
+export const NOBODY = "nobody";
+
+export function readThreads(path: string): Threads {
   const db = new Database(path, { readonly: true });
   try {
     db.exec("PRAGMA busy_timeout=20000");
-    const links: [string, string][] = [];
-    for (const row of db.query("SELECT thread_id a, child_thread_id b FROM orchestration_v2_projection_subagents WHERE child_thread_id IS NOT NULL").all() as { a: string; b: string }[]) {
-      links.push([`t3:${row.a}`, `t3:${row.b}`]);
+    const all = <T>(q: string) => db.query(q).all() as T[];
+    const out: Threads = { sessions: new Map(), root: new Map(), title: new Map(), parents: [], links: [] };
+    const natives = new Map<string, string>();
+    const rows = all<{ id: string; thread: string; native: string | null; fork: string | null; run: number | null }>(`SELECT provider_thread_id id, thread_id thread, first_run_ordinal run,
+      json_extract(payload_json,'$.nativeThreadRef.nativeId') native, json_extract(payload_json,'$.forkedFrom.providerThreadId') fork
+      FROM orchestration_v2_projection_provider_threads ORDER BY first_run_ordinal IS NULL, first_run_ordinal`);
+    const previous = new Map<string, { id: string; run: number | null }[]>();
+    for (const r of rows) {
+      const id = r.native ?? `missing:${r.id}`;
+      natives.set(r.id, id);
+      const before = previous.get(r.thread) ?? [];
+      // A client that takes over a thread gets what was said before it. Without an order, each may have come first.
+      for (const b of before) if (b.id !== id) {
+        out.parents.push({ child: id, parent: b.id, inherits: true });
+        if (b.run === null || r.run === null || b.run === r.run) out.parents.push({ child: b.id, parent: id, inherits: true });
+      }
+      previous.set(r.thread, [...before, { id, run: r.run }]);
     }
-    const threads = db.query(`SELECT provider_thread_id id, thread_id a, json_extract(payload_json,'$.nativeThreadRef.nativeId') native,
-      json_extract(payload_json,'$.forkedFrom.providerThreadId') fork FROM orchestration_v2_projection_provider_threads`).all() as Record<"id" | "a" | "native" | "fork", string | null>[];
-    for (const row of threads) {
-      links.push([`provider:${row.id}`, `t3:${row.a}`]);
-      if (row.native) links.push([`provider:${row.id}`, row.native]);
-      if (row.fork) links.push([`provider:${row.id}`, `provider:${row.fork}`]);
+    for (const [thread, sessions] of previous) out.sessions.set(thread, sessions.map((s) => s.id));
+    for (const r of rows) if (r.fork) out.parents.push({ child: natives.get(r.id)!, parent: natives.get(r.fork) ?? NOBODY, inherits: true });
+    const spawned = (child: string, parent: string, inherits: boolean) => out.parents.push({ child: `t3:${child}`, parent: parent === NOBODY ? NOBODY : `t3:${parent}`, inherits });
+    for (const r of all<{ a: string; b: string }>("SELECT thread_id a, child_thread_id b FROM orchestration_v2_projection_subagents WHERE child_thread_id IS NOT NULL")) spawned(r.b, r.a, false);
+    const senders = new Map<string, string>();
+    for (const r of all<{ thread: string; sender: string }>(`SELECT thread_id thread, json_extract(payload_json,'$.senderThreadId') sender FROM orchestration_v2_projection_messages
+      WHERE role='user' AND json_extract(payload_json,'$.senderThreadId') IS NOT NULL ORDER BY created_at`)) {
+      if (r.sender === r.thread) continue;
+      if (!senders.has(r.thread)) senders.set(r.thread, r.sender);
+      out.links.push([`t3:${r.thread}`, `t3:${r.sender}`]);
     }
-    return links;
+    for (const r of all<{ id: string; by: string | null; parent: string | null; relation: string | null; root: string | null; title: string | null }>(`SELECT t.thread_id id, json_extract(t.payload_json,'$.title') title, json_extract(t.payload_json,'$.createdBy') by,
+      json_extract(t.payload_json,'$.lineage.parentThreadId') parent, json_extract(t.payload_json,'$.lineage.relationshipToParent') relation, p.workspace_root root
+      FROM orchestration_v2_projection_threads t LEFT JOIN projection_projects p USING (project_id)`)) {
+      if (r.root) out.root.set(`t3:${r.id}`, r.root);
+      if (r.title) out.title.set(`t3:${r.id}`, r.title);
+      if (r.parent) spawned(r.id, r.parent, r.relation !== "subagent");
+      else if (r.by === "agent") spawned(r.id, senders.get(r.id) ?? NOBODY, false); // Another agent opened it, and wrote its first message.
+    }
+    return out;
   } finally { db.close(); }
 }

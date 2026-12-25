@@ -38,7 +38,10 @@ export class Machine {
     this.page("wiki/people/someone.md", "# Someone\n\nCANARY_PERSON widget\n");
     this.git("init", "-q", "-b", "main"); this.commit("first");
     const db = new Database(join(h, "t3.sqlite"));
-    db.exec("CREATE TABLE orchestration_v2_projection_subagents(thread_id TEXT, child_thread_id TEXT); CREATE TABLE orchestration_v2_projection_provider_threads(provider_thread_id TEXT, thread_id TEXT, payload_json TEXT)");
+    db.exec(`CREATE TABLE orchestration_v2_projection_subagents(thread_id TEXT, child_thread_id TEXT); CREATE TABLE orchestration_v2_projection_provider_threads(provider_thread_id TEXT, thread_id TEXT, first_run_ordinal INTEGER, payload_json TEXT);
+      CREATE TABLE orchestration_v2_projection_threads(thread_id TEXT, project_id TEXT, payload_json TEXT); CREATE TABLE projection_projects(project_id TEXT, workspace_root TEXT);
+      CREATE TABLE orchestration_v2_projection_messages(thread_id TEXT, role TEXT, created_at TEXT, payload_json TEXT)`);
+    db.query("INSERT INTO projection_projects VALUES ('app', ?), ('other', ?)").run(join(h, "Projects/app"), join(h, "Projects/other"));
     db.close();
     const raw = {
       home: h,
@@ -66,12 +69,19 @@ export class Machine {
     return p.stdout.toString();
   }
   commit(message: string) { this.git("add", "--", "wiki"); this.git("commit", "-q", "-m", message); }
-  link(parent: string, child: string) {
+  t3(...rows: [string, ...(string | number | null)[]][]) {
     const db = new Database(join(this.home, "t3.sqlite"));
-    db.query("INSERT INTO orchestration_v2_projection_subagents VALUES (?,?)").run("p-" + parent, "c-" + child);
-    for (const [t, id] of [["p-" + parent, parent], ["c-" + child, child]] as const)
-      db.query("INSERT INTO orchestration_v2_projection_provider_threads VALUES (?,?,?)").run("pt-" + id, t, JSON.stringify({ nativeThreadRef: { nativeId: id } }));
+    for (const [table, ...values] of rows) db.query(`INSERT INTO ${table} VALUES (${values.map(() => "?").join(",")})`).run(...values);
     db.close();
+  }
+  /** A T3 thread with the sessions that ran in it, in order. */
+  thread(id: string, sessions: string[], o: { project?: string; payload?: object } = {}) {
+    this.t3(["orchestration_v2_projection_threads", id, o.project ?? "app", JSON.stringify(o.payload ?? {})],
+      ...sessions.map((s, i): [string, ...(string | number)[]] => ["orchestration_v2_projection_provider_threads", `pt-${id}-${s}`, id, i + 1, JSON.stringify({ nativeThreadRef: { nativeId: s } })]));
+  }
+  link(parent: string, child: string) {
+    this.thread("p-" + parent, [parent]); this.thread("c-" + child, [child]);
+    this.t3(["orchestration_v2_projection_subagents", "p-" + parent, "c-" + child]);
   }
 
   /** The fake client keeps its input in `seen/`, so a test can look for what must not be there. */

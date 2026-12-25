@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { clean } from "./clean";
 import type { Config } from "./config";
 import { askCalls, openedFiles, parseResults, parseShell, hidesAsk, READS_SESSION, showsSessions, type Problem, type Query } from "./ask";
+import { locate } from "./places";
 import { join, workdirs } from "./shell";
 import { readSession, type Client, type Event, type SessionFile } from "./sessions";
 
@@ -26,18 +27,6 @@ const TEXT_CHARS = 500;
 const words = (term: string) => new Set(term.toLowerCase().match(/[\p{L}\p{N}]{3,}/gu) ?? []);
 const related = (a: string, b: string) => { const other = words(b); return [...words(a)].some((w) => other.has(w)); };
 
-/** Position of a file inside its project, with worktree directories removed. */
-export function locate(path: string, config: Config): { project: string; path: string } | null {
-  for (const p of config.projects) for (const root of p.paths) {
-    if (!path.startsWith(root + "/")) continue;
-    let rel = path.slice(root.length + 1);
-    if (root.includes("/worktrees/")) rel = rel.replace(/^[^/]+\/?/, "");
-    rel = rel.replace(/^(?:.*\/)?\.worktrees\/[^/]+\//, "");
-    if (rel) return { project: p.name, path: rel };
-  }
-  return null;
-}
-
 /** Whether a file is one that the agent's words may be about: in a listed project, and not a page that is kept out. */
 function usableFile(path: string, config: Config, denied: RegExp[]): boolean {
   const at = locate(path, config);
@@ -47,17 +36,22 @@ function usableFile(path: string, config: Config, denied: RegExp[]): boolean {
 
 type Open = { queries: Query[]; opened: Opened[]; elsewhere: number; before: string; beforeWithheld: boolean; after: string; last: number };
 
-/**
- * `boundary` is a fixed point in time. Nothing after it is read, so a session that is still running gives the
- * same episodes tonight and tomorrow. `deferred` tells that an episode was still open at the boundary.
- */
-export function extract(file: SessionFile, project: string, config: Config, boundary: number, hasRelatives = false): { episodes: Episode[]; deferred: boolean } {
+export type Limits = {
+  /** A fixed point in time. Nothing after it is read, so a session that is still running gives the same episodes tonight and tomorrow. */
+  boundary: number;
+  /** The first event that must not be used, counted as in the scan. An episode that is open there is dropped whole. */
+  until?: number;
+  relatives?: boolean;
+};
+
+/** `deferred` tells that an episode was still open at the boundary. */
+export function extract(file: SessionFile, project: string, config: Config, { boundary, until = Infinity, relatives = false }: Limits): { episodes: Episode[]; deferred: boolean } {
   const episodes: Episode[] = [];
   const denied = config.deny.map((d) => new RegExp(d.pattern, "iu"));
   let open: Open | null = null, lastText = "";
   // Once text of other sessions came in, the agent may repeat it at any later point. This is never switched off.
   // A related session may have passed on what it read, so its relatives start this way.
-  let foreign = hasRelatives;
+  let foreign = relatives;
   const close = () => {
     if (!open) return;
     const e = open; open = null;
@@ -82,8 +76,15 @@ export function extract(file: SessionFile, project: string, config: Config, boun
       before, after, textWithheld: withheld,
     });
   };
+  let n = 0;
   const visit = (e: Event) => {
-    if (!(e.t < boundary)) return;
+    if (++n > until) return;
+    if (n === until) {
+      // Only what had ended before this event is kept. The user's next message ends an episode, whatever it says.
+      if (open && (e.kind === "user" || e.kind !== "result" && e.t - open.last > GAP_MS)) close();
+      open = null; return;
+    }
+    if (e.kind === "cwd" || e.kind === "note" || !(e.t < boundary)) return;
     if (open && e.t - open.last > GAP_MS && e.kind !== "result") close();
     if (e.kind === "user") { close(); lastText = ""; return; }
     if (e.kind === "text") {

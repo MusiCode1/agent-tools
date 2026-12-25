@@ -25,6 +25,7 @@ export type Summary = {
 
 const CATEGORY: Record<string, string> = { missing_knowledge: "ידע חסר", stale_knowledge: "ידע שהתיישן", hard_to_find: "מסמך שקשה למצוא", truncated_or_unused: "פלט שנקטע או ראיה שלא נוצלה", no_problem: "אין בעיה",
   contradiction: "סתירה בין דפים", superseded_reference: "הפניה למידע שהוחלף", superseded_instruction: "הוראה שהוחלפה" };
+const WAY = { clean: "סשן שכל משפחתו נקייה", related: "סשן נקי עם קרוב פסול", before: "החלק שלפני הנגיעה", related_before: "החלק שלפני הנגיעה, עם קרוב פסול" };
 const QUEUE: Record<string, string> = { changed: "דפים שהשתנו לאחרונה", history: "דפים היסטוריים ומי שמפנה אליהם", unscanned: "דפים שטרם נסרקו", given: "קבוצות שנבחרו ידנית" };
 const CONFIDENCE = { low: "נמוכה", medium: "בינונית", high: "גבוהה" };
 const STATUS = { complete: "הושלמה", analysis_skipped: "הניתוח דולג", analysis_failed: "הניתוח נכשל", failed: "נכשלה" };
@@ -34,6 +35,7 @@ const REASON: Record<string, string> = {
   "deny:identity_registry": "מרשם הזהויות", "deny:diary_vault": "כספת היומן ומרחבים אישיים", "deny:messages": "הודעות אישיות או העוזר האישי", "deny:mail_and_calendar": "דואר, יומן ודרייב",
   "deny:organization": "מאגר או מכונה ארגוניים", "deny:study": "חומר לימודים", "deny:personal_projects": "פרויקט אישי", "deny:search_experiments": "ניסויי ask",
   private_source: "מקור פרטי של ask", own_process: "התהליך הזה עצמו", unlisted_directory: "תיקייה שלא נרשמה", routed_elsewhere: "ניתוב שאינו טכני", no_directory: "בלי תיקיית עבודה", unreadable_records: "רשומות שלא נקראו",
+  denied_thread: "שרשור שהכותרת שלו או של אב שלו מתאימה לביטוי אסור", private_origin: "נפתח מסשן שלא ידוע שהתחיל בפרויקט מותר", inherited: "ממשיך היסטוריה של סשן פסול",
   schema: "מבנה שגוי", unknown_case: "מקרה לא קיים", target_path: "נתיב אסור", target_missing: "יעד לא קיים", quote_not_found: "ציטוט שאינו במקור", no_case_evidence: "בלי ראיה מהמקרה",
   stale_without_contradiction: "התיישנות בלי ראיה סותרת", private_content: "תוכן שדורש הסתרה", duplicate: "כפילות", one_sided: "בלי ציטוט משני הצדדים", no_groups: "אין דפים שטרם הושוו", over_limit: "מעבר למכסת ההצעות",
 };
@@ -75,12 +77,14 @@ export function markdown(s: Summary, { proposals, verdicts }: Part, bundle?: Bun
   proposals.forEach((p, i) => out.push(...show(p, i, bundle)));
   if (verdicts.length) out.push("### סיווג המקרים", "", "| מקרה | סיווג | נימוק |", "|---|---|---|", ...verdicts.map((v) => `| ${v.case} | ${CATEGORY[v.verdict]} | ${plain(v.reason)} |`), "");
   out.push("### ספירות", "", "| מדד | ערך |", "|---|---|",
-    ...(c ? [`| קבצים שהשתנו | ${c.files} |`, `| סשנים עם חיפוש | ${c.withSearch} |`, `| סשנים שהתקבלו | ${c.accepted} |`, `| נפסלו בגלל סשן קשור | ${c.rejectedByRelative} |`,
+    ...(c ? [`| קבצים שהשתנו | ${c.files} |`, `| סשנים עם חיפוש | ${c.withSearch} |`, `| סשנים שהתקבלו | ${c.accepted} |`, `| סשנים שנלקח רק החלק שלפני הנגיעה | ${c.partly} |`, `| אפיזודות שנפסלו בגלל מונח | ${c.rejectedTerms} |`,
+      ...Object.entries(c.searches).map(([way, n]) => `| חיפושים, ${WAY[way as keyof typeof WAY]} | ${n} |`),
       `| סשנים עם אפיזודה פתוחה, נדחו ללילה הבא | ${c.deferred} |`, `| אפיזודות חדשות | ${c.episodes} |`, `| אפיזודות שכבר נאספו | ${c.repeated} |`] : []),
     `| מקרים שנבחרו | ${s.selected ?? 0} |`, `| מהם מלילה קודם שלא נותח | ${s.carried ?? 0} |`, `| מקרים מלילה קודם שפג תוקפם בלי ניתוח | ${s.expiredCases ?? 0} |`, `| מקרים מלילה קודם שהסשן שלהם נפסל מאז | ${s.withdrawnCases ?? 0} |`, `| מקרים שנשארו בחוץ | ${s.leftOut ?? 0} |`, `| אפיזודות בלי סימן לבעיה | ${s.withoutSignal ?? 0} |`,
     `| נפסלו בהסתרה | ${s.rejectedByCleaning ?? 0} |`, `| לא נכנסו בתקציב הקלט | ${s.overBudget ?? 0} |`, `| הצעות מהמודל | ${s.proposed ?? 0} |`, `| הצעות שמוצגות | ${s.shown ?? 0} |`,
     `| מקרים בלי סיווג | ${s.unjudged ?? 0} |`, `| קומיטים בנתיבי הידע | ${s.commits ?? "לא נמדד"} |`, `| דפים בלי תאריך בדיקה מזוהה | ${s.undatedPages ?? "לא נמדד"} |`, "");
-  if (Object.keys(c?.rejected ?? {}).length) out.push("### סשנים שנפסלו", "", "סשן יכול להיפסל מכמה סיבות.", "", "| סיבה | סשנים |", "|---|---|", table(c!.rejected), "");
+  const refused = { ...c?.rejected, ...c?.rejectedByOrigin };
+  if (Object.keys(refused).length) out.push("### סשנים שנפסלו", "", "סשן יכול להיפסל מכמה סיבות. נספרת רק הנגיעה הראשונה.", "", "| סיבה | סשנים |", "|---|---|", table(refused), "");
   out.push(...rejectedTable(s.rejectedProposals));
   if (s.pages) out.push(...pagesPart(s.pages, pages ?? { proposals: [], verdicts: [] }, pages?.groups ?? []));
   out.push("## ההרצה", "", `- מכסה לפני: ${usage(s.quotaBefore)}`, `- מכסה אחרי: ${usage(s.quotaAfter)}`, `- מודל: ${s.model ?? "לא הופעל"}${s.effort ? ` · מאמץ ${s.effort}` : ""}`,

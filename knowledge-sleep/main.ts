@@ -78,7 +78,7 @@ function searches(n: Night, s: Summary, part: Part, at: (stage: string) => void)
   n.state = { ...n.state, pending: n.state.pending.filter((id) => !late.includes(id)) };
   const waiting = n.state.pending.filter((id) => id !== run).flatMap(stored);
   // The session went on since then, and the rules may have changed.
-  const carried = waiting.filter((c) => allowed(c.episode.session));
+  const carried = waiting.filter((c) => allowed(c.episode));
   s.withdrawnCases = waiting.length - carried.length;
   const old = new Set(carried.map((c) => c.episode.calls[0]));
   const all = rank([...promising, ...carried].map((c) => c.episode) as Episode[]);
