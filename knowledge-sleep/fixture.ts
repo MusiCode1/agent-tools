@@ -38,17 +38,17 @@ export class Machine {
     this.page("wiki/people/someone.md", "# Someone\n\nCANARY_PERSON widget\n");
     this.git("init", "-q", "-b", "main"); this.commit("first");
     const db = new Database(join(h, "t3.sqlite"));
-    db.exec(`CREATE TABLE orchestration_v2_projection_subagents(thread_id TEXT, child_thread_id TEXT); CREATE TABLE orchestration_v2_projection_provider_threads(provider_thread_id TEXT, thread_id TEXT, first_run_ordinal INTEGER, payload_json TEXT);
+    db.exec(`CREATE TABLE orchestration_v2_projection_subagents(thread_id TEXT, child_thread_id TEXT); CREATE TABLE orchestration_v2_projection_provider_threads(provider_thread_id TEXT, thread_id TEXT, first_run_ordinal INTEGER, last_run_ordinal INTEGER, payload_json TEXT);
       CREATE TABLE orchestration_v2_projection_threads(thread_id TEXT, project_id TEXT, payload_json TEXT); CREATE TABLE projection_projects(project_id TEXT, workspace_root TEXT);
       CREATE TABLE orchestration_v2_projection_messages(thread_id TEXT, role TEXT, created_at TEXT, payload_json TEXT)`);
-    db.query("INSERT INTO projection_projects VALUES ('app', ?), ('other', ?)").run(join(h, "Projects/app"), join(h, "Projects/other"));
+    db.query("INSERT INTO projection_projects VALUES ('app', ?), ('other', ?), ('general', ?)").run(join(h, "Projects/app"), join(h, "Projects/other"), join(h, "Projects/general"));
     db.close();
     const raw = {
       home: h,
       stateDir: join(h, "state"), sessions: { claude: join(h, "claude/projects"), codex: [join(h, "codex/sessions"), join(h, "codex/archived")] },
       t3Database: join(h, "t3.sqlite"), routing: { config: join(h, "routing.json"), repo: "tech" },
       projects: [{ name: "kb", paths: [join(h, "Projects/kb"), join(h, "worktrees/kb")] }, { name: "app", paths: [join(h, "Projects/app")] }],
-      scratch: ["/tmp/scratch"], deny: [{ name: "diary_vault", pattern: "diary-place" }, { name: "messages", pattern: "\\bchatcli\\b|mcp__mail" }],
+      parents: [join(h, "Projects/general")], scratch: ["/tmp/scratch"], deny: [{ name: "diary_vault", pattern: "diary-place" }, { name: "messages", pattern: "\\bchatcli\\b|mcp__mail" }, { name: "experiments", pattern: "lab-run", keepBefore: true }, { name: "personal_life", pattern: "wedding", words: true }],
       knowledge: { repo: this.repo, ref: "origin/main", include: ["wiki/"], exclude: ["wiki/people/"], commits: ["wiki"] },
       claude: { bin: join(h, "bin/claude"), account: "agent@example.test", model: "model-x", effort: "high", minFreePercent: 20, timeoutSeconds: 20 },
       limits: { cases: 20, proposals: 5, inputChars: 100_000, rawDays: 14 },
@@ -76,8 +76,8 @@ export class Machine {
   }
   /** A T3 thread with the sessions that ran in it, in order. */
   thread(id: string, sessions: string[], o: { project?: string; payload?: object } = {}) {
-    this.t3(["orchestration_v2_projection_threads", id, o.project ?? "app", JSON.stringify(o.payload ?? {})],
-      ...sessions.map((s, i): [string, ...(string | number)[]] => ["orchestration_v2_projection_provider_threads", `pt-${id}-${s}`, id, i + 1, JSON.stringify({ nativeThreadRef: { nativeId: s } })]));
+    this.t3(["orchestration_v2_projection_threads", id, o.project ?? "app", JSON.stringify({ lineage: {}, createdBy: "user", title: "", ...o.payload })],
+      ...sessions.map((s, i): [string, ...(string | number)[]] => ["orchestration_v2_projection_provider_threads", `pt-${id}-${s}`, id, i + 1, i + 1, JSON.stringify({ nativeThreadRef: { nativeId: s }, forkedFrom: null })]));
   }
   link(parent: string, child: string) {
     this.thread("p-" + parent, [parent]); this.thread("c-" + child, [child]);

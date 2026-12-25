@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterAll, describe, expect, test } from "bun:test";
-import { appendFileSync, existsSync, readFileSync, readdirSync, renameSync, rmSync, statSync, utimesSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, readdirSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { askCalls, parseResults, resultSources } from "./ask";
 import { clean } from "./clean";
@@ -61,10 +61,10 @@ for (const client of ["claude", "codex"] as const) describe(`${client} sessions`
       { run: 'ask "widget"', out: ask("widget") }, search, { read: join(m.repo, "wiki/tools/widget.md") }, { text: "It is there." }] });
     const { episodes, counts } = gather(m);
     expect(counts).toMatchObject({ accepted: 1, episodes: 1, rejected: {} });
-    expect(episodes[0]).toMatchObject({ client, project: "app", before: "Looking for the port.", after: "It is there.", opened: [{ project: "kb", path: "wiki/tools/widget.md" }] });
+    expect(episodes[0]).toMatchObject({ client, project: "app", opened: [{ project: "kb", path: "wiki/tools/widget.md" }] });
     expect(episodes[0]!.queries.map((q) => [q.term, q.problems, q.paths])).toEqual([["widget", ["zero"], []], ["widget port", [], ["kb/wiki/tools/gear.md"]]]);
     expect(score(episodes[0]!).signals).toEqual(["zero_results", "reformulated", "opened_file_never_listed"]);
-    expect(JSON.stringify(episodes)).not.toContain("CANARY");
+    expect(JSON.stringify(episodes)).not.toMatch(/CANARY|Looking|It is there/);
   });
 
   test("a user message, a long pause and a new subject each start another episode", () => {
@@ -102,7 +102,7 @@ for (const client of ["claude", "codex"] as const) describe(`${client} sessions`
     expect(Object.keys(counts.rejected)).toContain(reason);
   });
 
-  test("a private relative does not refuse a clean session, but the agent's text is withheld", () => {
+  test("a private relative does not refuse a clean session", () => {
     const m = machine();
     m.session({ client, id: uuid(1), steps: [{ text: "CANARY" }, search] });
     m.session({ client, id: uuid(2), steps: [{ text: "x" }], start: NOW - 90 * 24 * HOUR });
@@ -115,9 +115,8 @@ for (const client of ["claude", "codex"] as const) describe(`${client} sessions`
     expect(JSON.stringify(episodes)).not.toContain("CANARY");
   });
 
-  const before: [string, Step][] = [["a private path", { run: "ls /mnt/diary-place" }], ["a directory that is not listed", { run: "cd /srv/other" }], ["a private tool", { tool: "mcp__mail_read", input: {} }],
-    ["private results", { run: "./script", out: ask("x", { sources: "comms" }) }], ["words of the user", { user: "look in diary-place" }], ["a notice in the user's name", { user: "<task-notification>diary-place</task-notification>" }]];
-  test("only what ended before the first private event is taken, also on later nights", () => {
+  const before: [string, Step][] = [["a directory that is not listed", { run: "cd /srv/other" }], ["an experiment", { run: "ls lab-run" }], ["words of the user", { user: "look in lab-run" }], ["a notice in the user's name", { user: "<task-notification>lab-run</task-notification>" }]];
+  test("only what ended before the first event outside the projects is taken, also on later nights", () => {
     for (const [name, event] of before) {
       const m = machine(), late: Step = { run: "ask 'CANARY late'", out: ask("CANARY late") };
       m.session({ client, id: uuid(1), steps: [search, { user: "next" }, late, ...("user" in event && !event.user.startsWith("<") ? [{ user: "x" }] : []), event, { user: "next" }, late] });
@@ -131,18 +130,42 @@ for (const client of ["claude", "codex"] as const) describe(`${client} sessions`
     }
   });
 
+  const subject: [string, Step][] = [["a private path", { run: "ls /mnt/diary-place" }], ["a private tool", { tool: "mcp__mail_read", input: {} }], ["private results", { run: "./script", out: ask("x", { sources: "comms" }) }],
+    ["words of the user", { user: "look in diary-place" }], ["ordinary words of the user", { user: "the wedding" }], ["ordinary words in a search", { run: "ask 'wedding list'" }], ["words after a reminder", { user: "<system-reminder>x</system-reminder>\nlook in diary-place" }],
+    ["words after a caveat", { user: "Caveat: look in diary-place" }], ["a decoded line break", { tool: "Agent", input: { prompt: "first\nchatcli sync" } }]];
+  test("a private subject leaves nothing, also of what came long before and when another event came first", () => {
+    for (const [name, event] of subject) for (const first of [[], [{ run: "cd /srv/other" }]] as Step[][]) {
+      const m = machine();
+      m.session({ client, id: uuid(1), steps: [search, { user: "next" }, { wait: HOUR }, ...first, event] });
+      expect([name, gather(m).counts]).toMatchObject([name, { partly: 0, accepted: 0, episodes: 0 }]);
+    }
+    const m = machine(); // Ordinary words are common in code.
+    m.session({ client, id: uuid(1), steps: [search, { run: "cat wedding.ts" }] });
+    expect(gather(m).counts.accepted).toBe(1);
+  });
+
+  test("the answer to a question is judged as the user's words", () => {
+    const m = machine(), path = m.session({ client, id: uuid(1), steps: [search, { tool: client === "claude" ? "AskUserQuestion" : "request_user_input", input: { q: "where?" } }] });
+    const lines = readFileSync(path, "utf8").trim().split("\n"), last = JSON.parse(lines.pop()!);
+    if (client === "claude") last.message.content[0].content = "the wedding"; else last.payload.output = [{ type: "input_text", text: "the wedding" }];
+    writeFileSync(path, [...lines, JSON.stringify(last)].join("\n") + "\n"); utimesSync(path, (NOW - HOUR) / 1000, (NOW - HOUR) / 1000);
+    expect(gather(m).counts.rejected).toEqual({ "deny:personal_life": 1 });
+  });
+
+  test("another file of the same session sets the limit too", () => {
+    for (const [event, left] of [["ls /diary-place", 0], ["cd /srv/other", 1]] as const) {
+      const m = machine();
+      m.session({ client, id: uuid(1), dir: client === "claude" ? "-one" : "2030/01/09", start: NOW - 9 * HOUR, steps: [search, { user: "next" }, { run: event }] });
+      m.session({ client, id: uuid(1), steps: [{ run: "ask 'CANARY later'", out: ask("CANARY later") }] });
+      const { episodes } = gather(m);
+      expect([event, episodes.length, JSON.stringify(episodes).includes("CANARY")]).toEqual([event, left, false]);
+    }
+  });
+
   test("a start that is not listed leaves nothing, and neither does an event without a time", () => {
     const m = machine();
     m.session({ client, id: uuid(1), cwd: join(m.home, "Projects/other"), steps: [search, { user: "next" }, search] });
     expect(gather(m).counts).toMatchObject({ partly: 0, accepted: 0, rejected: { unlisted_directory: 1 } });
-  });
-
-  test("withholds agent text after results from another project", () => {
-    const m = machine();
-    m.session({ client, id: uuid(1), steps: [{ text: "Written before." }, { run: "ask widget", out: ask("widget", { projects: ["elsewhere"] }) }, { text: "CANARY" }] });
-    const { episodes } = gather(m);
-    expect(episodes[0]!.textWithheld).toBe(true);
-    expect(JSON.stringify(episodes)).not.toContain("CANARY");
   });
 
   test("a damaged record refuses the session, and a line still being written does not", () => {
@@ -181,6 +204,8 @@ describe("findings of the review", () => {
       ["parent elsewhere", "private_origin", (m) => { other(m); m.thread("p", [uuid(2)]); m.thread("c", [uuid(1)], { payload: child }); }],
       ["project of the parent elsewhere", "private_origin", (m) => { good(m); m.thread("p", [uuid(2)], { project: "other" }); m.thread("c", [uuid(1)], { payload: child }); }],
       ["parent of a client that is not read", null, (m) => { m.thread("p", [uuid(8)]); m.thread("c", [uuid(1)], { payload: child }); }],
+      ["parent in a general directory", null, (m) => { m.session({ client: "codex", id: uuid(2), cwd: join(m.home, "Projects/general"), steps: [search] }); m.thread("p", [uuid(2)], { project: "general" }); m.thread("c", [uuid(1)], { payload: child }); }],
+      ["fork from a general directory", "inherited", (m) => { m.session({ client: "codex", id: uuid(2), cwd: join(m.home, "Projects/general"), steps: [search] }); m.thread("p", [uuid(2)], { project: "general" }); m.thread("c", [uuid(1)], { payload: { lineage: { parentThreadId: "p", relationshipToParent: "fork" } } }); }],
       ["parent that is gone", "private_origin", (m) => { m.thread("c", [uuid(1)], { payload: child }); }],
       ["grandparent elsewhere", "private_origin", (m) => { good(m); m.thread("g", [uuid(9)], { project: "other" }); m.thread("p", [uuid(2)], { payload: { lineage: { parentThreadId: "g", relationshipToParent: "subagent" } } }); m.thread("c", [uuid(1)], { payload: child }); }],
       ["opened by an unknown agent", "private_origin", (m) => m.thread("c", [uuid(1)], { payload: { createdBy: "agent" } })],
@@ -191,6 +216,8 @@ describe("findings of the review", () => {
       ["fork of a thread that was rejected", "inherited", (m) => { m.session({ client: "codex", id: uuid(2), steps: [{ run: "ls /diary-place" }] }); m.thread("p", [uuid(2)]); m.thread("c", [uuid(1)], { payload: { lineage: { parentThreadId: "p", relationshipToParent: "fork" } } }); }],
       ["fork of a session that is gone", "inherited", (m) => { m.thread("p", [uuid(8)]); m.thread("c", [uuid(1)], { payload: { lineage: { parentThreadId: "p", relationshipToParent: "fork" } } }); }],
       ["took over a thread from a rejected session", "inherited", (m) => { m.session({ client: "claude", id: uuid(2), steps: [{ run: "ls /diary-place" }] }); m.thread("c", [uuid(2), uuid(1)]); }],
+      ["a rejected session in between", "inherited", (m) => { m.session({ client: "claude", id: uuid(2), steps: [{ run: "ls /diary-place" }] }); m.thread("c", [uuid(1), uuid(2)]);
+        const db = new Database(join(m.home, "t3.sqlite")); db.exec(`UPDATE orchestration_v2_projection_provider_threads SET last_run_ordinal=3 WHERE provider_thread_id='pt-c-${uuid(1)}'`); db.close(); }],
       ["a rejected session took over later", null, (m) => { m.session({ client: "claude", id: uuid(2), steps: [{ run: "ls /diary-place" }] }); m.thread("c", [uuid(1), uuid(2)]); }],
     ];
     for (const [name, reason, prepare] of cases) {
@@ -219,14 +246,14 @@ describe("findings of the review", () => {
   test("a message that was sent while the agent worked is judged", () => {
     const m = machine(), path = m.session({ client: "claude", id: uuid(1), steps: [search, { user: "next" }, search] });
     const lines = readFileSync(path, "utf8").trim().split("\n");
-    lines.splice(4, 0, JSON.stringify({ type: "attachment", timestamp: new Date(NOW - 5 * HOUR + 3500).toISOString(), attachment: { type: "queued_command", commandMode: "prompt", prompt: "see diary-place" } }));
+    lines.splice(4, 0, JSON.stringify({ type: "attachment", timestamp: new Date(NOW - 5 * HOUR + 3500).toISOString(), attachment: { type: "queued_command", commandMode: "prompt", prompt: "see lab-run" } }));
     m.file("claude/projects/-app/" + basename(path), lines.join("\n") + "\n"); utimesSync(path, (NOW - HOUR) / 1000, (NOW - HOUR) / 1000);
     expect(gather(m).counts).toMatchObject({ partly: 1, episodes: 1 });
   });
 
   test("standing instructions do not count as words of the user", () => {
     const m = machine();
-    m.session({ client: "codex", id: uuid(1), steps: [{ user: "# AGENTS.md instructions\ndiary-place" }, { user: "<environment_context>diary-place</environment_context>" }, search] });
+    m.session({ client: "codex", id: uuid(1), steps: [{ user: "# AGENTS.md instructions for /x\n\n<INSTRUCTIONS>\ndiary-place\n</INSTRUCTIONS>" }, { user: "<environment_context>diary-place</environment_context>" }, search] });
     expect(gather(m).counts.accepted).toBe(1);
   });
 
@@ -256,39 +283,31 @@ describe("findings of the review", () => {
     for (const f of [seen(m), ...files(join(m.home, "state")).map((f) => readFileSync(f, "utf8"))]) expect(f).not.toContain("CANARY");
   });
 
-  test("withheld text does not come back in a later episode", () => {
-    const later: Step[] = [{ text: "CANARY" }, { wait: HOUR }, search, { text: "CANARY" }];
-    const sources: Step[] = [{ run: "ask --sessions widget", out: ask("widget", { projects: ["elsewhere"] }) }, { run: "ask widget | tail", out: "x" },
-      { run: "~/.local/bin/ask session abc" }, { run: "cat ~/.codex/sessions/2030/a.jsonl" }, { tool: "mcp__t3__t3_thread_read", input: {} }];
-    for (const client of ["claude", "codex"] as const) for (const source of sources) {
-      const m = machine();
-      m.session({ client, id: uuid(1), steps: [source, ...later] });
-      const { episodes } = gather(m);
-      expect(episodes.length).toBeGreaterThan(0);
-      expect(JSON.stringify(episodes)).not.toContain("CANARY");
-    }
-  });
-
   test("Codex: a working directory that is not listed, and the namespace of a tool", () => {
     const m = machine();
     m.session({ client: "codex", id: uuid(1), steps: [search, { run: "ls", workdir: "/srv/other" }] });
     expect(gather(m).counts.rejected).toEqual({ unlisted_directory: 1 });
     const path = m.session({ client: "codex", id: uuid(1), steps: [search] });
-    appendFileSync(path, JSON.stringify({ timestamp: new Date(NOW - HOUR).toISOString(), type: "response_item", payload: { type: "function_call", namespace: "mcp__mail", name: "_find", call_id: "z", arguments: "{}" } }) + "\n");
+    appendFileSync(path, JSON.stringify({ timestamp: new Date(NOW - HOUR).toISOString(), type: "response_item", payload: { type: "function_call", namespace: "lab-", name: "run", call_id: "z", arguments: "{}" } }) + "\n");
     utimesSync(path, (NOW - HOUR) / 1000, (NOW - HOUR) / 1000);
     expect(gather(m).counts).toMatchObject({ partly: 1, accepted: 0, episodes: 1 }); // The search was over hours before.
   });
 
-  test("a waiting case stays when its session became private later, is dropped when the session was refused whole, and counted when it expired", () => {
+  test("a waiting case stays when its session went elsewhere later, is dropped when its subject is private or the session was refused whole, and counted when it expired", () => {
     const m = machine();
     const empty: Step = { run: "ask widget", out: ask("widget") };
     const path = m.session({ client: "codex", id: uuid(1), steps: [empty] });
     m.client({ used: 90 });
     run(m);
-    appendFileSync(path, JSON.stringify({ timestamp: new Date(NOW + 15 * HOUR).toISOString(), type: "response_item", payload: { type: "function_call", name: "x", call_id: "z", arguments: "diary-place" } }) + "\n");
+    appendFileSync(path, JSON.stringify({ timestamp: new Date(NOW + 15 * HOUR).toISOString(), type: "response_item", payload: { type: "function_call", name: "x", call_id: "z", arguments: "lab-run" } }) + "\n");
     expect(run(m, { now: NOW + 24 * HOUR })).toMatchObject({ carried: 1, withdrawnCases: 0, selected: 1 });
     m.thread("c", [uuid(1)], { payload: { createdBy: "agent" } });
     expect(run(m, { now: NOW + 48 * HOUR })).toMatchObject({ carried: 0, withdrawnCases: 1, selected: 0 });
+    const p = machine(), file = p.session({ client: "codex", id: uuid(1), steps: [empty] });
+    p.client({ used: 90 });
+    run(p);
+    appendFileSync(file, JSON.stringify({ timestamp: new Date(NOW + 15 * HOUR).toISOString(), type: "realtime_item", payload: { type: "transcript_segment", role: "user", text: "the wedding" } }) + "\n");
+    expect(run(p, { now: NOW + 24 * HOUR })).toMatchObject({ carried: 0, withdrawnCases: 1, selected: 0 });
     const n = machine();
     n.session({ client: "codex", id: uuid(1), steps: [empty] });
     n.client({ used: 90 });
@@ -325,50 +344,6 @@ describe("findings of the review", () => {
     expect(find(source, "first line the last")).toBeNull();
   });
 
-  test("text is withheld after any printed part of an old session or of a page that is kept out", () => {
-    const hits = ask("widget", { projects: ["app"] });
-    const sources: Step[] = [{ run: "ask widget", out: hits }, { run: "(ask --sessions widget)", out: hits }, { run: 'bash -c "ask widget"', out: hits }, { run: "ssh host ask widget", out: "x" },
-      { run: 'ssh host "ask widget"', out: "x" }, { run: "echo widget | xargs ask", out: "x" }, { run: "./script", out: hits }, { run: "./script", out: "  2030-01-01 10:00 · app · codex · user    ask session abc" },
-      { tool: "mcp__drive_coding__session_state", input: {} }, { run: "find ~/.codex -name '*.jsonl'" }, { run: "ls ~/.claude" },
-      { run: "ask --docs widget", out: ask("widget", { paths: ["wiki/people/someone.md"] }) }, { run: "ask --docs widget", out: ask("widget", { paths: ["Projects/elsewhere/a.md"] }) }, { read: "/srv/elsewhere/a.md" }];
-    for (const client of ["claude", "codex"] as const) for (const source of sources) {
-      const m = machine();
-      m.session({ client, id: uuid(1), steps: [source, { text: "CANARY" }, { wait: HOUR }, search, { text: "CANARY" }] });
-      const { episodes } = gather(m);
-      expect(episodes.length).toBeGreaterThan(0);
-      expect([source, JSON.stringify(episodes).includes("CANARY")]).toEqual([source, false]);
-    }
-  });
-
-  test("text is withheld after a search whose output was not seen whole, also when the subject changes", () => {
-    const other: Step = { run: 'ask --docs "gear"', out: ask("gear", { paths: ["wiki/tools/gear.md"] }) };
-    const header = ask("widget", { projects: ["app"] }).split("\n")[0]!;
-    const sources: Step[][] = [[{ run: "ask widget > out.txt" }, { read: join("/tmp/scratch", "out.txt") }], [{ run: "ask --docs widget | tail -3", out: "x" }],
-      [{ run: "ask --docs widget | head -9", out: ask("widget", { paths: ["wiki/tools/gear.md"] }) }], [{ run: "./script", out: header }],
-      [{ run: "cat wiki/people/*.md" }], [{ run: "git show main:wiki/people/someone.md" }]];
-    for (const client of ["claude", "codex"] as const) for (const source of sources) {
-      const m = machine();
-      m.session({ client, id: uuid(1), steps: [...source, { text: "CANARY" }, other, { text: "CANARY" }] });
-      expect([source, JSON.stringify(gather(m).episodes).includes("CANARY")]).toEqual([source, false]);
-    }
-  });
-
-  test("text of related sessions is withheld in both", () => {
-    const m = machine();
-    for (const n of [1, 2]) m.session({ client: "codex", id: uuid(n), steps: [{ text: "CANARY" }, search] });
-    expect(JSON.stringify(gather(m).episodes)).toContain("CANARY");
-    m.link(uuid(1), uuid(2));
-    const { episodes } = gather(m);
-    expect(episodes).toHaveLength(2);
-    expect(JSON.stringify(episodes)).not.toContain("CANARY");
-  });
-
-  test("text from before the old sessions were printed is kept", () => {
-    const m = machine();
-    m.session({ client: "codex", id: uuid(1), steps: [{ text: "Looking." }, { run: "ask widget", out: ask("widget", { projects: ["app"] }) }, { text: "CANARY" }] });
-    expect(gather(m).episodes[0]).toMatchObject({ before: "Looking.", after: "", textWithheld: true });
-  });
-
   test("a directory that is not listed is found in every form", () => {
     for (const client of ["claude", "codex"] as const) for (const run of ["git -C /srv/other log", "git -c a=b -C /srv/other log", "(cd /srv/other && ls)", "bash -lc 'cd /srv/other && ls'", "eval 'cd /srv/other'"]) {
       const m = machine();
@@ -398,6 +373,33 @@ describe("findings of the review", () => {
     expect(gather(m).counts).toMatchObject({ accepted: 2, searches: { clean: 2 } });
     m.t3(["orchestration_v2_projection_subagents", "p-" + uuid(1), "c-unknown"]);
     expect(gather(m).counts).toMatchObject({ accepted: 2, searches: { related: 2 } });
+  });
+
+  test("a message from another machine makes a session doubtful, and a T3 database of another format stops the collection", () => {
+    const m = machine();
+    m.session({ client: "codex", id: uuid(1), steps: [search] }); m.thread("c", [uuid(1)]);
+    expect(gather(m).counts.searches).toEqual({ clean: 1 });
+    m.t3(["orchestration_v2_projection_messages", "c", "user", "2030", JSON.stringify({ linkedSender: { threadId: "far" } })]);
+    expect(gather(m).counts.searches).toEqual({ related: 1 });
+    m.t3(["orchestration_v2_projection_threads", "d", "app", JSON.stringify({ lineage: {}, title: "" })]);
+    expect(() => gather(m)).toThrow("another format");
+  });
+
+  test("words of a search that no document uses are hidden from the model, and names of code that documents use are not", () => {
+    const m = machine();
+    m.page("wiki/tools/gear.md", "# Gear\n\nThe widget listens to requestTimeout. המכשיר נמצא במטבח.\n"); m.commit("second"); m.git("fetch", "-q", "origin");
+    m.session({ client: "codex", id: uuid(1), steps: [{ run: "ask --project Grubnik 'Widget Zebulon Karpaty request מטבח ולמטבח זבולון 42'", out: ask("Widget Zebulon Karpaty request מטבח ולמטבח זבולון 42") }] });
+    expect(run(m).status).toBe("complete");
+    expect(seen(m)).toContain("query 1: Widget [word] request מטבח ולמטבח [word] 42\n");
+    expect(seen(m)).toContain("flags: --project=[word]");
+    for (const f of files(join(m.home, "state/reports"))) expect(readFileSync(f, "utf8")).not.toMatch(/Zebulon|Karpaty|Grubnik|זבולון/);
+  });
+
+  test("a copied Claude session names its source", () => {
+    const m = machine(), path = m.session({ client: "claude", id: uuid(1), steps: [search] });
+    m.session({ client: "claude", id: uuid(2), steps: [{ run: "ls /diary-place" }] });
+    writeFileSync(path, readFileSync(path, "utf8").trim().split("\n").map((l) => JSON.stringify({ ...JSON.parse(l), forkedFrom: { sessionId: uuid(2), messageUuid: uuid(77) } })).join("\n") + "\n"); utimesSync(path, (NOW - HOUR) / 1000, (NOW - HOUR) / 1000);
+    expect(gather(m).counts.rejectedByOrigin).toEqual({ inherited: 1 });
   });
 
   test("a section under a denied heading is left out, and a document with a denied front matter", () => {
@@ -526,7 +528,6 @@ describe("analysis", () => {
     ["no_case_evidence", { evidence: [{ source: "D1", quote: "The widget listens on port 1111.", shows: "x" }] }],
     ["stale_without_contradiction", { evidence: [{ source: "C1", quote: "query 1: widget port", shows: "x" }] }],
     ["stale_without_contradiction", { evidence: [{ source: "C1", quote: "query 1: widget port", shows: "x" }, { source: "D1", quote: "The widget listens on port 1111.", shows: "x" }] }],
-    ["stale_without_contradiction", { evidence: [{ source: "C1", quote: "agent before the search: [none]", shows: "x" }, { source: "D1", quote: "The widget listens on port 1111.", shows: "x" }] }],
     ["private_content", { change: "write to someone@example.test" }],
   ];
   test("drops proposals that cannot be proved, by reason", () => {
@@ -549,13 +550,6 @@ describe("privacy", () => {
     expect(clean("mail a.b@example.test, call 050-123-4567, id 123456789")).toBe("mail [email], call [phone], id [number]");
     expect(() => clean("-----BEGIN PRIVATE KEY-----\nabc")).toThrow();
     expect(clean("ghp_" + "a1B2".repeat(9))).not.toContain("a1B2");
-  });
-
-  test("a secret at the cutting point is not left in half", () => {
-    const m = machine();
-    const token = "ghp_" + "Zz9Yy8Xx7W".repeat(4);
-    m.session({ client: "claude", id: uuid(1), steps: [{ text: token + " " + "x".repeat(480) }, search, { text: "y".repeat(480) + " " + token }] });
-    expect(JSON.stringify(gather(m).episodes)).not.toMatch(/Zz9Yy8|Xx7W/);
   });
 
   test("markers of forbidden content reach neither the model, the reports, the output nor the repository", () => {

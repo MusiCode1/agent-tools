@@ -54,7 +54,7 @@ export function family(files: Map<string, unknown[]>, scan: (id: string) => Scan
       return root !== undefined && listed(root) && sessions.every((s) => !files.has(s) || startedWell(s));
     }
     // A session of a client that is not read here still has a thread with a project.
-    return files.has(id) ? judge(id).every((s) => s.origin) : (threadOf.get(id) ?? []).some((t) => { const root = threads!.root.get(t); return root !== undefined && listed(root); });
+    return files.has(id) ? judge(id).every((s) => s.parent) : (threadOf.get(id) ?? []).some((t) => { const root = threads!.root.get(t); return root !== undefined && listed(root); });
   };
   const clean = (id: string): boolean => isThread(id) ? sessionsOf(id).length > 0 && sessionsOf(id).every(clean) : files.has(id) && judge(id).every((s) => !s.until);
 

@@ -107,7 +107,7 @@ export const coveredLinks = (covered: Coverage, pages: Map<string, Page>) => {
 };
 
 export function bundlePages(groups: Iterable<Omit<Group, "id">>, pages: Map<string, Page>, config: Config, limits: { inputChars: number; pageChars: number }): PageBundle {
-  const deny = config.deny.map((d) => new RegExp(d.pattern, "iu"));
+  const deny = config.deny.filter((d) => !d.words).map((d) => new RegExp(d.pattern, "iu"));
   const denied = (s: string) => deny.some((re) => re.test(s));
   const sources = new Map<string, Source>(), refused = new Set<string>(), cut = new Set<string>(), cases: Group[] = [];
   const source = (path: string): Source | null => {

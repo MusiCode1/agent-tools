@@ -3,6 +3,7 @@ import { clean } from "./clean";
 import type { Config } from "./config";
 import type { Episode } from "./episodes";
 import type { Knowledge } from "./knowledge";
+import { hideUnknown, vocabulary } from "./vocabulary";
 
 export type Case = { id: string; episode: Episode; score: number; signals: string[] };
 /** `lines` keeps the line number in the source file. A case has none. */
@@ -63,7 +64,7 @@ function excerpt(body: string, terms: string[], denied: (s: string) => boolean):
 }
 
 export function build(ranked: Omit<Case, "id">[], knowledge: Knowledge, commits: ReturnType<Knowledge["commits"]>, config: Config): Bundle {
-  const deny = config.deny.map((d) => new RegExp(d.pattern, "iu"));
+  const deny = config.deny.filter((d) => !d.words).map((d) => new RegExp(d.pattern, "iu")), words = config.deny.map((d) => new RegExp(d.pattern, "iu"));
   const denied = (s: string) => deny.some((re) => re.test(s));
   const inRepo = config.knowledge.repo.split("/").pop()!;
   const relative = (path: string) => path.startsWith(inRepo + "/") ? path.slice(inRepo.length + 1) : "";
@@ -71,6 +72,12 @@ export function build(ranked: Omit<Case, "id">[], knowledge: Knowledge, commits:
   /** A listed path comes from printed text, so only a real page of the knowledge base is repeated. */
   const showListed = (path: string) => visible(relative(path)) ? clean(relative(path)) : `[another file in ${path.split("/")[0]}]`;
   const showOpened = (project: string, path: string) => project === inRepo ? visible(path) ? clean(path) : "[path withheld]" : denied(path) ? "[path withheld]" : clean(path);
+  const known = ranked.length ? vocabulary(knowledge.pages().flatMap(({ path, body }) => {
+    const lines = body.split("\n"), p = denied(path) ? null : permitted(lines, denied);
+    return p ? [path, ...lines.filter((_, i) => !p.hidden.has(i))] : [];
+  })) : new Set<string>();
+  const prose = (text: string) => words.some((re) => re.test(text)) ? "[withheld]" : hideUnknown(clean(text), known).replace(/\s+/g, " ");
+  const flag = (text: string) => { const at = text.indexOf("="); return at < 0 ? clean(text) : clean(text.slice(0, at + 1)) + prose(text.slice(at + 1)); };
   const documents = new Map<string, Source>();
   const cases: Case[] = [], sources: Source[] = [];
   let used = 0, rejected = 0, overBudget = 0;
@@ -81,15 +88,14 @@ export function build(ranked: Omit<Case, "id">[], knowledge: Knowledge, commits:
     const id = `C${cases.length + 1}`;
     let own: Source, added: [string, Source][] = [];
     try {
-      const prose = (text: string) => denied(text) ? "[withheld]" : clean(text).replace(/\s+/g, " ");
       const terms = e.queries.map((q) => q.term);
       const opened = e.opened.filter((o) => o.project === inRepo).map((o) => o.path);
       const listed = [...e.queries[0]!.paths.slice(0, 3), ...e.queries.at(-1)!.paths.slice(0, 2)].map(relative);
       const included: string[] = [];
       for (const path of [...new Set([...opened.slice(0, 4), ...listed])]) {
         if (!visible(path) || included.length >= 6) continue;
-        const known = documents.get(path);
-        if (known) { included.push(`${known.id}=${path}`); continue; }
+        const shared = documents.get(path);
+        if (shared) { included.push(`${shared.id}=${path}`); continue; }
         const body = knowledge.read(path);
         if (body === null) continue;
         const doc: Source = { id: `D${documents.size + added.length + 1}`, kind: "document", label: path, lines: excerpt(body, terms, denied) };
@@ -100,14 +106,12 @@ export function build(ranked: Omit<Case, "id">[], knowledge: Knowledge, commits:
         `client: ${e.client} · project: ${e.project} · signals: ${candidate.signals.join(", ") || "none"}`,
         ...e.queries.flatMap((q, i) => [
           `query ${i + 1}: ${prose(q.term)}`,
-          `  flags: ${clean(q.flags.join(" ")) || "none"} · result: ${q.observed ? Object.entries(q.sources).map(([s, n]) => `${s}=${n}`).join(" ") || "no sources" : "not observed"}` +
+          `  flags: ${q.flags.map(flag).join(" ") || "none"} · result: ${q.observed ? Object.entries(q.sources).map(([s, n]) => `${s}=${n}`).join(" ") || "no sources" : "not observed"}` +
             `${q.problems.length ? ` · problems: ${q.problems.join(",")}` : ""}${q.piped ? " · output cut by a pipe" : ""}`,
           ...q.paths.slice(0, 8).map((p) => `  listed: ${showListed(p)}`),
         ]),
         ...e.opened.map((o) => `opened later: ${o.project}: ${showOpened(o.project, o.path)}`),
         ...(e.openedElsewhere ? [`opened later outside the listed projects: ${e.openedElsewhere}`] : []),
-        `agent before the search: ${e.before ? prose(e.before) : e.textWithheld ? "[withheld]" : "[none]"}`,
-        `agent after the search: ${e.after ? prose(e.after) : e.textWithheld ? "[withheld]" : "[none]"}`,
         `documents: ${included.join(" · ") || "none"}`,
       ];
       own = { id, kind: "case", label: "search episode", lines: text.map((t) => ({ n: null, text: t.slice(0, 900) })) };

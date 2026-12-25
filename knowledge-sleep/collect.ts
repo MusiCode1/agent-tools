@@ -1,5 +1,6 @@
 /** Finds the new episodes of accepted sessions. No model is involved. */
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import type { Config } from "./config";
 import { extract, fingerprint, type Episode } from "./episodes";
 import { family } from "./family";
@@ -18,7 +19,7 @@ export type Counts = {
   rejected: Record<string, number>; rejectedByOrigin: Record<string, number>; rejectedTerms: number;
   deferred: number; repeated: number; episodes: number; searches: Partial<Record<Way, number>>;
 };
-export type Collected = { episodes: Episode[]; counts: Counts; next: State; /** Judges a collected episode again, by what is known now. */ allowed: (episode: Pick<Episode, "session" | "end" | "queries">) => boolean };
+export type Collected = { episodes: Episode[]; counts: Counts; next: State; /** Judges a collected episode again, by what is known now. */ allowed: (episode: Pick<Episode, "session" | "last" | "queries">) => boolean };
 
 export function collect(config: Config, state: State, boundary: number, firstDays: number): Collected {
   const from = state.cursor ?? boundary - firstDays * 864e5;
@@ -29,7 +30,7 @@ export function collect(config: Config, state: State, boundary: number, firstDay
   for (const f of files) byId.set(f.id, [...(byId.get(f.id) ?? []), f]);
 
   // A changed rule must judge every session again.
-  const key = createHash("sha256").update(JSON.stringify([config.projects, config.scratch, config.deny, config.routing, "rules-5"])).digest("hex");
+  const key = createHash("sha256").update(JSON.stringify([config.projects, config.parents, config.scratch, config.deny, config.routing, readFileSync(config.routing.config, "utf8"), "rules-6"])).digest("hex");
   const cache = state.scans.key === key ? state.scans.files : {};
   const scans: Record<string, Scan> = {}, parents: NonNullable<State["parents"]> = {};
   const same = (f: SessionFile, old?: { size: number; mtimeMs: number }) => old?.size === f.size && old.mtimeMs === f.mtimeMs;
@@ -48,12 +49,15 @@ export function collect(config: Config, state: State, boundary: number, firstDay
     parents[id] = same(f, old) ? old! : { size: f.size, mtimeMs: f.mtimeMs, parents: parentsOf(f) };
     return parents[id]!.parents.map((p) => ({ child: f.id, parent: p.id, inherits: p.inherits }));
   });
-  const kin = family(byId, (id) => (byId.get(id) ?? []).map(scan), declared, config.t3Database ? readThreads(config.t3Database) : null, (dir) => !filter.directory(dir, true).length, (title) => filter.denied(title).length > 0);
+  const kin = family(byId, (id) => (byId.get(id) ?? []).map(scan), declared, config.t3Database ? readThreads(config.t3Database) : null, (dir) => filter.opener(dir), (title) => filter.denied(title, true).length > 0);
 
   const deny = config.deny.map((d) => new RegExp(d.pattern, "iu"));
   const passes = (text: string) => { try { return !deny.some((re) => re.test(text)) && clean(text) === text; } catch { return false; } };
   /** A search term can repeat what a related session read. In a doubtful family it must need no correction at all. */
   const termsPass = (e: Pick<Episode, "session" | "queries">) => !kin.doubtful(e.session) || e.queries.every((q) => [q.term, ...q.flags].every(passes));
+
+  /** By time, for another file of the same session and for a case of an earlier night. */
+  const endsBefore = (e: Pick<Episode, "last">, s: Scan) => !s.until || e.last < s.until.t;
 
   const deferredBefore = new Set(state.deferred);
   const candidates = files.filter((f) => f.mtimeMs >= from - 60_000 || deferredBefore.has(f.id));
@@ -67,13 +71,13 @@ export function collect(config: Config, state: State, boundary: number, firstDay
     if (refused) { counts.rejectedByOrigin[refused] = (counts.rejectedByOrigin[refused] ?? 0) + 1; continue; }
     const related = kin.related(f.id);
     const project = own.origin ? projectOf([...readSession(f, () => {}).cwds][0]!, config) : null;
-    const found = project && own.until?.n !== 0 ? extract(f, project, config, { boundary, until: own.until?.n, relatives: related }) : { episodes: [], deferred: false };
+    const found = project && own.until?.n !== 0 ? extract(f, project, config, { boundary, until: own.until?.n }) : { episodes: [], deferred: false };
     if (own.until && !found.episodes.length) { for (const r of own.reasons) counts.rejected[r] = (counts.rejected[r] ?? 0) + 1; continue; }
     if (own.until) counts.partly++; else counts.accepted++;
     if (found.deferred) { deferred.push(f.id); counts.deferred++; }
     const way: Way = related && kin.doubtful(f.id) ? own.until ? "related_before" : "related" : own.until ? "before" : "clean";
     for (const e of found.episodes) {
-      if (e.end < floor) continue;
+      if (e.end < floor || !byId.get(f.id)!.every((other) => other === f || endsBefore(e, scan(other)))) continue;
       const ids = e.calls.map(fingerprint);
       if (ids.some((id) => id in seen)) { counts.repeated++; continue; }
       if (!termsPass(e)) { counts.rejectedTerms++; continue; }
@@ -87,8 +91,8 @@ export function collect(config: Config, state: State, boundary: number, firstDay
   const kept = Object.fromEntries(Object.entries({ ...cache, ...scans }).filter(([id]) => present.has(id)));
   const allowed: Collected["allowed"] = (e) => {
     const own = byId.get(e.session);
-    // What was rejected later does not reach back. A session that is gone cannot be judged.
-    return own !== undefined && !kin.refused(e.session) && own.every((f) => { const s = scan(f); return s.origin && (!s.until || e.end < s.until.t); }) && termsPass(e);
+    // An event that says nothing about the subject does not reach back. A session that is gone cannot be judged.
+    return own !== undefined && !kin.refused(e.session) && own.every((f) => { const s = scan(f); return s.origin && endsBefore(e, s); }) && termsPass(e);
   };
   return { episodes, counts, next: { ...state, cursor: boundary, floor, seen, deferred, scans: { key, files: kept }, relatives: {}, parents }, allowed };
 }

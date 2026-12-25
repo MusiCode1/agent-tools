@@ -14,10 +14,16 @@ export type Config = {
   routing: { config: string; repo: string };
   /** Allow list. A session is read only when its working directory is inside one of these. */
   projects: { name: string; paths: string[] }[];
+  /** General directories without a subject of their own. Their sessions are not used, but one of them may have opened a session that is. */
+  parents?: string[];
   /** Working directories that are fine to visit during a session, such as scratch directories. */
   scratch: string[];
-  /** Regular expressions. A match in a working directory, a tool input or a tool name rejects the session. */
-  deny: { name: string; pattern: string }[];
+  /**
+   * Regular expressions. A match in a working directory, a tool input, a tool name or the user's words rejects the session.
+   * `words`: ordinary words, looked for only in search terms, thread titles and what the user said, not in code or documents.
+   * `keepBefore`: a match says nothing about the subject of the work, so what ended before it may still be used.
+   */
+  deny: { name: string; pattern: string; words?: boolean; keepBefore?: boolean }[];
   knowledge: {
     repo: string; ref: string;
     /** Path prefixes whose text may be shown to the model, and exceptions to them. */
@@ -52,7 +58,7 @@ export function loadConfig(path: string): Config {
   for (const p of c.projects) for (const path of p.paths) {
     if (path === "/" || home === path || home.startsWith(path + "/")) throw new Error(`config: ${path} is not a project`);
   }
-  c.scratch = c.scratch.map(expand);
+  c.scratch = c.scratch.map(expand); c.parents = (c.parents ?? []).map(expand);
   c.knowledge.repo = expand(c.knowledge.repo);
   c.claude.bin = expand(c.claude.bin);
   c.deny.forEach((d) => new RegExp(d.pattern));

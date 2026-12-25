@@ -30,12 +30,6 @@ export function readsPrivate(commands: Simple[], text: string, depth = 0): boole
   });
 }
 
-/** Whether a command runs `ask` in a way that `askCalls` does not follow, such as `xargs ask` or `ssh host "ask …"`. */
-export const hidesAsk = (commands: Simple[]) => commands.some(({ argv }) => argv.slice(1).some((w) => basename(w) === "ask" || /(?:^|[\s;&|(/])ask\s/.test(w)));
-
-/** Commands and tools that bring in the text of another session. */
-export const READS_SESSION = /session_(?:state|read|get|messages|history|events|wait)|\.(?:codex|claude)\/?["'\s]|rollout-|\bask\b[^\n;|&]*\bsession\b|\bsq\s|\.codex\/(?:archived_)?sessions|\.claude\/projects|agent-sessions|thread_(?:read|search|wait)|read_thread|task_status|statev2|list_events/;
-
 export function askCalls(commands: Simple[]): { term: string; flags: string[]; dynamic: boolean; piped: boolean }[] {
   const calls = [];
   for (const { argv, dynamic, pipedTo } of commands) {
@@ -69,10 +63,6 @@ const isEmpty = (sources: SourceResult[]) => {
   return documents.length > 0 && documents.every((s) => s.zero);
 };
 const SESSION_HIT = /^ {2}[^·]+ · ([^·]+) · [^·]+(?: · [^·]+)? {4}ask session /;
-
-/** Whether a tool result shows parts of old sessions, no matter which command printed it. */
-export const showsSessions = (text: string, results: Result[]) => /\bask session [\w-]|· sessions ≈?[1-9].*\[מקורות: /.test(text)
-  || results.some((r) => r.sources.some((s) => s.source === "sessions" && !s.zero));
 
 /** Tool output may wrap the text of a command in JSON. Returns every string that can hold `ask` output. */
 export function unwrap(text: string): string[] {
