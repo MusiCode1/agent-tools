@@ -143,3 +143,25 @@ export function jsStrings(source: string): string[] {
   }
   return out;
 }
+
+export function join(dir: string, path: string): string {
+  const home = process.env.HOME ?? "";
+  const full = path.startsWith("/") ? path : path.startsWith("~/") || path === "~" ? home + path.slice(1) : `${dir}/${path}`;
+  const parts: string[] = [];
+  for (const p of full.split("/")) { if (p === "..") parts.pop(); else if (p && p !== ".") parts.push(p); }
+  return "/" + parts.join("/");
+}
+
+/** Directories that `cd` and `git -C` name. One that depends on a variable is unknown and left out. */
+export function directories(commands: Simple[], cwd: string): string[] {
+  const out: string[] = [];
+  let dir = cwd;
+  for (const { argv } of commands) {
+    const target = argv[0] === "cd" || argv[0] === "pushd" ? argv.slice(1).find((w) => !w.startsWith("-")) ?? "~" : argv[0] === "git" && argv[1] === "-C" ? argv[2] : undefined;
+    if (target === undefined || target.includes("$") || argv[1] === "-" || !dir && !/^[/~]/.test(target)) continue;
+    const path = join(dir, target);
+    out.push(path);
+    if (argv[0] !== "git") dir = path;
+  }
+  return out;
+}

@@ -26,7 +26,12 @@ export class Knowledge {
   }
   /** Text of these paths may be shown to the model. */
   allowed(path: string): boolean {
-    return !path.split("/").includes("..") && this.config.include.some((p) => path.startsWith(p)) && !this.config.exclude.some((p) => path.startsWith(p));
+    return path.endsWith(".md") && !path.split("/").includes("..") && this.config.include.some((p) => path.startsWith(p)) && !this.config.exclude.some((p) => path.startsWith(p));
+  }
+  private tree?: Set<string>;
+  has(path: string): boolean {
+    this.tree ??= new Set(this.git(["ls-tree", "-r", "--name-only", this.revision]).stdout.toString().split("\n"));
+    return this.tree.has(path);
   }
   type(path: string): "blob" | "tree" | null {
     const r = this.git(["cat-file", "-t", `${this.revision}:${path}`]);

@@ -11,6 +11,7 @@ export type Bundle = { text: string; sources: Source[]; cases: Case[]; rejected:
 
 const DOCUMENT_LINES = 45;
 const LINE_CHARS = 400;
+const DENIED_LINES = 3;
 
 export function render(source: Source): string {
   return `[${source.id}] ${source.label}\n` + source.lines.map((l) => (l.n === null ? "" : `${l.n}| `) + l.text).join("\n");
@@ -19,6 +20,10 @@ export function render(source: Source): string {
 function excerpt(body: string, terms: string[], denied: (s: string) => boolean): { n: number; text: string }[] {
   if (body.includes("PRIVATE KEY-----")) return []; // Its lines are not recognisable one by one.
   const lines = body.split("\n");
+  const bad = lines.flatMap((line, i) => denied(line) ? [i] : []);
+  // One mention is a mention. Several mean that this is what the document is about.
+  if (bad.length >= DENIED_LINES) return [];
+  const near = new Set(bad.flatMap((i) => [i - 1, i, i + 1]));
   const wanted = new Set<number>();
   const front = lines[0] === "---" ? lines.indexOf("---", 1) : -1;
   lines.forEach((line, i) => {
@@ -32,15 +37,18 @@ function excerpt(body: string, terms: string[], denied: (s: string) => boolean):
     if (wanted.size >= DOCUMENT_LINES) break;
     for (const j of [i - 1, i, i + 1]) if (lines[j]?.trim()) wanted.add(j);
   }
-  return [...wanted].sort((a, b) => a - b).filter((i) => !denied(lines[i]!)).slice(0, DOCUMENT_LINES + 2).map((i) => ({ n: i + 1, text: clean(lines[i]!).slice(0, LINE_CHARS) }));
+  return [...wanted].sort((a, b) => a - b).filter((i) => !near.has(i)).slice(0, DOCUMENT_LINES + 2).map((i) => ({ n: i + 1, text: clean(lines[i]!).slice(0, LINE_CHARS) }));
 }
 
 export function build(ranked: Omit<Case, "id">[], knowledge: Knowledge, commits: ReturnType<Knowledge["commits"]>, config: Config): Bundle {
   const deny = config.deny.map((d) => new RegExp(d.pattern, "iu"));
   const denied = (s: string) => deny.some((re) => re.test(s));
   const inRepo = config.knowledge.repo.split("/").pop()!;
-  const relative = (path: string) => path.replace(new RegExp(`^(?:.*/)?(?:Projects/)?${inRepo}/`), "");
-  const showPath = (path: string) => denied(path) || config.knowledge.exclude.some((p) => relative(path).startsWith(p)) ? "[path withheld]" : clean(path);
+  const relative = (path: string) => path.startsWith(inRepo + "/") ? path.slice(inRepo.length + 1) : "";
+  const visible = (path: string) => !denied(path) && knowledge.allowed(path) && knowledge.has(path);
+  /** A listed path comes from printed text, so only a real page of the knowledge base is repeated. */
+  const showListed = (path: string) => visible(relative(path)) ? clean(relative(path)) : `[another file in ${path.split("/")[0]}]`;
+  const showOpened = (project: string, path: string) => project === inRepo ? visible(path) ? clean(path) : "[path withheld]" : denied(path) ? "[path withheld]" : clean(path);
   const documents = new Map<string, Source>();
   const cases: Case[] = [], sources: Source[] = [];
   let used = 0, rejected = 0, overBudget = 0;
@@ -57,12 +65,13 @@ export function build(ranked: Omit<Case, "id">[], knowledge: Knowledge, commits:
       const listed = [...e.queries[0]!.paths.slice(0, 3), ...e.queries.at(-1)!.paths.slice(0, 2)].map(relative);
       const shown: string[] = [];
       for (const path of [...new Set([...opened.slice(0, 4), ...listed])]) {
-        if (denied(path) || shown.length >= 6) continue;
+        if (!visible(path) || shown.length >= 6) continue;
         const known = documents.get(path);
         if (known) { shown.push(`${known.id}=${path}`); continue; }
         const body = knowledge.read(path);
         if (body === null) continue;
         const doc: Source = { id: `D${documents.size + added.length + 1}`, kind: "document", label: path, lines: excerpt(body, terms, denied) };
+        if (!doc.lines.length) continue;
         added.push([path, doc]); shown.push(`${doc.id}=${path}`);
       }
       const text = [
@@ -71,9 +80,9 @@ export function build(ranked: Omit<Case, "id">[], knowledge: Knowledge, commits:
           `query ${i + 1}: ${prose(q.term)}`,
           `  flags: ${clean(q.flags.join(" ")) || "none"} · result: ${q.observed ? Object.entries(q.sources).map(([s, n]) => `${s}=${n}`).join(" ") || "no sources" : "not observed"}` +
             `${q.problems.length ? ` · problems: ${q.problems.join(",")}` : ""}${q.piped ? " · output cut by a pipe" : ""}`,
-          ...q.paths.slice(0, 8).map((p) => `  listed: ${showPath(p)}`),
+          ...q.paths.slice(0, 8).map((p) => `  listed: ${showListed(p)}`),
         ]),
-        ...e.opened.map((o) => `opened later: ${o.project}: ${showPath(o.path)}`),
+        ...e.opened.map((o) => `opened later: ${o.project}: ${showOpened(o.project, o.path)}`),
         ...(e.openedElsewhere ? [`opened later outside the listed projects: ${e.openedElsewhere}`] : []),
         `agent before the search: ${e.before ? prose(e.before) : "[none]"}`,
         `agent after the search: ${e.after ? prose(e.after) : e.textWithheld ? "[withheld]" : "[none]"}`,
@@ -94,8 +103,11 @@ export function build(ranked: Omit<Case, "id">[], knowledge: Knowledge, commits:
     const touched = c.paths.filter((p) => documents.has(p));
     if (!touched.length || denied(c.subject)) continue;
     try {
-      sources.push({ id: `K${sources.filter((s) => s.kind === "commit").length + 1}`, kind: "commit", label: `commit ${c.hash}`,
-        lines: [{ n: null, text: clean(c.subject) }, ...touched.map((p) => ({ n: null, text: `changed: ${p}` }))] });
+      const commit: Source = { id: `K${sources.filter((s) => s.kind === "commit").length + 1}`, kind: "commit", label: `commit ${c.hash}`,
+        lines: [{ n: null, text: clean(c.subject) }, ...touched.map((p) => ({ n: null, text: `changed: ${p}` }))] };
+      used += render(commit).length;
+      if (used > config.limits.inputChars) break;
+      sources.push(commit);
     } catch { /* A subject that cannot be cleaned is left out. */ }
   }
   return { text: sources.map(render).join("\n\n"), sources, cases, rejected, overBudget };

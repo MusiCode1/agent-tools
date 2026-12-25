@@ -65,7 +65,7 @@ The last file an agent opened is only a candidate. It does not prove that the fi
 Then give at most five proposals, and only ones a careful maintainer would accept. No proposals is a valid result. Each one must have:
 - target: a path in the knowledge repository, exactly as shown after a D id. Only for missing_knowledge may it be a new .md file in a directory that appears in the input.
 - change: the concrete text or edit, small enough to check. Prefer extending an existing page to creating one.
-- evidence: quotations copied character for character from one line of the source, without the line number, each with its source id. At least one must come from one of the proposal's cases. stale_knowledge needs a quotation from the target page and one from another source that contradicts it.
+- evidence: quotations copied character for character from one line of the source, without the line number, each with its source id. At least one must come from one of the proposal's cases. stale_knowledge needs a quotation from the target page and one that contradicts it from another document, a commit, or a line of the agent's own words. A query line is not a contradiction.
 - could_refute: what would show that the proposal is wrong.
 - confidence: low, medium or high.
 

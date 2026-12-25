@@ -29,7 +29,7 @@ export function night(config: Config, options: { analysis: boolean; scheduled: b
     const since = state.cursor ?? started - options.firstDays * 864e5;
 
     stage = "collect";
-    const { episodes, counts, next } = collect(config, state, started, options.firstDays);
+    const { episodes, counts, next, allowed } = collect(config, state, started, options.firstDays);
     summary.collected = counts;
     let unclean = 0;
     const ranked = rank(episodes.flatMap((e) => { try { return [cleanEpisode(e)]; } catch { unclean++; return []; } }));
@@ -48,8 +48,14 @@ export function night(config: Config, options: { analysis: boolean; scheduled: b
     summary.undatedPages = knowledge.undated(raw)?.length ?? null;
 
     stage = "bundle";
-    const waiting = state.pending.filter((id) => id !== run && existsSync(join(root, "raw", id, "cases.json")) && started - runTime(id) <= CARRY_MS);
-    const carried = waiting.flatMap((id) => JSON.parse(readFileSync(join(root, "raw", id, "cases.json"), "utf8")) as Omit<Case, "id">[]);
+    const stored = (id: string) => existsSync(join(root, "raw", id, "cases.json")) ? JSON.parse(readFileSync(join(root, "raw", id, "cases.json"), "utf8")) as Omit<Case, "id">[] : [];
+    const late = state.pending.filter((id) => id !== run && started - runTime(id) > CARRY_MS);
+    summary.expiredCases = late.reduce((n, id) => n + stored(id).length, 0);
+    state = { ...state, pending: state.pending.filter((id) => !late.includes(id)) };
+    const waiting = state.pending.filter((id) => id !== run).flatMap(stored);
+    // The session went on since then, and the rules may have changed.
+    const carried = waiting.filter((c) => allowed(c.episode.session));
+    summary.withdrawnCases = waiting.length - carried.length;
     const old = new Set(carried.map((c) => c.episode.calls[0]));
     const scores = new Map([...promising, ...carried].map((c) => [c.episode, c]));
     const all = rank([...scores.keys()] as Episode[]);

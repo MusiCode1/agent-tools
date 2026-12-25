@@ -3,6 +3,8 @@ import { readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 
 export type Config = {
+  /** `ask` prints paths relative to this directory. The user's own, unless a test sets another. */
+  home: string;
   /** Where private output is kept. Outside Git and outside every search index. */
   stateDir: string;
   sessions: { claude: string; codex: string[] };
@@ -35,6 +37,7 @@ export function loadConfig(path: string): Config {
     if (c[key] === undefined) throw new Error(`config: missing ${key}`);
   }
   if (c.t3Database === undefined) throw new Error("config: missing t3Database");
+  c.home ??= expand("~");
   c.stateDir = expand(c.stateDir);
   c.sessions = { claude: expand(c.sessions.claude), codex: c.sessions.codex.map(expand) };
   c.t3Database &&= expand(c.t3Database);

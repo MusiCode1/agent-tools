@@ -38,11 +38,11 @@ export function listSessions(roots: { claude: string; codex: string[] }): Sessio
 }
 
 /** Complete lines up to the size the file had when it was opened. A line still being written is left for later. */
-export function* lines(path: string): Generator<Buffer> {
+export function* lines(path: string, size = 1 << 20): Generator<Buffer> {
   const fd = openSync(path, "r");
   try {
     const end = fstatSync(fd).size;
-    const chunk = Buffer.allocUnsafe(1 << 20);
+    const chunk = Buffer.allocUnsafe(size);
     let rest: Buffer[] = [];
     for (let at = 0; at < end;) {
       const n = readSync(fd, chunk, 0, Math.min(chunk.length, end - at), at);
@@ -79,6 +79,21 @@ export function readSession(file: SessionFile, visit: (event: Event) => void): H
   }
   head.relatives.delete(file.id);
   return head;
+}
+
+/** Relations that one file declares, without reading its events. Every file is asked, also those that did not change. */
+export function relativesOf(file: SessionFile): string[] {
+  const ids = new Set<string>();
+  if (file.client === "claude") {
+    for (const id of file.path.match(UUID) ?? []) ids.add(id);
+    for (const line of lines(file.path)) if (line.includes('"type":"derived-from"')) for (const id of line.toString("utf8").match(UUID) ?? []) ids.add(id);
+  } else for (const line of lines(file.path, 1 << 16)) {
+    const head: Head = { cwds: new Set(), relatives: ids, bad: 0 };
+    try { codexRecord(JSON.parse(line.toString("utf8")), file, head, () => {}); } catch { /* The full scan reports it. */ }
+    break;
+  }
+  ids.delete(file.id);
+  return [...ids];
 }
 
 const INTERESTING: Record<Client, string[]> = {
@@ -134,7 +149,7 @@ function codexRecord(r: any, _file: SessionFile, head: Head, visit: (e: Event) =
     const raw = typeof p.input === "string" ? p.input : typeof p.arguments === "string" ? p.arguments : JSON.stringify(p.action ?? {});
     const called = [...raw.matchAll(/tools\.(\w+)\(/g)].map((m) => m[1]);
     visit({
-      kind: "tool", t, id: p.call_id, name: [p.name, ...called].join(" "), raw, files: [], cwd: [...head.cwds].at(-1) ?? "",
+      kind: "tool", t, id: p.call_id, name: [p.namespace, p.namespace && `${p.namespace}${p.name}`, p.name, ...called].filter(Boolean).join(" "), raw, files: [], cwd: [...head.cwds].at(-1) ?? "",
       commands: p.name === "exec" ? jsStrings(raw).filter((s) => !s.startsWith("*** Begin Patch"))
         : p.type === "local_shell_call" ? [(p.action?.command ?? []).at(-1) ?? ""] : jsStrings(raw),
     });

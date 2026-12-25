@@ -28,24 +28,18 @@ export const SCHEMA = object({
 
 const flat = (s: string) => s.replace(/\s+/g, " ").trim();
 
-/** Where a quotation starts in a source, or null when it is not there word for word. */
+/** Where a quotation is, or null. It must be inside one line: joining lines would create sentences nobody wrote. */
 export function find(source: Source, quote: string): string | null {
-  const wanted = flat(quote.replace(/^\s*\d+\| /gm, ""));
-  if (wanted.length < 8) return null;
-  let joined = "";
-  const starts: { at: number; n: number | null }[] = [];
-  for (const line of source.lines) {
-    const part = flat(line.text);
-    if (!part) continue;
-    if (joined) joined += " ";
-    starts.push({ at: joined.length, n: line.n });
-    joined += part;
-  }
-  const at = joined.indexOf(wanted);
-  if (at < 0) return null;
-  const n = starts.findLast((s) => s.at <= at)!.n;
-  return source.kind === "document" ? `${source.label}:${n}` : source.kind === "commit" ? source.label : source.id;
+  const line = lineOf(source, quote);
+  if (!line) return null;
+  return source.kind === "document" ? `${source.label}:${line.n}` : source.kind === "commit" ? source.label : source.id;
 }
+function lineOf(source: Source, quote: string) {
+  const wanted = flat(quote.replace(/^\s*\d+\| /, ""));
+  return wanted.length < 8 ? undefined : source.lines.find((l) => flat(l.text).includes(wanted));
+}
+/** The queries and counters of a case show how the search went, not what is true. The agent's words can. */
+const canContradict = (source: Source, quote: string) => source.kind !== "case" || Boolean(lineOf(source, quote)?.text.startsWith("agent "));
 
 const tokens = (s: string) => new Set(s.toLowerCase().match(/[\p{L}\p{N}]{3,}/gu) ?? []);
 export function similar(a: string, b: string): number {
@@ -86,7 +80,8 @@ function reject(p: any, bundle: Bundle, knowledge: Knowledge, earlier: Previous[
   if (proposal.category === "stale_knowledge") {
     // Age is not evidence. The page must be quoted, and so must something that contradicts it.
     const page = bundle.sources.find((s) => s.kind === "document" && s.label === target);
-    if (!page || !cited.has(page.id) || cited.size < 2) return "stale_without_contradiction";
+    const against = proposal.evidence.some((e) => { const s = bundle.sources.find((x) => x.id === e.source)!; return s !== page && canContradict(s, e.quote); });
+    if (!page || !cited.has(page.id) || !against) return "stale_without_contradiction";
   }
   try { for (const s of [proposal.problem, proposal.change, proposal.could_refute, ...proposal.evidence.map((e) => e.shows)]) if (clean(s) !== s) return "private_content"; } catch { return "private_content"; }
   const body = proposal.problem + " " + proposal.change;

@@ -5,7 +5,8 @@
 import { Database } from "bun:sqlite";
 import type { Config } from "./config";
 import { routeTo } from "./config";
-import { askCalls, parseShell, resultSources } from "./ask";
+import { askCalls, parseShell, readsPrivate, resultSources } from "./ask";
+import { directories } from "./shell";
 import { readSession, type SessionFile } from "./sessions";
 
 /** Personal sources of `ask`. These hold on every instance, so they are not configurable. */
@@ -55,9 +56,16 @@ export class Filter {
     return [...reasons];
   }
 
+  /** Directories that a command moved to. The client does not always record them. */
+  private visited(paths: Iterable<string>): string[] {
+    const inScratch = (p: string) => this.config.scratch.some((s) => inside(p, s));
+    return [...new Set([...paths].filter((p) => !inScratch(p)).flatMap((p) => this.cwdReasons([p])))];
+  }
+
   /** Reads one file completely. The result holds reasons and ids, never content. */
   scan(file: SessionFile): Scan {
     const reasons = new Set<string>();
+    const visited = new Set<string>();
     let asks = 0;
     const head = readSession(file, (e) => {
       if (e.kind === "tool") {
@@ -65,11 +73,20 @@ export class Filter {
         if (PRIVATE_SOURCE.some((re) => re.test(text))) reasons.add("private_source");
         if (OWN.test(text)) reasons.add("own_process");
         this.denied(e.name + "\n" + text).forEach((r) => reasons.add(r));
-        for (const c of e.commands) if (/\bask\b/.test(c)) asks += askCalls(parseShell(c)).length;
+        const workdir = e.name.startsWith("exec") ? /\bworkdir["']?\s*:\s*["'`](\/[^"'`$]+)["'`]/.exec(e.raw)?.[1] : undefined;
+        if (workdir) visited.add(workdir.replace(/(.)\/$/, "$1"));
+        for (const c of e.commands) {
+          if (!/\bask\b|\bcd\b/.test(c)) continue;
+          const commands = parseShell(c);
+          if (readsPrivate(commands, text)) reasons.add("private_source");
+          asks += askCalls(commands).length;
+          for (const d of directories(commands, workdir ?? e.cwd)) visited.add(d);
+        }
       } else if (e.kind === "result" && e.text.includes("ctx=") || e.kind === "result" && e.text.includes('"sources"')) {
         if (resultSources(e.text).some((s) => PRIVATE_RESULTS.has(s))) reasons.add("private_source");
       }
     });
+    this.visited(visited).forEach((r) => reasons.add(r));
     this.cwdReasons(head.cwds).forEach((r) => reasons.add(r));
     if (head.bad) reasons.add("unreadable_records");
     return { size: file.size, mtimeMs: file.mtimeMs, reasons: [...reasons].sort(), relatives: [...head.relatives], asks };
@@ -94,11 +111,4 @@ export function threadLinks(path: string): [string, string][] {
     }
     return links;
   } finally { db.close(); }
-}
-
-/** Groups related sessions. A known relative that cannot be inspected is reported by its id. */
-export function family(start: string, links: Map<string, Set<string>>): string[] {
-  const seen = new Set([start]);
-  for (const id of seen) for (const next of links.get(id) ?? []) seen.add(next);
-  return [...seen];
 }

@@ -11,6 +11,7 @@ const CONTACT: [RegExp, string][] = [
 export function clean(text: string): string {
   let out = redact(text);
   if (detectSecrets(out).some((f) => !f.secret?.includes("[REDACTED"))) throw new Error("redaction left a secret");
+  if (/PRIVATE KEY-----/.test(out)) throw new Error("incomplete private key");
   for (const [re, mark] of CONTACT) out = out.replace(re, mark);
   return out;
 }

@@ -13,13 +13,13 @@ export function ask(term: string, options: { paths?: string[]; projects?: string
   const { paths = [], projects = [] } = options;
   return [
     `${term} · knowledge ≈${paths.length} · sessions ${projects.length}    [מקורות: ${options.sources ?? "knowledge,sessions"} · ctx=12]`,
-    paths.length ? "── knowledge ── 1ms" : "— knowledge: אין תוצאות", ...paths.map((p) => `  A title · ${p}   [wiki]`),
+    paths.length ? "── knowledge ── 1ms" : "— knowledge: אין תוצאות", ...paths.map((p) => `  A title · ${p.startsWith("wiki/") ? "Projects/kb/" : ""}${p}   [wiki]`),
     projects.length ? "── sessions ── 1ms" : "— sessions: אין תוצאות", ...projects.map((p) => `  2030-01-01 10:00 · ${p} · codex · user    ask session abc`),
     ...(options.warning ? [`⚠️ ${options.warning}`] : []),
   ].join("\n");
 }
 
-export type Step = { user: string } | { text: string } | { run: string; out?: string; truncated?: boolean } | { read: string } | { tool: string; input: unknown } | { wait: number };
+export type Step = { user: string } | { text: string } | { run: string; out?: string; truncated?: boolean; workdir?: string } | { read: string } | { tool: string; input: unknown } | { wait: number };
 export type Made = { client: "claude" | "codex"; id: string; cwd?: string; steps: Step[]; start?: number; parent?: string; dir?: string; prefix?: string };
 
 export class Machine {
@@ -33,7 +33,7 @@ export class Machine {
     const h = this.home;
     for (const d of ["claude/projects", "codex/sessions", "codex/archived", "seen", "bin", "Projects/app", "Projects/kb"]) mkdirSync(join(h, d), { recursive: true });
     this.file("routing.json", JSON.stringify({ default: "tech", routes: [{ match: `${h}/Projects/app/secret`, repo: "private" }] }));
-    this.page("wiki/tools/widget.md", "---\ntitle: Widget\n---\n# Widget\n\nThe widget listens on port 1111.\nSECRETLINE diary-place holds more.\n");
+    this.page("wiki/tools/widget.md", "---\ntitle: Widget\n---\n# Widget\n\nThe widget listens on port 1111.\n\nSECRETLINE diary-place holds more.\n");
     this.page("wiki/tools/gear.md", "# Gear\n\nThe gear moved the widget to port 2222.\n");
     this.page("wiki/people/someone.md", "# Someone\n\nCANARY_PERSON widget\n");
     this.git("init", "-q", "-b", "main"); this.commit("first");
@@ -41,6 +41,7 @@ export class Machine {
     db.exec("CREATE TABLE orchestration_v2_projection_subagents(thread_id TEXT, child_thread_id TEXT); CREATE TABLE orchestration_v2_projection_provider_threads(provider_thread_id TEXT, thread_id TEXT, payload_json TEXT)");
     db.close();
     const raw = {
+      home: h,
       stateDir: join(h, "state"), sessions: { claude: join(h, "claude/projects"), codex: [join(h, "codex/sessions"), join(h, "codex/archived")] },
       t3Database: join(h, "t3.sqlite"), routing: { config: join(h, "routing.json"), repo: "tech" },
       projects: [{ name: "kb", paths: [join(h, "Projects/kb"), join(h, "worktrees/kb")] }, { name: "app", paths: [join(h, "Projects/app")] }],
@@ -113,7 +114,7 @@ else {
         claude("user", [{ type: "tool_result", tool_use_id: id, content: "run" in s ? s.out ?? "" : "" }], "run" in s && s.truncated ? { toolUseResult: { persistedOutputPath: "/x" } } : {});
       } else {
         const cmd = "run" in s ? s.run : "read" in s ? `cat ${s.read}` : "";
-        const input = "tool" in s ? `await tools.${s.tool}(${JSON.stringify(s.input)})` : `const r = await tools.exec_command({cmd: ${JSON.stringify(cmd)}, workdir: ${JSON.stringify(cwd)}}); text(r.output);`;
+        const input = "tool" in s ? `await tools.${s.tool}(${JSON.stringify(s.input)})` : `const r = await tools.exec_command({cmd: ${JSON.stringify(cmd)}, workdir: ${JSON.stringify("run" in s ? s.workdir ?? cwd : cwd)}}); text(r.output);`;
         codex({ type: "custom_tool_call", name: "exec", call_id: id, input });
         codex({ type: "custom_tool_call_output", call_id: id, output: [{ type: "input_text", text: "Script completed\nOutput:\n" }, { type: "input_text", text: "run" in s ? s.out ?? "" : "" }] });
       }

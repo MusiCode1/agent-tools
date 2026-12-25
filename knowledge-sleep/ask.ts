@@ -1,6 +1,6 @@
 /** Recognises `ask` calls in commands, and reads the results that `ask` printed. */
 import { basename } from "node:path";
-import { parseShell, type Simple } from "./shell";
+import { join, parseShell, type Simple } from "./shell";
 
 export type Query = { term: string; flags: string[]; dynamic: boolean; piped: boolean; toolId: string; t: number; result?: Result };
 export type SourceResult = { source: string; hits: number; zero: boolean };
@@ -9,6 +9,31 @@ export type Problem = "zero" | "partial" | "error" | "truncated";
 
 const WITH_VALUE = new Set(["-n", "--limit", "--context", "--kind", "--space", "--entity", "--lifecycle", "--src", "--project", "--cli",
   "--role", "--since", "--until", "--channel", "--chat", "--from", "--max-output", "--max-output-bytes", "--document-media", "--document-since"]);
+
+const PRIVATE = /^(?:comms|diary)$/;
+/**
+ * Whether a command can read personal sources. Judged on the parsed words, so line breaks, quotes and spaces do not
+ * hide it. A word that is only known when the command runs counts when the same text names such a source.
+ */
+export function readsPrivate(commands: Simple[], text: string): boolean {
+  const named = /(?<![\w-])(?:comms|diary|msg|chats|contacts)(?![\w-])/.test(text);
+  return commands.some(({ argv }) => {
+    const at = argv.findIndex((w) => basename(w) === "ask");
+    if (at < 0) return false;
+    const rest = argv.slice(at + 1);
+    if (/^(?:msg|chats|contacts)$/.test(rest.find((w) => !w.startsWith("-")) ?? "")) return true;
+    if (named && rest.some((w) => w.includes("$"))) return true;
+    return rest.some((w, i) => /^--(?:c|co|com|comm|comms|di|dia|diar|diary)$/.test(w)
+      || (/^--sr?c?=/.test(w) ? w.replace(/^[^=]*=/, "") : /^--sr?c?$/.test(rest[i - 1] ?? "") ? w : "").split(/[,\s]+/).some((s) => PRIVATE.test(s)));
+  });
+}
+
+/** Whether a search looks at old sessions. Without a flag that names documents, it does. */
+export const searchesSessions = (flags: string[]) => flags.some((f) => /^--(?:sessions|troubleshoot)$/.test(f) || /^--src=.*sessions/.test(f))
+  || !flags.some((f) => /^--(?:knowledge|howto|runbooks|facts|decisions|docs|code|history|src=)/.test(f));
+
+/** Commands and tools that bring in the text of another session. */
+export const READS_SESSION = /\bask\b[^\n;|&]*\bsession\b|\bsq\s|\.codex\/(?:archived_)?sessions|\.claude\/projects|agent-sessions|thread_(?:read|search|wait)|read_thread|task_status|statev2|list_events/;
 
 export function askCalls(commands: Simple[]): { term: string; flags: string[]; dynamic: boolean; piped: boolean }[] {
   const calls = [];
@@ -33,8 +58,10 @@ export function askCalls(commands: Simple[]): { term: string; flags: string[]; d
 }
 
 const HEADER = /^(.*?) · (?:knowledge|sessions|comms|diary)\b.*\[מקורות: ([^\]]*?) · ctx=\d+\]\s*$/;
-/** `  title · path  (+2 more)   [groups]`. Only the path is always there. Context lines are indented further. */
-const HIT = /^ {2}(?=\S)(?:.* · )?([^\s·][^·]*\/[^·]*?)(?: +\(\+\d[^)]*\))?(?: {3}\[[^\]]*\])?\s*$/;
+/** `  title · path   [tags]  (+2 copies)`. Only the path is always there. Context lines are indented further. */
+const HIT = /^ {2}(?=\S)(?:.* · )?((?:~?\/)?[^\s·/[(][^·[]*?\/[^·[]*?)(?: {3}\[[^\]]*\])?(?: {2}\(\+\d[^)]*\))?\s*$/;
+/** Everything `ask` prints inside a section. Another line belongs to the next command, so the section is over. */
+const IN_SECTION = /^(?: {2}\S| {5}|$)/;
 /** Only an empty document search counts. A search in old sessions says nothing about the documents. */
 const isEmpty = (sources: SourceResult[]) => {
   const documents = sources.filter((s) => s.source === "knowledge");
@@ -123,6 +150,7 @@ export function parseResults(text: string): Result[] {
         continue;
       }
       if (/^ {2}(?:חיפוש מורחב חלקי|מגבלת הסריקה)/.test(line)) { c.problems.push("partial"); continue; }
+      if (!IN_SECTION.test(line)) { section = ""; continue; }
       const last = c.sources.at(-1);
       if (section === "knowledge" && last) { const m = HIT.exec(line); if (m) { c.paths.push(m[1]!); last.hits++; } }
       if (section === "sessions" && last) { const m = SESSION_HIT.exec(line); if (m) { c.sessionProjects.push(m[1]!.trim()); last.hits++; } }
@@ -149,14 +177,6 @@ export function openedFiles(commands: Simple[], cwd: string): string[] {
     for (const word of words) if (/\.[A-Za-z0-9]{1,8}$/.test(word) && !/[*$\n]|:\/\//.test(word)) out.push(join(dir, word));
   }
   return out;
-}
-
-function join(dir: string, path: string): string {
-  const home = process.env.HOME ?? "";
-  const full = path.startsWith("/") ? path : path.startsWith("~/") || path === "~" ? home + path.slice(1) : `${dir}/${path}`;
-  const parts: string[] = [];
-  for (const p of full.split("/")) { if (p === "..") parts.pop(); else if (p && p !== ".") parts.push(p); }
-  return "/" + parts.join("/");
 }
 
 export { parseShell };

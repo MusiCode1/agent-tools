@@ -2,7 +2,8 @@
 import { createHash } from "node:crypto";
 import { clean } from "./clean";
 import type { Config } from "./config";
-import { askCalls, openedFiles, parseResults, parseShell, type Problem, type Query } from "./ask";
+import { askCalls, openedFiles, parseResults, parseShell, READS_SESSION, searchesSessions, type Problem, type Query } from "./ask";
+import { join } from "./shell";
 import { readSession, type Client, type Event, type SessionFile } from "./sessions";
 
 export type Opened = { project: string; path: string; t: number };
@@ -37,7 +38,7 @@ export function locate(path: string, config: Config): { project: string; path: s
   return null;
 }
 
-type Open = { queries: Query[]; opened: Opened[]; elsewhere: number; before: string; after: string; private: boolean; last: number };
+type Open = { queries: Query[]; opened: Opened[]; elsewhere: number; before: string; after: string; last: number };
 
 /**
  * `boundary` is a fixed point in time. Nothing after it is read, so a session that is still running gives the
@@ -47,11 +48,14 @@ export function extract(file: SessionFile, project: string, config: Config, boun
   const episodes: Episode[] = [];
   const denied = config.deny.map((d) => new RegExp(d.pattern, "iu"));
   const names = new Set(config.projects.map((p) => p.name));
-  let open: Open | null = null, lastText = "", privateSeen = false;
+  let open: Open | null = null, lastText = "";
+  // Once text of other sessions came in, the agent may repeat it at any later point. This is never switched off.
+  let foreign = false;
   const close = () => {
     if (!open) return;
     const e = open; open = null;
-    let withheld = e.private || privateSeen, before = "", after = "";
+    if (e.queries.some((q) => !q.result && searchesSessions(q.flags))) foreign = true;
+    let withheld = foreign, before = "", after = "";
     // Clean before cutting: half a secret is no longer recognised as one.
     if (denied.some((re) => re.test(e.before) || re.test(e.after))) withheld = true;
     if (!withheld) try { before = clean(e.before).slice(-TEXT_CHARS); after = clean(e.after).slice(0, TEXT_CHARS); } catch { withheld = true; before = after = ""; }
@@ -78,12 +82,11 @@ export function extract(file: SessionFile, project: string, config: Config, boun
     }
     if (e.kind === "tool") {
       const commands = e.commands.flatMap(parseShell);
-      // Reading another session can bring in text from any project.
-      if (commands.some((c) => c.argv[0] === "ask" && c.argv.includes("session"))) privateSeen = true;
+      if (READS_SESSION.test(e.name + "\n" + e.commands.join("\n") + "\n" + e.files.join("\n") + (e.commands.length ? "" : e.raw))) foreign = true;
       const calls = askCalls(commands);
       for (const call of calls) {
         if (open && open.opened.length && !call.dynamic && !open.queries.some((q) => related(q.term, call.term))) close();
-        open ??= { queries: [], opened: [], elsewhere: 0, before: lastText, after: "", private: false, last: e.t };
+        open ??= { queries: [], opened: [], elsewhere: 0, before: lastText, after: "", last: e.t };
         open.queries.push({ ...call, toolId: e.id, t: e.t });
         open.last = e.t; open.after = "";
       }
@@ -101,7 +104,8 @@ export function extract(file: SessionFile, project: string, config: Config, boun
     const o: Open = open;
     const results = parseResults(e.text);
     for (const r of results) {
-      if (r.sessionProjects.some((p) => !names.has(p))) o.private = true;
+      if (r.sessionProjects.some((p) => !names.has(p))) foreign = true;
+      r.paths = r.paths.flatMap((p) => { const at = locate(join(config.home, p), config); return at ? [`${at.project}/${at.path}`] : []; });
       const waiting = o.queries.filter((q) => !q.result);
       const q = waiting.find((q) => q.term === r.term) ?? waiting.find((q) => q.toolId === e.id && (q.dynamic || waiting.length === results.length));
       if (!q) continue;

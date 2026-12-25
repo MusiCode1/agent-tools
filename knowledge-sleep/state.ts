@@ -17,7 +17,9 @@ export type State = {
   /** Runs whose selected cases have not been analysed yet. */
   pending: string[];
   proposals: (Previous & { run: string })[];
+  /** What each session file was judged to be. The keys are hashes, so names of rejected projects are not kept. */
   scans: { key: string; files: ScanCache };
+  relatives: Record<string, { size: number; mtimeMs: number; ids: string[] }>;
 };
 
 export function directory(path: string): string {
@@ -36,7 +38,7 @@ export function write(path: string, content: string) {
 
 export function load(root: string): State {
   const path = join(root, "state.json");
-  if (!existsSync(path)) return { version: 1, cursor: null, floor: 0, seen: {}, deferred: [], pending: [], proposals: [], scans: { key: "", files: {} } };
+  if (!existsSync(path)) return { version: 1, cursor: null, floor: 0, seen: {}, deferred: [], pending: [], proposals: [], scans: { key: "", files: {} }, relatives: {} };
   const state = JSON.parse(readFileSync(path, "utf8")) as State; // A damaged file stops the run. Starting over would repeat cases.
   if (state.version !== 1) throw new Error("unknown state version");
   return state;

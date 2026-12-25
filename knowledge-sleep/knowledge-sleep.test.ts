@@ -3,6 +3,7 @@ import { appendFileSync, existsSync, readFileSync, readdirSync, renameSync, rmSy
 import { basename, join } from "node:path";
 import { askCalls, parseResults, resultSources } from "./ask";
 import { clean } from "./clean";
+import { find } from "./validate";
 import { collect } from "./collect";
 import { score } from "./episodes";
 import { ask, HOUR, Machine, NOW, uuid, type Step } from "./fixture";
@@ -14,7 +15,7 @@ const machines: Machine[] = [];
 const machine = (change?: (raw: any) => void) => { const m = new Machine(change); machines.push(m); return m; };
 afterAll(() => machines.forEach((m) => rmSync(m.home, { recursive: true, force: true })));
 
-const fresh = { version: 1 as const, cursor: null, floor: 0, seen: {}, deferred: [], pending: [], proposals: [], scans: { key: "", files: {} } };
+const fresh = { version: 1 as const, cursor: null, floor: 0, seen: {}, deferred: [], pending: [], proposals: [], scans: { key: "", files: {} }, relatives: {} };
 const gather = (m: Machine, state: Parameters<typeof collect>[1] = fresh, now = NOW) => collect(m.config, state, now, 7);
 const run = (m: Machine, options: Partial<Parameters<typeof night>[1]> = {}) => night(m.config, { analysis: true, scheduled: false, firstDays: 7, now: NOW, ...options });
 const search: Step = { run: 'ask --howto "widget port"', out: ask("widget port", { paths: ["wiki/tools/gear.md"] }) };
@@ -37,11 +38,11 @@ describe("commands", () => {
   });
   test("reads both output formats, plain and wrapped in JSON", () => {
     const text = ask("t", { paths: ["wiki/a.md", "wiki/b.md"], projects: ["app"] });
-    for (const form of [text, JSON.stringify({ output: text })]) expect(parseResults(form)[0]).toMatchObject({ term: "t", paths: ["wiki/a.md", "wiki/b.md"], sessionProjects: ["app"], problems: [] });
+    for (const form of [text, JSON.stringify({ output: text })]) expect(parseResults(form)[0]).toMatchObject({ term: "t", paths: ["Projects/kb/wiki/a.md", "Projects/kb/wiki/b.md"], sessionProjects: ["app"], problems: [] });
     expect(parseResults(ask("t"))[0]!.problems).toEqual(["zero"]);
     expect(parseResults(ask("t", { projects: ["app"] }))[0]!.problems).toEqual(["zero"]);
     expect(parseResults(ask("t").replace("knowledge: אין תוצאות", "knowledge: לא הוצגו תוצאות (נסרקו 9)"))[0]!.problems).toEqual(["partial"]);
-    const bare = ask("t", { paths: ["x"] }).replace("  A title · x   [wiki]", "  kb/wiki/a.md  (+2 more)\n           context wiki/c.md\n  kb/wiki/b.md\n  T · kb/wiki/d.md  (+1 more)   [wiki · x]");
+    const bare = ask("t", { paths: ["x"] }).replace("  A title · x   [wiki]", "  kb/wiki/a.md  (+2 עותקים)\n           context wiki/c.md\n  kb/wiki/b.md\n  T · kb/wiki/d.md   [wiki · x]  (+1 עותקים)");
     expect(parseResults(bare)[0]!.paths).toEqual(["kb/wiki/a.md", "kb/wiki/b.md", "kb/wiki/d.md"]);
     expect(parseResults(ask("t", { paths: ["a.md"], warning: "sessions לא זמין" }))[0]!.problems).toEqual(["error"]);
     expect(parseResults(ask("t", { paths: ["a.md"], warning: "הפלט קוצר" }))[0]!.problems).toEqual(["truncated"]);
@@ -58,7 +59,7 @@ for (const client of ["claude", "codex"] as const) describe(`${client} sessions`
     const { episodes, counts } = gather(m);
     expect(counts).toMatchObject({ accepted: 1, episodes: 1, rejected: {} });
     expect(episodes[0]).toMatchObject({ client, project: "app", before: "Looking for the port.", after: "It is there.", opened: [{ project: "kb", path: "wiki/tools/widget.md" }] });
-    expect(episodes[0]!.queries.map((q) => [q.term, q.problems, q.paths])).toEqual([["widget", ["zero"], []], ["widget port", [], ["wiki/tools/gear.md"]]]);
+    expect(episodes[0]!.queries.map((q) => [q.term, q.problems, q.paths])).toEqual([["widget", ["zero"], []], ["widget port", [], ["kb/wiki/tools/gear.md"]]]);
     expect(score(episodes[0]!).signals).toEqual(["zero_results", "reformulated", "opened_file_never_listed"]);
     expect(JSON.stringify(episodes)).not.toContain("CANARY");
   });
@@ -82,6 +83,12 @@ for (const client of ["claude", "codex"] as const) describe(`${client} sessions`
     ["a personal source by --src", "private_source", () => ({ steps: [search, { run: "ask x --src knowledge,diary" }] })],
     ["a personal subcommand", "private_source", () => ({ steps: [search, { run: "ask contacts y" }] })],
     ["personal results from a hidden command", "private_source", () => ({ steps: [search, { run: "./script", out: ask("x", { sources: "comms" }) }] })],
+    ["a personal subcommand on the next line", "private_source", () => ({ steps: [search, { run: "ask \\\n  msg abc" }] })],
+    ["a personal subcommand from a loop", "private_source", () => ({ steps: [search, { run: "for c in chats contacts; do ask $c x; done" }] })],
+    ["a personal source after a space", "private_source", () => ({ steps: [search, { run: 'ask x --src "knowledge, comms" | tail' }] })],
+    ["a personal source on the next line", "private_source", () => ({ steps: [search, { run: "ask x --src \\\n comms | tail" }] })],
+    ["a personal source from a variable", "private_source", () => ({ steps: [search, { run: "S=comms; ask x --src $S | tail" }] })],
+    ["a move to a directory that is not listed", "unlisted_directory", () => ({ steps: [search, { run: "cd /srv/other && ls" }] })],
     ["this process", "own_process", () => ({ steps: [search, { run: "ls ~/.local/state/knowledge-sleep" }] })],
   ];
   for (const [name, reason, change] of refused) test(`refuses ${name}`, () => {
@@ -121,6 +128,108 @@ for (const client of ["claude", "codex"] as const) describe(`${client} sessions`
     expect(gather(m).counts.accepted).toBe(1);
     appendFileSync(path, "\n"); touch();
     expect(gather(m).counts.rejected).toEqual({ unreadable_records: 1 });
+  });
+});
+
+describe("findings of the review", () => {
+  test("a private child that did not change still refuses its parent the next night", () => {
+    for (const client of ["claude", "codex"] as const) {
+      const m = machine();
+      m.session({ client, id: uuid(1), steps: [{ text: "CANARY" }, search] });
+      m.session(client === "claude" ? { client, id: "agent-x", dir: `-app/${uuid(1)}/subagents`, steps: [{ run: "ls /diary-place" }] } : { client, id: uuid(2), parent: uuid(1), steps: [{ run: "ls /diary-place" }] });
+      const first = gather(m);
+      expect(first.counts).toMatchObject({ accepted: 0, rejectedByRelative: 1 });
+      m.session({ client, id: uuid(1), steps: [{ text: "CANARY" }, search, { wait: 20 * HOUR }, search] });
+      expect(gather(m, first.next, NOW + 24 * HOUR).counts).toMatchObject({ files: 1, accepted: 0, rejectedByRelative: 1 });
+    }
+  });
+
+  test("a relative without a file refuses the session", () => {
+    const m = machine();
+    m.session({ client: "codex", id: uuid(1), parent: uuid(9), steps: [search] });
+    expect(gather(m).counts).toMatchObject({ accepted: 0, rejectedByRelative: 1 });
+  });
+
+  test("output of another command is not taken for a result", () => {
+    const m = machine();
+    m.session({ client: "codex", id: uuid(1), steps: [{ run: "ask --docs widget; cat notes.md", out: ask("widget", { paths: ["wiki/tools/gear.md"] }) + "\n  - CANARY user/pass text\n# x\n  CANARY/b.md\n" }] });
+    expect(run(m)).toMatchObject({ status: "complete" });
+    expect(seen(m)).toContain("listed: wiki/tools/gear.md");
+    for (const f of [seen(m), ...files(join(m.home, "state")).map((f) => readFileSync(f, "utf8"))]) expect(f).not.toContain("CANARY");
+  });
+
+  test("withheld text does not come back in a later episode", () => {
+    const later: Step[] = [{ text: "CANARY" }, { wait: HOUR }, search, { text: "CANARY" }];
+    const sources: Step[] = [{ run: "ask --sessions widget", out: ask("widget", { projects: ["elsewhere"] }) }, { run: "ask widget | tail", out: "x" },
+      { run: "~/.local/bin/ask session abc" }, { run: "cat ~/.codex/sessions/2030/a.jsonl" }, { tool: "mcp__t3__t3_thread_read", input: {} }];
+    for (const client of ["claude", "codex"] as const) for (const source of sources) {
+      const m = machine();
+      m.session({ client, id: uuid(1), steps: [source, ...later] });
+      const { episodes } = gather(m);
+      expect(episodes.length).toBeGreaterThan(0);
+      expect(JSON.stringify(episodes)).not.toContain("CANARY");
+    }
+  });
+
+  test("Codex: a working directory that is not listed, and the namespace of a tool", () => {
+    const m = machine();
+    m.session({ client: "codex", id: uuid(1), steps: [search, { run: "ls", workdir: "/srv/other" }] });
+    expect(gather(m).counts.rejected).toEqual({ unlisted_directory: 1 });
+    const path = m.session({ client: "codex", id: uuid(1), steps: [search] });
+    appendFileSync(path, JSON.stringify({ timestamp: new Date(NOW - HOUR).toISOString(), type: "response_item", payload: { type: "function_call", namespace: "mcp__mail", name: "_find", call_id: "z", arguments: "{}" } }) + "\n");
+    utimesSync(path, (NOW - HOUR) / 1000, (NOW - HOUR) / 1000);
+    expect(gather(m).counts.rejected).toEqual({ "deny:messages": 1 });
+  });
+
+  test("a waiting case is dropped when its session became private, and counted when it expired", () => {
+    const m = machine();
+    const empty: Step = { run: "ask widget", out: ask("widget") };
+    m.session({ client: "codex", id: uuid(1), steps: [empty] });
+    m.client({ used: 90 });
+    run(m);
+    m.session({ client: "codex", id: uuid(1), steps: [empty, { wait: 20 * HOUR }, { run: "ls /diary-place" }] });
+    expect(run(m, { now: NOW + 24 * HOUR })).toMatchObject({ carried: 0, withdrawnCases: 1, selected: 0 });
+    const n = machine();
+    n.session({ client: "codex", id: uuid(1), steps: [empty] });
+    n.client({ used: 90 });
+    run(n);
+    expect(run(n, { now: NOW + 5 * 24 * HOUR })).toMatchObject({ expiredCases: 1, selected: 0 });
+    expect(run(n, { now: NOW + 6 * 24 * HOUR })).toMatchObject({ expiredCases: 0 });
+  });
+
+  test("a document about a private subject is left out whole, and only Markdown is read", () => {
+    const m = machine((raw) => { raw.knowledge.include.push("data/"); });
+    m.page("wiki/tools/widget.md", "# Widget\nCANARY widget near\ndiary-place\nCANARY next widget\n\nThe widget is fine.\n");
+    m.page("wiki/tools/gear.md", "# Gear\ndiary-place\n\ndiary-place\n\ndiary-place\n\nCANARY widget\n");
+    m.page("wiki/tools/list.jsonl", "CANARY widget\n");
+    m.commit("second"); m.git("fetch", "-q", "origin");
+    m.session({ client: "codex", id: uuid(1), steps: [{ run: "ask widget", out: ask("widget") }, ...["widget.md", "gear.md", "list.jsonl"].map((f) => ({ read: join(m.repo, "wiki/tools", f) }))] });
+    expect(run(m).status).toBe("complete");
+    expect(seen(m)).toContain("The widget is fine.");
+    expect(seen(m)).not.toContain("CANARY");
+  });
+
+  test("commits count towards the input budget", () => {
+    const m = machine((raw) => { raw.limits.inputChars = 1500; });
+    for (let i = 0; i < 30; i++) { m.page("wiki/tools/widget.md", `# Widget\n\nwidget ${i}\n`); m.commit(`change ${i} ${"x".repeat(100)}`); }
+    m.git("fetch", "-q", "origin");
+    m.session({ client: "codex", id: uuid(1), steps: [{ run: "ask widget", out: ask("widget") }, { read: join(m.repo, "wiki/tools/widget.md") }] });
+    expect(run(m).selected).toBe(1);
+    expect(seen(m)).toContain("[K1]");
+    expect(seen(m).length).toBeLessThan(2000);
+  });
+
+  test("a quotation has to be inside one line", () => {
+    const source = { id: "D1", kind: "document" as const, label: "a.md", lines: [{ n: 3, text: "the first line" }, { n: 90, text: "the last line" }] };
+    expect(find(source, "90| the last line")).toBe("a.md:90");
+    expect(find(source, "first line the last")).toBeNull();
+  });
+
+  test("names of session files are not kept", () => {
+    const m = machine();
+    m.session({ client: "claude", id: uuid(1), dir: "-CANARY-project", cwd: "/srv/CANARY", steps: [search] });
+    run(m);
+    expect(readFileSync(join(m.home, "state/state.json"), "utf8")).not.toContain("CANARY");
   });
 });
 
@@ -230,6 +339,7 @@ describe("analysis", () => {
     ["quote_not_found", { evidence: [{ source: "D9", quote: "The widget listens on port 1111.", shows: "x" }] }],
     ["no_case_evidence", { evidence: [{ source: "D1", quote: "The widget listens on port 1111.", shows: "x" }] }],
     ["stale_without_contradiction", { evidence: [{ source: "C1", quote: "query 1: widget port", shows: "x" }] }],
+    ["stale_without_contradiction", { evidence: [{ source: "C1", quote: "query 1: widget port", shows: "x" }, { source: "D1", quote: "The widget listens on port 1111.", shows: "x" }] }],
     ["private_content", { change: "write to someone@example.test" }],
   ];
   test("drops proposals that cannot be proved, by reason", () => {
@@ -250,6 +360,7 @@ describe("analysis", () => {
 describe("privacy", () => {
   test("cleaning", () => {
     expect(clean("mail a.b@example.test, call 050-123-4567, id 123456789")).toBe("mail [email], call [phone], id [number]");
+    expect(() => clean("-----BEGIN PRIVATE KEY-----\nabc")).toThrow();
     expect(clean("ghp_" + "a1B2".repeat(9))).not.toContain("a1B2");
   });
 
