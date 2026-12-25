@@ -7,10 +7,13 @@
     { "name": "my-knowledge", "paths": ["~/Projects/my-knowledge"] },
     { "name": "my-tool", "paths": ["~/Projects/my-tool", "~/worktrees/my-tool"] }
   ],
+  "parents": ["~/general-chat"],
   "scratch": ["/tmp"],
   "deny": [
     { "name": "diary_vault", "pattern": "private-diary" },
-    { "name": "messages", "pattern": "\\bmy-chat-cli\\b" }
+    { "name": "messages", "pattern": "\\bmy-chat-cli\\b" },
+    { "name": "experiments", "pattern": "search-lab", "keepBefore": true },
+    { "name": "personal_life", "pattern": "\\bwedding\\b", "words": true }
   ],
   "knowledge": {
     "repo": "~/Projects/my-knowledge", "ref": "origin/main",

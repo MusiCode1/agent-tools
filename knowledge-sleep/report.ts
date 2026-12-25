@@ -33,7 +33,7 @@ const REASON: Record<string, string> = {
   low_quota: "פחות מהמכסה הפנויה שנדרשת", quota_unreadable: "אי אפשר היה למדוד את המכסה", wrong_account: "חשבון לא מאושר", not_a_subscription: "החיבור אינו דרך המנוי",
   account_unknown: "החשבון לא אומת", no_cases: "אין מקרים לניתוח", disabled: "הניתוח כבוי בהרצה הזאת", not_requested: "לא התבקשה בהרצה הזאת",
   "deny:identity_registry": "מרשם הזהויות", "deny:diary_vault": "כספת היומן ומרחבים אישיים", "deny:messages": "הודעות אישיות או העוזר האישי", "deny:mail_and_calendar": "דואר, יומן ודרייב",
-  "deny:organization": "מאגר או מכונה ארגוניים", "deny:study": "חומר לימודים", "deny:personal_projects": "פרויקט אישי", "deny:search_experiments": "ניסויי ask",
+  "deny:organization": "מאגר או מכונה ארגוניים", "deny:study": "חומר לימודים", "deny:personal_projects": "פרויקט אישי", "deny:personal_life": "נושא אישי", "deny:search_experiments": "ניסויי ask",
   private_source: "מקור פרטי של ask", own_process: "התהליך הזה עצמו", unlisted_directory: "תיקייה שלא נרשמה", routed_elsewhere: "ניתוב שאינו טכני", no_directory: "בלי תיקיית עבודה", unreadable_records: "רשומות שלא נקראו",
   denied_thread: "שרשור שהכותרת שלו או של אב שלו מתאימה לביטוי אסור", private_origin: "נפתח מסשן שלא ידוע שהתחיל בפרויקט מותר", inherited: "ממשיך היסטוריה של סשן פסול",
   schema: "מבנה שגוי", unknown_case: "מקרה לא קיים", target_path: "נתיב אסור", target_missing: "יעד לא קיים", quote_not_found: "ציטוט שאינו במקור", no_case_evidence: "בלי ראיה מהמקרה",
