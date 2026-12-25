@@ -115,8 +115,8 @@ for (const client of ["claude", "codex"] as const) describe(`${client} sessions`
     expect(JSON.stringify(episodes)).not.toContain("CANARY");
   });
 
-  const before: [string, Step][] = [["a directory that is not listed", { run: "cd /srv/other" }], ["an experiment", { run: "ls lab-run" }], ["words of the user", { user: "look in lab-run" }], ["a notice in the user's name", { user: "<task-notification>lab-run</task-notification>" }]];
-  test("only what ended before the first event outside the projects is taken, also on later nights", () => {
+  const before: [string, Step][] = [["an experiment", { run: "ls lab-run" }], ["words of the user", { user: "look in lab-run" }], ["a notice in the user's name", { user: "<task-notification>lab-run</task-notification>" }]];
+  test("only what ended before the first event that says nothing about the subject is taken, also on later nights", () => {
     for (const [name, event] of before) {
       const m = machine(), late: Step = { run: "ask 'CANARY late'", out: ask("CANARY late") };
       m.session({ client, id: uuid(1), steps: [search, { user: "next" }, late, ...("user" in event && !event.user.startsWith("<") ? [{ user: "x" }] : []), event, { user: "next" }, late] });
@@ -130,11 +130,12 @@ for (const client of ["claude", "codex"] as const) describe(`${client} sessions`
     }
   });
 
-  const subject: [string, Step][] = [["a private path", { run: "ls /mnt/diary-place" }], ["a private tool", { tool: "mcp__mail_read", input: {} }], ["private results", { run: "./script", out: ask("x", { sources: "comms" }) }],
+  const subject: [string, Step][] = [["a directory that is not listed", { run: "cd ~/Projects/other" }], ["a private path", { run: "ls /mnt/diary-place" }],
+    ["ordinary words in a web search", { tool: "WebSearch", input: { query: "the wedding" } }], ["ordinary words in a request to another agent", { tool: "Agent", input: { prompt: "the wedding" } }], ["a term from a variable", { run: 'ask "$T"', out: ask("wedding list") }], ["a private tool", { tool: "mcp__mail_read", input: {} }], ["private results", { run: "./script", out: ask("x", { sources: "comms" }) }],
     ["words of the user", { user: "look in diary-place" }], ["ordinary words of the user", { user: "the wedding" }], ["ordinary words in a search", { run: "ask 'wedding list'" }], ["words after a reminder", { user: "<system-reminder>x</system-reminder>\nlook in diary-place" }],
     ["words after a caveat", { user: "Caveat: look in diary-place" }], ["a decoded line break", { tool: "Agent", input: { prompt: "first\nchatcli sync" } }]];
   test("a private subject leaves nothing, also of what came long before and when another event came first", () => {
-    for (const [name, event] of subject) for (const first of [[], [{ run: "cd /srv/other" }]] as Step[][]) {
+    for (const [name, event] of subject) for (const first of [[], [{ run: "ls lab-run" }]] as Step[][]) {
       const m = machine();
       m.session({ client, id: uuid(1), steps: [search, { user: "next" }, { wait: HOUR }, ...first, event] });
       expect([name, gather(m).counts]).toMatchObject([name, { partly: 0, accepted: 0, episodes: 0 }]);
@@ -153,7 +154,7 @@ for (const client of ["claude", "codex"] as const) describe(`${client} sessions`
   });
 
   test("another file of the same session sets the limit too", () => {
-    for (const [event, left] of [["ls /diary-place", 0], ["cd /srv/other", 1]] as const) {
+    for (const [event, left] of [["ls /diary-place", 0], ["cd /srv/other", 0], ["ls lab-run", 1]] as const) {
       const m = machine();
       m.session({ client, id: uuid(1), dir: client === "claude" ? "-one" : "2030/01/09", start: NOW - 9 * HOUR, steps: [search, { user: "next" }, { run: event }] });
       m.session({ client, id: uuid(1), steps: [{ run: "ask 'CANARY later'", out: ask("CANARY later") }] });
@@ -205,6 +206,8 @@ describe("findings of the review", () => {
       ["project of the parent elsewhere", "private_origin", (m) => { good(m); m.thread("p", [uuid(2)], { project: "other" }); m.thread("c", [uuid(1)], { payload: child }); }],
       ["parent of a client that is not read", null, (m) => { m.thread("p", [uuid(8)]); m.thread("c", [uuid(1)], { payload: child }); }],
       ["parent in a general directory", null, (m) => { m.session({ client: "codex", id: uuid(2), cwd: join(m.home, "Projects/general"), steps: [search] }); m.thread("p", [uuid(2)], { project: "general" }); m.thread("c", [uuid(1)], { payload: child }); }],
+      ["parent in a general directory with a private subject", "private_origin", (m) => { m.session({ client: "codex", id: uuid(2), cwd: join(m.home, "Projects/general"), steps: [{ user: "the wedding" }] }); m.thread("p", [uuid(2)], { project: "general" }); m.thread("c", [uuid(1)], { payload: child }); }],
+      ["parent in a general directory that visited others", null, (m) => { m.session({ client: "codex", id: uuid(2), cwd: join(m.home, "Projects/general"), steps: [{ run: "cd /srv/other" }] }); m.thread("p", [uuid(2)], { project: "general" }); m.thread("c", [uuid(1)], { payload: child }); }],
       ["fork from a general directory", "inherited", (m) => { m.session({ client: "codex", id: uuid(2), cwd: join(m.home, "Projects/general"), steps: [search] }); m.thread("p", [uuid(2)], { project: "general" }); m.thread("c", [uuid(1)], { payload: { lineage: { parentThreadId: "p", relationshipToParent: "fork" } } }); }],
       ["parent that is gone", "private_origin", (m) => { m.thread("c", [uuid(1)], { payload: child }); }],
       ["grandparent elsewhere", "private_origin", (m) => { good(m); m.thread("g", [uuid(9)], { project: "other" }); m.thread("p", [uuid(2)], { payload: { lineage: { parentThreadId: "g", relationshipToParent: "subagent" } } }); m.thread("c", [uuid(1)], { payload: child }); }],
@@ -240,7 +243,7 @@ describe("findings of the review", () => {
     const m = machine(); // The printed term is known only from the output.
     m.session({ client: "codex", id: uuid(1), steps: [{ run: 'ask "$T"', out: ask("diary-place") }] });
     m.session({ client: "codex", id: uuid(2), steps: [{ run: "ls /diary-place" }] }); m.link(uuid(2), uuid(1));
-    expect(gather(m).counts).toMatchObject({ episodes: 0, rejectedTerms: 1 });
+    expect(gather(m).counts).toMatchObject({ episodes: 0, rejected: { "deny:diary_vault": 1 } });
   });
 
   test("a message that was sent while the agent worked is judged", () => {
@@ -395,6 +398,36 @@ describe("findings of the review", () => {
     for (const f of files(join(m.home, "state/reports"))) expect(readFileSync(f, "utf8")).not.toMatch(/Zebulon|Karpaty|Grubnik|זבולון/);
   });
 
+  test("an opened path, an unknown flag and long numbers are hidden like the words of a search", () => {
+    const m = machine(), hash = "ab12cd34ab12cd34ab12cd34ab12cd34";
+    m.session({ client: "codex", id: uuid(1), steps: [{ run: `ask widget --xZebulon --docs --since 2030-01-02 'port 12-345 678.9 ${hash} 2030-01-02'`, out: ask(`widget port 12-345 678.9 ${hash} 2030-01-02`) }, { read: join(m.home, "Projects/app/notes/Zebulon-letter.md") }] });
+    expect(run(m).status).toBe("complete");
+    expect(seen(m)).not.toMatch(/zebulon|ab12cd|345/i);
+    expect(seen(m)).toContain("flags: [flag] --docs --since=2030-01-02");
+    expect(seen(m)).toContain("port [number]");
+    expect(seen(m)).toMatch(/opened later: app: \S*\[word\]/);
+  });
+
+  test("the subject of a commit is shown only when every file and the ordinary words allow it", () => {
+    for (const [subject, page, shown] of [["fine widget", null, true], ["CANARY widget", "wiki/people/someone.md", false], ["CANARY wedding", null, false], ["CANARY picture", "wiki/tools/list.json", false], ["fine code", "wiki/../src.ts", true]] as const) {
+      const m = machine();
+      m.page("wiki/tools/widget.md", "# Widget\n\nThe widget.\n");
+      if (page) { m.page(page, "changed\n"); m.git("add", "--", page); }
+      m.commit(subject); m.git("fetch", "-q", "origin");
+      m.session({ client: "codex", id: uuid(1), steps: [{ run: "ask widget", out: ask("widget") }, { read: join(m.repo, "wiki/tools/widget.md") }] });
+      expect(run(m).status).toBe("complete");
+      expect([subject, seen(m).includes(subject)]).toEqual([subject, shown]);
+    }
+  });
+
+  test("a page that is left out whole is not named", () => {
+    const m = machine();
+    m.page("wiki/tools/canary.md", "# x\ndiary-place\n\ndiary-place\n\ndiary-place\n"); m.commit("second"); m.git("fetch", "-q", "origin");
+    m.session({ client: "codex", id: uuid(1), steps: [search, { run: "ask widget", out: ask("widget", { paths: ["wiki/tools/canary.md"] }) }, { read: join(m.repo, "wiki/tools/canary.md") }] });
+    expect(run(m).status).toBe("complete");
+    expect(seen(m)).not.toContain("canary");
+  });
+
   test("a copied Claude session names its source", () => {
     const m = machine(), path = m.session({ client: "claude", id: uuid(1), steps: [search] });
     m.session({ client: "claude", id: uuid(2), steps: [{ run: "ls /diary-place" }] });
@@ -530,11 +563,11 @@ describe("analysis", () => {
     ["stale_without_contradiction", { evidence: [{ source: "C1", quote: "query 1: widget port", shows: "x" }, { source: "D1", quote: "The widget listens on port 1111.", shows: "x" }] }],
     ["private_content", { change: "write to someone@example.test" }],
   ];
-  test("drops proposals that cannot be proved, by reason", () => {
-    for (const [reason, change] of bad) {
+  bad.forEach(([reason, change], i) => {
+    test(`drops a proposal that cannot be proved: ${reason} ${i}`, () => {
       const m = machine(); one(m); m.client({ answer: { verdicts: [], proposals: [proposal(change)] } });
       expect(run(m)).toMatchObject({ shown: 0, rejectedProposals: { [reason]: 1 }, unjudged: 1 });
-    }
+    });
   });
 
   test("shows at most the configured number", () => {

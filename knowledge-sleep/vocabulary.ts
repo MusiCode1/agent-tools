@@ -18,7 +18,11 @@ export function vocabulary(texts: Iterable<string>): Set<string> {
   return out;
 }
 
+/** Identity, account and phone numbers in any notation, and hashes. A date of this century is not one. */
+const HASH = /(?<![\p{L}\p{N}])(?=[a-f]*\d)[\da-f]{20,}(?![\p{L}\p{N}])/giu;
+const NUMBER = /(?<!\d)(?!20\d\d-\d\d-\d\d(?![\d-]))\d(?:[ .\/-]{0,2}\d){6,}/g;
+
 export function hideUnknown(text: string, known: Set<string>): string {
-  return text.replace(WORD, (word) => word.length < SHORT || forms(word).some((f) => known.has(f)) ? word : "[word]")
-    .replace(/\[word\](?:[-_.\s]*\[word\])+/g, "[word]");
+  return text.replace(HASH, "0000000").replace(NUMBER, "0000000").replace(WORD, (word) => word.length < SHORT || forms(word).some((f) => known.has(f)) ? word : "[word]")
+    .replace(/0000000/g, "[number]").replace(/\[word\](?:[-_.\s]*\[word\])+/g, "[word]");
 }

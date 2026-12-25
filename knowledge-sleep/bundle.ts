@@ -1,4 +1,5 @@
 /** Builds the only text that the model receives. Every part has an id, so a quotation can be checked later. */
+import { isFlag } from "./ask";
 import { clean } from "./clean";
 import type { Config } from "./config";
 import type { Episode } from "./episodes";
@@ -68,16 +69,20 @@ export function build(ranked: Omit<Case, "id">[], knowledge: Knowledge, commits:
   const denied = (s: string) => deny.some((re) => re.test(s));
   const inRepo = config.knowledge.repo.split("/").pop()!;
   const relative = (path: string) => path.startsWith(inRepo + "/") ? path.slice(inRepo.length + 1) : "";
-  const visible = (path: string) => !denied(path) && knowledge.allowed(path) && knowledge.has(path);
-  /** A listed path comes from printed text, so only a real page of the knowledge base is repeated. */
-  const showListed = (path: string) => visible(relative(path)) ? clean(relative(path)) : `[another file in ${path.split("/")[0]}]`;
-  const showOpened = (project: string, path: string) => project === inRepo ? visible(path) ? clean(path) : "[path withheld]" : denied(path) ? "[path withheld]" : clean(path);
+  const shownPages = new Set<string>();
   const known = ranked.length ? vocabulary(knowledge.pages().flatMap(({ path, body }) => {
     const lines = body.split("\n"), p = denied(path) ? null : permitted(lines, denied);
-    return p ? [path, ...lines.filter((_, i) => !p.hidden.has(i))] : [];
+    if (!p) return [];
+    shownPages.add(path);
+    return [path, ...lines.filter((_, i) => !p.hidden.has(i))];
   })) : new Set<string>();
+  /** A page that is left out whole is not named either. */
+  const visible = (path: string) => shownPages.has(path);
   const prose = (text: string) => words.some((re) => re.test(text)) ? "[withheld]" : hideUnknown(clean(text), known).replace(/\s+/g, " ");
-  const flag = (text: string) => { const at = text.indexOf("="); return at < 0 ? clean(text) : clean(text.slice(0, at + 1)) + prose(text.slice(at + 1)); };
+  /** A listed path comes from printed text, so only a real page of the knowledge base is repeated. */
+  const showListed = (path: string) => visible(relative(path)) ? clean(relative(path)) : `[another file in ${path.split("/")[0]}]`;
+  const showOpened = (project: string, path: string) => project === inRepo ? visible(path) ? clean(path) : "[path withheld]" : prose(path);
+  const flag = (text: string) => { const [name = ""] = text.split("=", 1); return (isFlag(name) ? name : "[flag]") + (name === text ? "" : `=${prose(text.slice(name.length + 1))}`); };
   const documents = new Map<string, Source>();
   const cases: Case[] = [], sources: Source[] = [];
   let used = 0, rejected = 0, overBudget = 0;
@@ -127,7 +132,8 @@ export function build(ranked: Omit<Case, "id">[], knowledge: Knowledge, commits:
   // Commits that touched a document in the bundle can show that it changed. Others are only counted in the report.
   for (const c of commits) {
     const touched = c.paths.filter((p) => documents.has(p));
-    if (!touched.length || denied(c.subject)) continue;
+    // The subject speaks for every file of the commit, also for one that may not be shown.
+    if (!touched.length || words.some((re) => re.test(c.subject)) || !c.paths.every((p) => knowledge.describable(p) && !denied(p))) continue;
     try {
       const commit: Source = { id: `K${sources.filter((s) => s.kind === "commit").length + 1}`, kind: "commit", label: `commit ${c.hash}`,
         lines: [{ n: null, text: clean(c.subject) }, ...touched.map((p) => ({ n: null, text: `changed: ${p}` }))] };

@@ -6,7 +6,7 @@
 import { Database } from "bun:sqlite";
 import type { Config } from "./config";
 import { routeTo } from "./config";
-import { askCalls, parseShell, readsPrivate, resultSources } from "./ask";
+import { askCalls, parseResults, parseShell, readsPrivate, resultSources } from "./ask";
 import { inside, projectOf } from "./places";
 import { directories, workdirs } from "./shell";
 import { readSession, strings, type Parent, type SessionFile } from "./sessions";
@@ -18,6 +18,8 @@ const PRIVATE_SOURCE = [
   /--sr?c?[=\s"',]+[^\s;|]*\b(?:comms|diary)\b/,
 ];
 const PRIVATE_RESULTS = new Set(["comms", "diary"]);
+/** Tools whose input is a request in ordinary words. In Codex the name can be inside the script. */
+const REQUEST = /web_?search|^agent$|^task$|delegate_task|spawn_agent|create_threads|thread_launch|thread_send/i;
 /** This process must never read its own sessions. */
 const OWN = /knowledge-sleep/;
 
@@ -41,7 +43,7 @@ export class Filter {
 
   constructor(private config: Config) {
     this.deny = config.deny.map((d) => ({ reason: `deny:${d.name}`, re: new RegExp(d.pattern, "iu"), words: d.words === true }));
-    this.neutral = new Set(["unlisted_directory", "own_process", ...config.deny.filter((d) => d.keepBefore).map((d) => `deny:${d.name}`)]);
+    this.neutral = new Set(["own_process", ...config.deny.filter((d) => d.keepBefore).map((d) => `deny:${d.name}`)]);
     this.route = routeTo(config.routing.config);
   }
 
@@ -66,7 +68,7 @@ export class Filter {
 
   /** Reads one file completely. The result holds reasons and ids, never content. */
   scan(file: SessionFile): Scan {
-    let n = 0, asks = 0, origin = false, parent = false, until: Scan["until"] = null, reasons: string[] = [], subject = false;
+    let n = 0, asks = 0, origin = false, parent = false, until: Scan["until"] = null, reasons: string[] = [], subject = false, general = false;
     const head = readSession(file, (e) => {
       n++;
       const why: string[] = [];
@@ -76,7 +78,7 @@ export class Filter {
         searches = commands.flatMap((c) => askCalls(c).map((q) => q.term));
         asks += searches.length;
       }
-      if (e.kind === "cwd") { why.push(...this.directory(e.text, n === 1)); if (n === 1) { origin = !why.length; parent = this.opener(e.text); } }
+      if (e.kind === "cwd") { why.push(...this.directory(e.text, n === 1)); if (n === 1) { origin = !why.length; parent = this.opener(e.text); general = parent && !origin; } }
       else if (!origin) why.push("no_directory");
       // The user may bring in private content before any tool touches it. The text itself is never used.
       if (e.kind === "user" || e.kind === "note") { why.push(...this.denied(e.text, true)); if (OWN.test(e.text)) why.push("own_process"); }
@@ -86,11 +88,18 @@ export class Filter {
         if (PRIVATE_SOURCE.some((re) => re.test(text)) || commands.some((c) => readsPrivate(c, text))) why.push("private_source");
         if (OWN.test(text)) why.push("own_process");
         why.push(...this.denied(e.name + "\n" + text), ...this.denied(searches.join("\n"), true));
+        if ([e.name, ...[...e.raw.matchAll(/\btools\.(\w+)\(/g)].map((m) => m[1]!)].some((name) => REQUEST.test(name))) why.push(...this.denied(text, true));
         const started = /^(?:exec|shell|local_shell|unified_exec)/.test(e.name) ? workdirs(e.raw, e.cwd) : [];
         for (const d of [...started, ...commands.flatMap((c) => directories(c, started[0] ?? e.cwd))]) why.push(...this.directory(d));
       }
-      if (e.kind === "result" && (e.text.includes("ctx=") || e.text.includes('"sources"')) && resultSources(e.text).some((s) => PRIVATE_RESULTS.has(s))) why.push("private_source");
+      if (e.kind === "result" && (e.text.includes("ctx=") || e.text.includes('"sources"'))) {
+        if (resultSources(e.text).some((s) => PRIVATE_RESULTS.has(s))) why.push("private_source");
+        // A term that came from a variable is only known here.
+        why.push(...this.denied(parseResults(e.text).map((r) => r.term).join("\n"), true));
+      }
       if (!why.length) return;
+      // A general conversation about a private subject may open a session about it. Its own directories say nothing.
+      if (general && why.some((r) => !this.neutral.has(r) && r !== "unlisted_directory" && r !== "no_directory")) parent = false;
       if (why.some((r) => !this.neutral.has(r))) { subject = true; reasons.push(...why); }
       if (until) return;
       // A time that cannot be read is before everything.
@@ -125,8 +134,9 @@ export function readThreads(path: string): Threads {
     const all = <T>(q: string) => db.query(q).all() as T[];
     const out: Threads = { sessions: new Map(), root: new Map(), title: new Map(), parents: [], links: [] };
     // A field that was renamed would read as "no relation".
-    for (const [table, ...keys] of [["provider_threads", "nativeThreadRef", "forkedFrom"], ["threads", "lineage", "createdBy", "title"]]) for (const key of keys)
-      if (all(`SELECT 1 FROM orchestration_v2_projection_${table} WHERE json_type(payload_json,'$.${key}') IS NULL LIMIT 1`).length) throw new Error("the T3 database has another format");
+    for (const [table, ...keys] of [["provider_threads", "nativeThreadRef", "forkedFrom"], ["provider_threads WHERE json_type(payload_json,'$.nativeThreadRef')='object'", "nativeThreadRef.nativeId"], ["provider_threads WHERE json_type(payload_json,'$.forkedFrom')='object'", "forkedFrom.providerThreadId"],
+      ["threads", "lineage.parentThreadId", "lineage.relationshipToParent", "createdBy", "title"]]) for (const key of keys)
+      if (all(`SELECT 1 FROM orchestration_v2_projection_${table} ${table!.includes(" ") ? "AND" : "WHERE"} json_type(payload_json,'$.${key}') IS NULL LIMIT 1`).length) throw new Error("the T3 database has another format");
     const natives = new Map<string, string>();
     const rows = all<{ id: string; thread: string; native: string | null; fork: string | null; run: number | null; last: number | null }>(`SELECT provider_thread_id id, thread_id thread, first_run_ordinal run, last_run_ordinal last,
       json_extract(payload_json,'$.nativeThreadRef.nativeId') native, json_extract(payload_json,'$.forkedFrom.providerThreadId') fork
@@ -163,7 +173,7 @@ export function readThreads(path: string): Threads {
       if (r.root) out.root.set(`t3:${r.id}`, r.root);
       if (r.title) out.title.set(`t3:${r.id}`, r.title);
       if (r.parent) spawned(r.id, r.parent, r.relation !== "subagent");
-      else if (r.by === "agent") spawned(r.id, senders.get(r.id) ?? NOBODY, false); // Another agent opened it, and wrote its first message.
+      else if (r.by !== "user") spawned(r.id, senders.get(r.id) ?? NOBODY, false); // Another agent opened it, and wrote its first message.
     }
     return out;
   } finally { db.close(); }

@@ -10,6 +10,11 @@ export type Problem = "zero" | "partial" | "error" | "truncated";
 const WITH_VALUE = new Set(["-n", "--limit", "--context", "--kind", "--space", "--entity", "--lifecycle", "--src", "--project", "--cli",
   "--role", "--since", "--until", "--channel", "--chat", "--from", "--max-output", "--max-output-bytes", "--document-media", "--document-since"]);
 
+const PLAIN = new Set(["--knowledge", "--sessions", "--howto", "--troubleshoot", "--facts", "--decisions", "--docs", "--code", "--history", "--runbooks",
+  "--original", "--include-tools", "--all-matches", "--live", "--no-word", "--stem", "--json", "--compact"]);
+/** Only the name of a flag that `ask` has may be repeated. Anything else is text that somebody wrote. */
+export const isFlag = (name: string) => WITH_VALUE.has(name) || PLAIN.has(name);
+
 const PRIVATE = /^(?:comms|diary)$/;
 /**
  * Whether a command can read personal sources. Judged on the parsed words, so line breaks, quotes and spaces do not

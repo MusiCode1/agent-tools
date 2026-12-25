@@ -76,7 +76,7 @@ export class Machine {
   }
   /** A T3 thread with the sessions that ran in it, in order. */
   thread(id: string, sessions: string[], o: { project?: string; payload?: object } = {}) {
-    this.t3(["orchestration_v2_projection_threads", id, o.project ?? "app", JSON.stringify({ lineage: {}, createdBy: "user", title: "", ...o.payload })],
+    this.t3(["orchestration_v2_projection_threads", id, o.project ?? "app", JSON.stringify({ lineage: { parentThreadId: null, relationshipToParent: null }, createdBy: "user", title: "", ...o.payload })],
       ...sessions.map((s, i): [string, ...(string | number)[]] => ["orchestration_v2_projection_provider_threads", `pt-${id}-${s}`, id, i + 1, i + 1, JSON.stringify({ nativeThreadRef: { nativeId: s }, forkedFrom: null })]));
   }
   link(parent: string, child: string) {

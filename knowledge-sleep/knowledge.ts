@@ -28,6 +28,10 @@ export class Knowledge {
   allowed(path: string): boolean {
     return path.endsWith(".md") && !path.split("/").includes("..") && this.config.include.some((p) => path.startsWith(p)) && !this.config.exclude.some((p) => path.startsWith(p));
   }
+  /** Whether the subject of a commit that changed this path may be shown. Outside the directories that are followed there is code and configuration. */
+  describable(path: string): boolean {
+    return this.allowed(path) || ![...this.config.commits.map((c) => c + "/"), ...this.config.exclude].some((p) => path.startsWith(p));
+  }
   private tree?: Set<string>;
   has(path: string): boolean {
     this.tree ??= new Set(this.git(["ls-tree", "-r", "--name-only", this.revision]).stdout.toString().split("\n"));
@@ -63,7 +67,7 @@ export class Knowledge {
   }
   commits(since: number, until: number): { hash: string; subject: string; paths: string[] }[] {
     const r = this.git(["log", `--since=${new Date(since).toISOString()}`, `--until=${new Date(until).toISOString()}`, "--no-merges",
-      "--format=%x01%h%x02%s", "--name-only", this.revision, "--", ...this.config.commits]);
+      "--format=%x01%h%x02%s", "--name-only", "--full-diff", this.revision, "--", ...this.config.commits]);
     if (!r.ok) throw new Error("git log failed");
     return r.stdout.toString().split("\x01").filter(Boolean).map((block) => {
       const [first = "", ...paths] = block.trim().split("\n").filter(Boolean);

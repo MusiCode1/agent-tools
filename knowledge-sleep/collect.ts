@@ -30,7 +30,7 @@ export function collect(config: Config, state: State, boundary: number, firstDay
   for (const f of files) byId.set(f.id, [...(byId.get(f.id) ?? []), f]);
 
   // A changed rule must judge every session again.
-  const key = createHash("sha256").update(JSON.stringify([config.projects, config.parents, config.scratch, config.deny, config.routing, readFileSync(config.routing.config, "utf8"), "rules-6"])).digest("hex");
+  const key = createHash("sha256").update(JSON.stringify([config.projects, config.parents, config.scratch, config.deny, config.routing, readFileSync(config.routing.config, "utf8"), "rules-7"])).digest("hex");
   const cache = state.scans.key === key ? state.scans.files : {};
   const scans: Record<string, Scan> = {}, parents: NonNullable<State["parents"]> = {};
   const same = (f: SessionFile, old?: { size: number; mtimeMs: number }) => old?.size === f.size && old.mtimeMs === f.mtimeMs;
