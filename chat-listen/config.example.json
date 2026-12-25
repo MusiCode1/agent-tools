@@ -1,0 +1,8 @@
+{
+  "doorbell": {
+    "url": "http://127.0.0.1:8794",
+    "tokenFile": "~/.config/chat-listen/token"
+  },
+  "send": ["wa-send", "{chat}"],
+  "timeZone": "Asia/Jerusalem"
+}

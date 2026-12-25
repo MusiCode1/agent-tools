@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Runs from its own folder, so that the .env or bunfig.toml of a project cannot change it.
+# T3 runs the timed check with the PATH of its service, which may lack the user's own commands.
+set -e
+export PATH="$HOME/.local/bin:$HOME/.bun/bin:$PATH"
+cd "$(dirname "$(readlink -f "$0")")"
+exec bun main.ts "$@"
