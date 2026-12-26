@@ -6,6 +6,7 @@
 # Usage:
 #   heavy-run [options] -- <command> [args...]
 #   heavy-run status
+#   heavy-run --remote [remote-test options] -- <command>
 #
 # Options:
 #   --local           use the local queue explicitly
@@ -31,6 +32,11 @@
 # Exit code: the command's exit code; 2 if the request was refused; 124 if the queue wait
 # was interrupted.
 set -euo pipefail
+
+if [[ "${1:-}" == "--remote" ]]; then
+  shift
+  exec remote-test --target auto "$@"
+fi
 
 STRIP_VARS=(DC_DEPLOYMENT DC_DEPLOYMENT_DIR PORT FE_STATIC_DIR NODE_ENV)
 

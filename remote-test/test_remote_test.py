@@ -49,6 +49,35 @@ import os, sys
 command = sys.argv[-1]
 with open(os.path.expanduser("~/ssh.log"), "a") as log:
     print(command, file=log)
+if command.startswith("studio-runner "):
+    import base64, hashlib, json, shlex
+    operation, *args = shlex.split(command)[1:]
+    case = os.environ.get("STUDIO_TEST_CASE", "")
+    if operation == "probe":
+        print(json.dumps({{"protocol": "studio-runner/1", "ready": case != "unavailable"}}))
+        sys.exit(0)
+    if operation == "reserve" and case in {{"rejected", "unsafe-rejection"}}:
+        print(json.dumps({{"accepted": False, "fallback_safe": case == "rejected", "reason": "busy"}}))
+        sys.exit(0)
+    if operation == "run" and case == "lost-run":
+        sys.exit(255)
+    job = {{
+        "id": args[0], "state": {{"upload": "uploaded", "status": "succeeded"}}.get(operation, "running"),
+        "log_size": 0, "cleanup": "verified", "delivery": "none", "exit_code": 0, "artifacts": [],
+    }}
+    if operation == "upload":
+        assert b"committed" in sys.stdin.buffer.read()
+    if case == "artifact":
+        body = b"artifact contents"
+        if operation == "artifacts":
+            sys.stdout.buffer.write(body)
+            sys.exit(0)
+        job["artifacts"] = [{{"path": "result.txt", "size": len(body), "sha256": hashlib.sha256(body).hexdigest()}}]
+    if operation == "reserve":
+        spec = json.loads(base64.urlsafe_b64decode(args[1] + "=="))
+        assert spec["sha"] and spec["argv"]
+    print(json.dumps({{"accepted": True, "job": job}}))
+    sys.exit(0)
 if command.startswith("git-receive-pack") and os.environ.get("FAIL_PUSH"):
     sys.exit("original push error")
 if command.startswith("remote-test-run") and os.environ.get("FAIL_SSH"):
@@ -126,6 +155,33 @@ echo install >> "$HOME/installs"
             self.assertEqual(shlex.split(shlex.split(ssh)[-1])[-7:], ["--", "sh", "-c", script, "sh", special, str(rc)])
         refs = self.git("--git-dir", str(self.mirror), "for-each-ref", "--format=%(refname)").splitlines()
         self.assertEqual(len(refs), 1, refs)
+
+    def test_studio_routes_selected_labels_and_delivers_verified_artifacts(self):
+        self.git("config", "--local", "remote-test.studioHost", "studio-test")
+        self.git("config", "--local", "remote-test.studioLabel", "eligible")
+        output = self.root / "artifacts"
+        result = self.run_cli("--label", "eligible", "--artifact", "result.txt",
+                              "--artifact-dir", str(output), "--", "true", STUDIO_TEST_CASE="artifact")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([path.read_text() for path in output.glob("*/result.txt")], ["artifact contents"])
+        self.assertNotIn("git-receive-pack", (self.root / "ssh.log").read_text())
+
+    def test_only_confirmed_pre_start_rejection_can_fall_back(self):
+        self.git("config", "--local", "remote-test.studioHost", "studio-test")
+        for case in ("unavailable", "rejected", "unsafe-rejection", "lost-run"):
+            with self.subTest(case=case):
+                log = self.root / "ssh.log"
+                log.unlink(missing_ok=True)
+                result = self.run_cli("--target", "auto", "--", "true", STUDIO_TEST_CASE=case)
+                safe = case in ("unavailable", "rejected")
+                self.assertEqual(result.returncode, 0 if safe else 3, result.stderr)
+                calls = log.read_text()
+                self.assertEqual("git-receive-pack" in calls, safe)
+                if case == "lost-run":
+                    runs = [line for line in calls.splitlines() if line.startswith("studio-runner run ")]
+                    self.assertEqual(len(runs), 2)
+                    self.assertEqual(len(set(runs)), 1)
+                    self.assertIn("studio-status", result.stderr)
 
     def test_runner_push_does_not_run_local_pre_push_hook(self):
         hook = self.repo / ".git/hooks/pre-push"

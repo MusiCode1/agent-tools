@@ -2,13 +2,18 @@
 """Push a clean Git revision and run the requested command over SSH."""
 
 import argparse
+import base64
 import hashlib
+import json
 import os
+from pathlib import Path, PurePosixPath
 import re
 import secrets
 import shlex
 import subprocess
 import sys
+import time
+import uuid
 
 SSH = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "heavy-run-runner"]
 RUNNER_URLS = {"heavy-run-runner:drive-coding.git", "ssh://heavy-run-runner/drive-coding.git"}
@@ -48,12 +53,242 @@ def ssh_run(command, token):
     return 3
 
 
+TERMINAL = {"succeeded", "failed", "cancelled", "released", "expired", "rejected"}
+SSH_TIMEOUT = 30
+MAX_ARTIFACT_BYTES = 32 * 1024**2
+
+
+class StudioError(Exception):
+    """The client could not confirm what happened to the job."""
+
+
+def alias(value):
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}", value):
+        raise StudioError("studio host must be an SSH alias")
+    return value
+
+
+class Studio:
+    def __init__(self, host):
+        self.ssh = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5"]
+        if config := os.environ.get("REMOTE_TEST_STUDIO_SSH_CONFIG"):
+            self.ssh.extend(["-F", config])
+        self.ssh.append(alias(host))
+
+    def command(self, operation, job_id=None, payload=None):
+        args = ["studio-runner", operation]
+        if job_id is not None:
+            args.append(job_id)
+        if payload is not None:
+            encoded = base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("=")
+            args.append(encoded)
+        return [*self.ssh, shlex.join(args)]
+
+    def request(self, operation, job_id=None, payload=None, *, source=None, timeout=SSH_TIMEOUT):
+        try:
+            response = subprocess.run(
+                self.command(operation, job_id, payload),
+                stdin=subprocess.DEVNULL if source is None else source,
+                stdout=subprocess.PIPE,
+                timeout=timeout,
+                check=True,
+            )
+            data = json.loads(response.stdout)
+            if not isinstance(data, dict):
+                raise ValueError("expected an object")
+            return data
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            raise StudioError(f"{operation}: {error}") from error
+
+    def retry(self, *args, **kwargs):
+        try:
+            return self.request(*args, **kwargs)
+        except StudioError as error:
+            print(f"remote-test: {error}. Retrying the same request.", file=sys.stderr)
+            return self.request(*args, **kwargs)
+
+    def upload(self, job_id, sha):
+        try:
+            with subprocess.Popen(["git", "archive", "--format=tar", sha], stdout=subprocess.PIPE) as archive:
+                try:
+                    result = self.request("upload", job_id, source=archive.stdout, timeout=300)
+                finally:
+                    archive.stdout.close()
+                if archive.wait() != 0:
+                    raise StudioError("git archive did not finish")
+            return result
+        except OSError as error:
+            raise StudioError(f"upload: {error}") from error
+
+    def job(self, operation, job_id):
+        job = self.retry(operation, job_id).get("job")
+        if not isinstance(job, dict) or job.get("id") != job_id:
+            raise StudioError(f"{operation}: no record for {job_id}")
+        return job
+
+    def logs(self, job_id, offset):
+        result = subprocess.run(
+            self.command("logs", job_id, {"offset": offset}), stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, check=True, timeout=SSH_TIMEOUT,
+        )
+        sys.stdout.buffer.write(result.stdout)
+        sys.stdout.buffer.flush()
+        return offset + len(result.stdout)
+
+    def artifact(self, job_id, artifact, destination):
+        name = artifact["path"]
+        size = artifact["size"]
+        digest = artifact["sha256"]
+        path = PurePosixPath(name)
+        if (path.is_absolute() or ".." in path.parts or path.as_posix() != name
+                or name == "." or type(size) is not int or not 0 <= size <= MAX_ARTIFACT_BYTES
+                or not re.fullmatch(r"[a-f0-9]{64}", digest)):
+            raise StudioError("invalid artifact metadata")
+        target = destination.joinpath(*path.parts)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if not target.parent.resolve().is_relative_to(destination):
+            raise StudioError("artifact path escapes the delivery directory")
+        response = subprocess.run(
+            self.command("artifacts", job_id, {"path": name}), stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, check=True, timeout=SSH_TIMEOUT,
+        )
+        if len(response.stdout) != size or hashlib.sha256(response.stdout).hexdigest() != digest:
+            raise StudioError(f"artifact verification failed for {name}")
+        # A failed retry leaves the previously verified file in place.
+        temporary = target.parent / f".remote-test-{uuid.uuid4()}"
+        try:
+            with temporary.open("xb") as file:
+                file.write(response.stdout)
+            temporary.replace(target)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+    def wait(self, job_id, timeout, artifact_dir=None):
+        limit = time.monotonic() + timeout
+        offset = 0
+        while time.monotonic() < limit:
+            job = self.job("status", job_id)
+            if job["log_size"] > offset:
+                offset = self.logs(job_id, offset)
+            if job["state"] in TERMINAL:
+                return self.finish(job_id, job, offset, artifact_dir)
+            time.sleep(1)
+        raise StudioError("timed out while waiting for the result")
+
+    def finish(self, job_id, job, offset, artifact_dir):
+        if offset != job["log_size"]:
+            raise StudioError("retained log changed size after job completion")
+        if job.get("log_truncated"):
+            print(f"remote-test: studio log was truncated for {job_id}", file=sys.stderr)
+        if artifact_dir is not None:
+            root = artifact_dir.resolve()
+            destination = root / job_id
+            destination.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if destination.resolve() != destination:
+                raise StudioError("artifact delivery directory is a symbolic link")
+            for artifact in job["artifacts"]:
+                self.artifact(job_id, artifact, destination)
+        print(
+            f"remote-test: studio {job_id} {job['state']}; cleanup={job['cleanup']}; "
+            f"delivery={job['delivery']}; workload exit={job['exit_code']}",
+            file=sys.stderr,
+        )
+        if job["cleanup"] != "verified":
+            return 3
+        if job["state"] == "succeeded" and job["exit_code"] == 0:
+            return 0
+        rc = job["exit_code"]
+        return rc if type(rc) is int and 0 < rc <= 255 else 3
+
+
+def run_studio(host, sha, command, options, *, allow_fallback):
+    """Return None only when nothing started and the backup may be selected."""
+    studio = Studio(host)
+    may_fallback = allow_fallback and not options.artifact and options.studio_memory_mib <= 2048
+    try:
+        probe = studio.request("probe")
+    except StudioError:
+        if may_fallback:
+            return None
+        raise
+    if probe.get("protocol") != "studio-runner/1" or probe.get("ready") is not True:
+        if may_fallback:
+            return None
+        raise StudioError(f"studio unavailable: {probe.get('reason', 'protocol mismatch')}")
+
+    job_id = str(uuid.uuid4())
+    print(f"remote-test: studio job {job_id}", file=sys.stderr, flush=True)
+    spec = {
+        "sha": sha, "argv": command, "artifacts": options.artifact,
+        "memory_mib": options.studio_memory_mib, "cpu_millis": options.studio_cpu_millis,
+        "timeout_seconds": options.studio_timeout,
+    }
+    try:
+        reply = studio.retry("reserve", job_id, spec)
+        if reply.get("accepted") is not True:
+            if may_fallback and reply.get("fallback_safe") is True:
+                return None
+            raise StudioError(f"reservation rejected: {reply.get('reason', 'unknown')}")
+        try:
+            upload = studio.upload(job_id, sha)
+            if upload.get("job", {}).get("state") != "uploaded":
+                raise StudioError("upload was not accepted")
+        except StudioError as error:
+            released = studio.retry("release", job_id)
+            if may_fallback and released.get("fallback_safe") is True:
+                return None
+            raise error
+        studio.job("run", job_id)
+        return studio.wait(job_id, options.studio_timeout + 120, options.artifact_dir)
+    except KeyboardInterrupt:
+        try:
+            studio.job("cancel", job_id)
+        except StudioError as error:
+            print(f"remote-test: cancellation unconfirmed: {error}", file=sys.stderr)
+        print(f"remote-test: inspect with remote-test studio-status {job_id}", file=sys.stderr)
+        return 130
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError, StudioError) as error:
+        raise StudioError(f"{error}. Inspect studio job {job_id} with remote-test studio-status.") from error
+
+
+def git_config(key):
+    result = subprocess.run(["git", "config", "--local", "--get-all", key],
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False)
+    return os.fsdecode(result.stdout).splitlines() if result.returncode == 0 else []
+
+
+def studio_control(operation, argv):
+    parser = argparse.ArgumentParser(prog=f"remote-test {operation}")
+    parser.add_argument("id", type=uuid.UUID)
+    if operation == "studio-result":
+        parser.add_argument("--artifact-dir", type=Path)
+    options = parser.parse_args(argv)
+    hosts = git_config("remote-test.studioHost")
+    if len(hosts) != 1:
+        raise StudioError("configure one remote-test.studioHost in this repository")
+    studio = Studio(hosts[0])
+    job_id = str(options.id)
+    if operation == "studio-result":
+        return studio.wait(job_id, 120, options.artifact_dir)
+    job = studio.job("cancel" if operation == "studio-cancel" else "status", job_id)
+    print(json.dumps(job, indent=2))
+    return 0
+
+
 def main():
     if sys.argv[1:] == ["status"]:
         return 0 if subprocess.call([*SSH, "heavy-run status"]) == 0 else 3
+    if len(sys.argv) > 1 and sys.argv[1] in {"studio-status", "studio-cancel", "studio-result"}:
+        return studio_control(sys.argv[1], sys.argv[2:])
 
-    parser = argparse.ArgumentParser(usage="remote-test [--label L] -- <command…>")
+    parser = argparse.ArgumentParser(usage="remote-test [options] -- <command…>")
     parser.add_argument("--label")
+    parser.add_argument("--target", choices=("studio", "runner", "auto"))
+    parser.add_argument("--studio-memory-mib", type=int, default=2048)
+    parser.add_argument("--studio-cpu-millis", type=int, default=1000)
+    parser.add_argument("--studio-timeout", type=int, default=900)
+    parser.add_argument("--artifact", action="append", default=[])
+    parser.add_argument("--artifact-dir", type=Path)
     try:
         separator = sys.argv.index("--", 1)
     except ValueError:
@@ -65,6 +300,15 @@ def main():
     command = sys.argv[separator + 1:]
     if not command:
         parser.error("missing command")
+    for label, amount, low, high in (
+        ("--studio-memory-mib", args.studio_memory_mib, 256, 4096),
+        ("--studio-cpu-millis", args.studio_cpu_millis, 100, 3000),
+        ("--studio-timeout", args.studio_timeout, 1, 7200),
+    ):
+        if not low <= amount <= high:
+            parser.error(f"{label} must be between {low} and {high}")
+    if bool(args.artifact) != bool(args.artifact_dir):
+        parser.error("--artifact and --artifact-dir must be used together")
     try:
         root = os.fsdecode(git_output("rev-parse", "--show-toplevel"))
         if os.getcwd() != root:
@@ -78,13 +322,30 @@ def main():
     except subprocess.CalledProcessError:
         return 2
 
+    eligible = args.label is not None and args.label in git_config("remote-test.studioLabel")
+    target = args.target or ("auto" if eligible else "runner")
+    if target in {"studio", "auto"}:
+        hosts = git_config("remote-test.studioHost")
+        if len(hosts) == 1:
+            result = run_studio(hosts[0], head, command, args, allow_fallback=target == "auto")
+            if result is not None:
+                return result
+        elif hosts or target == "studio" or args.artifact:
+            raise StudioError("configure one remote-test.studioHost in this repository")
+        print("remote-test: sending work to the backup runner.", file=sys.stderr)
+    elif args.artifact:
+        parser.error("retained artifacts require --target studio or an eligible Studio label")
+    return run_backup(args.label, command, worktree_id, head)
+
+
+def run_backup(label, command, worktree_id, head):
     try:
         urls = git_output("remote", "get-url", "--push", "--all", "runner").decode().splitlines()
         if len(urls) != 1 or urls[0] not in RUNNER_URLS:
             print("remote-test: configure runner as heavy-run-runner:drive-coding.git.", file=sys.stderr)
             return 3
         token = secrets.token_hex(16)
-        label = args.label if args.label is not None else command[0]
+        label = label if label is not None else command[0]
         # This push supplies code to the test runner. The project's pre-push
         # hook runs the full typecheck locally, before the code can reach it.
         push = [
@@ -106,6 +367,6 @@ def main():
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except OSError as error:
+    except (OSError, StudioError) as error:
         print(f"remote-test: {error}", file=sys.stderr)
         sys.exit(3)

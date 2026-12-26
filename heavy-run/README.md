@@ -16,8 +16,10 @@ heavy-run -- bun run test                       # בתור, עם תקרה, סב�
 heavy-run --label fe-suite -- bunx vitest run   # שם שיופיע בתור
 heavy-run --preview --label fso2 -- env DC_DEPLOYMENT=fso2 PORT=4397 bun src/bin/drive-coding.ts
 heavy-run status                                # מי מחזיק מקום ומי ממתין
+heavy-run --remote --label smoke -- hostname     # תור מרוחק דרך remote-test
 ```
 
+- `--remote` בתחילת הפקודה מעביר אותה ל־`remote-test`, בכפוף להגדרות היעד והגיבוי שלו.
 - `--local` — בוחר במפורש את התור של המכונה המקומית.
 - `--preview` / `--no-queue` — בלי מקום בתור. לשרת שרץ לאורך זמן: הוא מקבל תקרה וסביבה נקייה, אבל לא חוסם טסטים. את משתני הפריסה שלו מגדירים במפורש אחרי `env`, כמו בדוגמה.
 - `--keep-env` — לא להסיר את משתני הפריסה.

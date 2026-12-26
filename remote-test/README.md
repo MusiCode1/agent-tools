@@ -39,3 +39,26 @@ git remote add runner heavy-run-runner:drive-coding.git
 ```bash
 python3 -m unittest discover -s remote-test -p 'test_*.py'
 ```
+
+## Studio pilot
+
+Use a dedicated SSH alias for the Studio job account. The alias must use strict host-key checking and the server's restricted SSH entry point. Register the alias in the approved repository's local Git configuration:
+
+```bash
+git config --local remote-test.studioHost studio-runner
+remote-test --target studio --label smoke -- hostname
+remote-test --target auto --label smoke -- hostname
+heavy-run --remote --label smoke -- hostname
+```
+
+`studio` requires Studio. `auto` can send the job to the existing runner after a failed read-only probe, an explicit safe rejection or an explicit pre-start release. A lost response after a mutating operation uses the same job ID for retries. The client never starts the backup after an ambiguous acceptance. Normal invocations select Studio only for labels explicitly enrolled with `git config --local --add remote-test.studioLabel LABEL`. `--target runner` selects the existing runner directly. Keep each configured label specific to the workload that passed acceptance tests.
+
+The Studio client submits committed source using a Git archive. The remote task receives no local environment or stdin. Use `--studio-memory-mib`, `--studio-cpu-millis`, and `--studio-timeout` for reservation limits. The existing runner uses its own limits. Automatic fallback is limited to jobs requiring at most 2 GiB and no retained artifacts. Studio-only artifacts require both `--artifact PATH` and `--artifact-dir DIRECTORY`. The client checks their sizes and hashes and stores them under the job ID.
+
+```bash
+remote-test studio-status JOB_ID
+remote-test studio-cancel JOB_ID
+remote-test studio-result JOB_ID --artifact-dir /path/to/delivery
+```
+
+These commands query, cancel, or recover the original job. Keep its ID until the outcome and cleanup are confirmed. If delivery fails, recover the retained result before the server's retention expires. `REMOTE_TEST_STUDIO_SSH_CONFIG` optionally selects an OpenSSH config file for the Studio connection.
