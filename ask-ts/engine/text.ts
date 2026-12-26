@@ -2,7 +2,6 @@ import htmlEntities from "./html-entities.json";
 
 export const GERSHAYIM = "״";
 export const FTS_OPS = new Set(["AND", "OR", "NOT", "NEAR"]);
-export const HEB = "א-ת";
 const WORDCH = "[\\p{L}\\p{N}_\\u0590-\\u05ff]";
 const HEB_PREFIX = "[ובהלמשכ]{0,3}";
 

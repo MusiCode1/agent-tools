@@ -34,6 +34,7 @@ export class Engine {
   }
 
   private async runSource(source: Source, args: SearchArgs, context: number, signal?: AbortSignal): Promise<SourceResult> {
+    signal?.throwIfAborted();
     let result: SourceResult;
     try {
       if (source === "comms") {
@@ -46,6 +47,7 @@ export class Engine {
       if (error instanceof CliExit || signal?.aborted) throw error;
       result = failure(source, "QUERY_FAILED", "הבדיקה נכשלה במקור הנתונים");
     }
+    signal?.throwIfAborted();
     if (args.status) {
       const serviceIndexSuccess = result.service_index_success;
       result = Object.fromEntries(Object.entries(result).filter(([key]) => statusFields.includes(key))) as SourceResult;
@@ -70,6 +72,7 @@ export class Engine {
   }
 
   async execute(command: Command, signal?: AbortSignal): Promise<CliReply> {
+    signal?.throwIfAborted();
     if (command.command === "msg") return { code: 0, stdout: showMsg(command.ref, command.around, command.json), stderr: "" };
     if (command.command === "chats") return { code: 0, stdout: showChats(command), stderr: "" };
     if (command.command === "contacts") return { code: 0, stdout: await showContacts(command, signal), stderr: "" };
@@ -83,6 +86,7 @@ export class Engine {
     const { used, excluded, ignored } = command;
     const context = Math.min(120, Math.max(1, command.context));
     const results = await Promise.all(used.map((source) => this.runSource(source, command, context, signal)));
+    signal?.throwIfAborted();
     const healthy = results.filter((result) => result.status === "ok").map((result) => result.source);
     const incomplete = results.some((result) => result.language?.status === "partial");
     const status = used.length === healthy.length && !incomplete ? "ok" : healthy.length ? "partial" : "error";

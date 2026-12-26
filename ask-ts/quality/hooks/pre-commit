@@ -1,0 +1,2 @@
+#!/bin/sh
+exec node ask-ts/quality/hook.mjs pre-commit

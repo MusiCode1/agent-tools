@@ -52,3 +52,57 @@ Per-component source build instructions and test suites:
 - [`client/README.md`](client/README.md)
 - [`recoll-worker/README.md`](recoll-worker/README.md)
 - [`server/README.md`](server/README.md)
+
+## Development checks
+
+Use Node 22.14 or newer in the 22.x line, Bun 1.5.0 and Python 3 for the synthetic
+worker. Run the following in `ask-ts` in a trusted checkout.
+
+```sh
+npm ci --ignore-scripts
+npm run hooks:install
+npm run check
+```
+
+The installer sets the repository-local Git hooks path for all linked worktrees.
+It refuses another hooks directory or active hooks. Each worktree needs matching
+dependencies before committing or pushing ASK changes. To remove this installation
+only, check that `git config --local core.hooksPath` is `ask-ts/quality/hooks` and
+run `git config --local --unset core.hooksPath`. Other projects in this repository
+do not trigger ASK checks.
+
+- TypeScript and ESLint use the checked-in editor configurations. Run
+  `npm run typecheck` and `npm run lint` for direct diagnostics.
+- The commit hook checks the staged snapshot. It lints changed sources, checks
+  runtime edges and runs core contracts for engine or policy edits.
+- The push hook checks the outgoing revision of each affected branch or release tag.
+  `npm run check` repeats the full lint, type, scope, graph and focused test checks.
+  The text leaf can import its entity table. Runtime code cannot import test or tool code.
+- CI runs `npm run quality:ci` from a clean checkout before native verification.
+  It also checks targeted mutations and uploads the evidence for 14 days.
+
+Knip compares full and production graphs separately against [the initial inventory](quality/baseline.json).
+The original exports are used locally, including the server entry invoked by
+a contract fixture. The two default config exports are consumed by the tools.
+New and removed entries are listed by path, kind and symbol. These are review
+signals. Missing scope, failed tools, boundary violations and failed tests block
+the check. Investigate external consumers and dynamic imports before removing a
+symbol. Review changes to roots, fixtures, baselines, build files and checks
+alongside the code. No command updates the baseline automatically.
+
+### On-demand semantic review
+
+From a clean checkout run `npm run review`. Optionally set `ASK_BASE` to a full
+comparison commit SHA. Give the reviewer `.quality-output/review.json`
+and source at the recorded revision. The packet includes the Git inventory,
+runtime imports, both Knip reports, changed controls and Istanbul branch counts
+from the focused synthetic engine tests. Unloaded files have zero observed hits.
+Native, client and HTTP integration coverage is separate. The packet contains no
+user search results. The command uses local tools and does not contact a model.
+
+Trace each decision from CLI or server entry to observable output. Check for
+duplicate policy, discarded results, unnecessary forwarding, unreachable branches,
+stale parallel implementations, missed files after moves and tests that still pass
+with a broken decision. Separate confirmed behavior from suspected gaps. For each
+finding give file and line, call path, counterexample, expected and actual effects,
+a control case and a regression test. Keep reviewer judgments advisory.

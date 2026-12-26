@@ -1,6 +1,6 @@
 import { isAbsolute } from "node:path";
 import { die, CliExit, pythonRepr, type SearchArgs } from "./args";
-import { SessionsConnectionError, SessionsPermissionError, withConnection, type SqlParam } from "./sessions-db";
+import { SessionsConnectionError, SessionsPermissionError, withConnection, type Row, type SqlParam } from "./sessions-db";
 import { failure, type Group, type Hit, type SourceResult } from "./render";
 import { asRecord, readJson, STATUS_ID, timestamp, updateObservation, utcStamp } from "./status";
 import { clean, clip, fmtTs, ftsQuery, lexicalMatch, partRe, termParts, window, wordFilter, words } from "./text";
@@ -202,7 +202,7 @@ export async function showSession(fragment: string, json: boolean, signal?: Abor
       const [id, cli, project, cwd, , title] = rows[0];
       const sid = String(id);
       const sql = "select role, model, ts, text from messages where session_id = ? order by seq, rowid";
-      const messages = [];
+      const messages: Row[] = [];
       if (query.remote) {
         const pageSize = 200;
         while (true) {

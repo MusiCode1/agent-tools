@@ -81,3 +81,38 @@ test("starts both public search sources before waiting and preserves their reque
   const reply = await pending;
   expect(JSON.parse(reply.stdout).results.map((result: SourceResult) => result.source)).toEqual(started);
 });
+
+test("search cancellation prevents new lookups and follow-up status reads", async () => {
+  const { Engine } = await import("./engine");
+  for (const timing of ["before", "between", "during", "failure", "ok"]) {
+    const calls: string[] = [];
+    const scope = new AbortController();
+    const reason = new Error("cancelled");
+    const engine = new Engine({
+      knowledge: async () => {
+        calls.push("knowledge");
+        if (timing === "between") scope.abort(reason);
+        return { source: "knowledge", total: 0, hits: [] };
+      },
+      sessions: async () => {
+        calls.push("sessions");
+        await Promise.resolve();
+        if (timing === "failure") throw new Error("unavailable");
+        if (timing === "during") scope.abort(reason);
+        return { source: "sessions", total: 0, hits: [] };
+      },
+      delayedSessions: () => { calls.push("lag"); return []; },
+    });
+    if (timing === "before") scope.abort(reason);
+    const pending = engine.cli(["widget", "--json"], null, scope.signal);
+    if (timing === "ok" || timing === "failure") {
+      const result = JSON.parse((await pending).stdout);
+      expect(result.status).toBe(timing === "ok" ? "ok" : "partial");
+    } else {
+      await expect(pending).rejects.toBe(reason);
+    }
+    const expected = timing === "before" ? [] : timing === "between" ? ["knowledge"] : ["knowledge", "sessions"];
+    if (timing === "ok") expected.push("lag");
+    expect(calls).toEqual(expected);
+  }
+});

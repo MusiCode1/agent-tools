@@ -27,7 +27,43 @@ env:
   GHCR_IMAGE: "ghcr.io/musicode1/ask-web"
 
 jobs:
+  quality:
+    name: ASK static checks, contracts and mutation tests
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install checked Bun runtime
+        run: |
+          curl -fsSLo "$RUNNER_TEMP/bun.zip" \
+            "https://github.com/oven-sh/bun/releases/download/bun-v${BUN_VERSION}/bun-linux-x64.zip"
+          echo "${BUN_SHA256_X64}  $RUNNER_TEMP/bun.zip" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/bun.zip" -d "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/bun-linux-x64" >> "$GITHUB_PATH"
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+        working-directory: ask-ts
+      - name: Check ASK and surface policy changes
+        working-directory: ask-ts
+        env:
+          ASK_BASE: ${{ github.event.pull_request.base.sha || github.event.before || '' }}
+        run: npm run quality:ci
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ask-quality
+          path: ask-ts/.quality-output/review.json
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 14
+
   verify:
+    needs: [quality]
     name: Test engine, server, and Recoll worker (Debian 13)
     runs-on: ubuntu-24.04
     container:

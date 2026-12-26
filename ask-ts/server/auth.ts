@@ -1,4 +1,4 @@
-import { createHash, createHmac, createPublicKey, randomBytes, timingSafeEqual, verify, type KeyObject } from "node:crypto";
+import { createHash, createHmac, createPublicKey, randomBytes, timingSafeEqual, verify, type JsonWebKey, type KeyObject } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { SOURCES, type AccessConfig, type ClientConfig, type Source } from "./config";
@@ -162,7 +162,7 @@ export class Access {
       if (header?.alg !== "RS256" || typeof header.kid !== "string" || !header.kid) return false;
       const claims = JSON.parse(Buffer.from(encodedClaims, "base64url").toString("utf8"));
       const now = Date.now() / 1000;
-      const audiences = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
+      const audiences: unknown[] = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
       if (claims.iss !== this.issuer || !audiences.every((aud) => typeof aud === "string") ||
           !audiences.includes(this.config.aud) || typeof claims.exp !== "number" ||
           !Number.isFinite(claims.exp) || claims.exp <= now ||
