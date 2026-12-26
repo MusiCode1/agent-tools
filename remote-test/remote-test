@@ -302,7 +302,7 @@ def main():
         parser.error("missing command")
     for label, amount, low, high in (
         ("--studio-memory-mib", args.studio_memory_mib, 256, 4096),
-        ("--studio-cpu-millis", args.studio_cpu_millis, 100, 3000),
+        ("--studio-cpu-millis", args.studio_cpu_millis, 100, 3600),
         ("--studio-timeout", args.studio_timeout, 1, 7200),
     ):
         if not low <= amount <= high:
