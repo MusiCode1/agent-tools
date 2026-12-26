@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseArgs } from "./args";
@@ -15,6 +15,7 @@ function fixture() {
   const root = mkdtempSync(join(tmpdir(), "ask-recoll-lease-"));
   const worker = join(root, "worker");
   const mode = join(root, "mode");
+  const begins = join(root, "begins");
   writeFileSync(worker, `#!/usr/bin/env python3
 import json, os, sys, time
 from pathlib import Path
@@ -22,6 +23,8 @@ for line in sys.stdin:
     request = json.loads(line)
     op = request["op"]
     if op == "begin":
+        with open(${JSON.stringify(begins)}, "a") as log:
+            print(request["confdir"], file=log)
         current = Path(${JSON.stringify(mode)}).read_text()
         if current == "baseline_timeout":
             time.sleep(60)
@@ -46,7 +49,7 @@ for line in sys.stdin:
   cleanup.push(() => rmSync(root, { recursive: true, force: true }));
   const pool = new RecollPool(worker, 1, 350);
   cleanup.push(() => pool.close());
-  return { root, pool, change: (value: string) => writeFileSync(mode, value) };
+  return { root, pool, begins, change: (value: string) => writeFileSync(mode, value) };
 }
 
 test("reuses a healthy process and restarts a worker after timeout and crash", async () => {
@@ -83,4 +86,17 @@ test("keeps a completed baseline when expansion exhausts the lease budget", asyn
     language: { status: "partial", error_code: "EXPANSION_TIMEOUT" } });
   change("ok");
   expect(await search.search(args, 12)).toMatchObject({ source: "knowledge", total: 0, hits: [] });
+});
+
+test("closing after a lease handoff prevents the waiting query from starting", async () => {
+  const { pool, begins } = fixture();
+  const started: string[] = [];
+  // One worker. Releasing A grants B the worker in run's finally, before
+  // A's promise settles. Close while B is still returning from await borrow().
+  const first = pool.run("A", false, async () => { started.push("A"); });
+  const second = pool.run("B", false, async () => { started.push("B"); });
+  const closed = first.then(() => pool.close());
+  await Promise.all([closed, expect(second).rejects.toBeInstanceOf(RecollWorkerFailure)]);
+  expect(started).toEqual(["A"]);
+  expect(readFileSync(begins, "utf8")).toBe("A\n");
 });
