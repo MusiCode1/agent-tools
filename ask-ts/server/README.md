@@ -10,6 +10,7 @@ repository root, or set these paths explicitly when deploying the binary.
 | Environment variable | Purpose |
 |---|---|
 | `ASK_WEB_CONFIG` | Server JSON configuration |
+| `ASK_WEB_ASK` | Default path to `ask` when omitted from the JSON configuration |
 | `ASK_WEB_STATE` | Directory for the device signing key and pairing state |
 | `ASK_WEB_STATIC` | Existing ask-web static directory |
 | `ASK_WEB_WORKER` | Path to this component's `bridge/ask_warm_worker.py` |

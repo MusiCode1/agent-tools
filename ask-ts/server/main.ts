@@ -211,7 +211,8 @@ export function start(config: Config, state: string, dependencies: Dependencies 
     const hostname = address.slice(0, separator).replace(/^\[|\]$/g, "");
     const portText = address.slice(separator + 1);
     if (separator <= 0 || !/^\d+$/.test(portText) || Number(portText) > 65535) throw new Error("invalid listen address");
-    const server = createServer({ headersTimeout: 60_000, requestTimeout: 60_000, keepAliveTimeout: 60_000 }, handle);
+    const server = createServer({ headersTimeout: 60_000, requestTimeout: 130_000, keepAliveTimeout: 60_000 }, handle);
+    server.setTimeout(130_000);
     server.listen(Number(portText), hostname);
     return server;
   });

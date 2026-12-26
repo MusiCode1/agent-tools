@@ -42,7 +42,7 @@ export function loadConfig(): Config {
   const name = expandHome(process.env.ASK_WEB_CONFIG ?? "~/.config/ask-web/config.json");
   const defaults: Config = {
     listen: ["127.0.0.1:4390"],
-    ask: resolve("ask/ask"),
+    ask: process.env.ASK_WEB_ASK ? expandHome(process.env.ASK_WEB_ASK) : resolve("ask/ask"),
     roots: ["~/Projects"],
     obsidian: {},
     indexed_repositories: {},
