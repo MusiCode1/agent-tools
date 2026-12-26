@@ -1,0 +1,360 @@
+name: ask-ts Release
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "ask-ts/**"
+      - "ask-web/static/**"
+      - ".github/workflows/ask-ts-release.yml"
+    tags:
+      - "ask-ts-v*"
+  pull_request:
+    paths:
+      - "ask-ts/**"
+      - "ask-web/static/**"
+      - ".github/workflows/ask-ts-release.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BUN_VERSION: "1.5.0"
+  BUN_SHA256_X64: "a88270d43012c3dd0bf41f1977af753851c383b179c889ae1dba822c43533b8e"
+  BUN_SHA256_AARCH64: "24f0230bcb70747cf48920197a22ba4e057d67636381a3a764b6a77f7062f159"
+  SCRIPTC_VERSION: "0.6.0"
+  GHCR_IMAGE: "ghcr.io/musicode1/ask-web"
+
+jobs:
+  verify:
+    name: Test engine, server, and Recoll worker (Debian 13)
+    runs-on: ubuntu-24.04
+    container:
+      image: debian:13-slim
+      env:
+        LANG: C.UTF-8
+        LC_ALL: C.UTF-8
+    steps:
+      - name: Install build and test dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl unzip git g++ make \
+            librecoll39-dev libxapian-dev nlohmann-json3-dev \
+            python3 python3-recoll python3-yaml recollcmd
+          rm -rf /var/lib/apt/lists/*
+          git config --global --add safe.directory '*'
+
+      - uses: actions/checkout@v4
+
+      - name: Install Bun ${{ env.BUN_VERSION }}
+        run: |
+          curl -fsSLo /tmp/bun.zip \
+            "https://github.com/oven-sh/bun/releases/download/bun-v${BUN_VERSION}/bun-linux-x64.zip"
+          echo "${BUN_SHA256_X64}  /tmp/bun.zip" | sha256sum -c -
+          unzip -q /tmp/bun.zip -d /tmp/bun
+          install -m 0755 /tmp/bun/bun-linux-x64/bun /usr/local/bin/bun
+          rm -rf /tmp/bun /tmp/bun.zip
+          bun --version
+
+      - name: Build native binaries and run full parity suite
+        run: |
+          mkdir -p /tmp/ask-verify
+          make -C ask-ts/recoll-worker OUTPUT=/tmp/ask-verify/ask-recoll-worker
+          BUN=/usr/local/bin/bun ask-ts/server/build.sh /tmp/ask-verify/ask-web-bun
+          bun build --compile --aot --trim ask-ts/server/fixtures/contract-entry.ts --outfile /tmp/ask-verify/contract-server
+          bun build --compile --aot --trim ask-ts/engine/fixture-cli.ts --outfile /tmp/ask-verify/fixture-cli
+
+          python3 ask-ts/recoll-worker/test_recoll_worker.py /tmp/ask-verify/ask-recoll-worker
+          ASK_RECOLL_WORKER=/tmp/ask-verify/ask-recoll-worker bun test ask-ts/engine/core.test.ts ask-ts/engine/recoll-pool.test.ts
+          ASK_TS_BIN=/tmp/ask-verify/fixture-cli python3 -m unittest discover -s ask-ts/engine -p 'test_comms_parity.py' -v
+          ASK_TS_BIN=/tmp/ask-verify/fixture-cli python3 -m unittest discover -s ask-ts/engine -p 'test_sessions_parity.py' -v
+          ASK_TS_BIN=/tmp/ask-verify/fixture-cli ASK_RECOLL_WORKER=/tmp/ask-verify/ask-recoll-worker \
+            python3 -m unittest discover -s ask-ts/engine -p 'test_knowledge_parity.py' -v
+          ASK_RECOLL_WORKER=/tmp/ask-verify/ask-recoll-worker \
+            python3 ask-ts/server/test_server.py /tmp/ask-verify/ask-web-bun /tmp/ask-verify/contract-server
+
+  client-musl:
+    name: Build static musl ask-client (x64 + arm64)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - uses: vercel-labs/setup-zig@83c1594f26b86da8a9a8ddd9b5ee5f3af0f96943 # v1.0.2
+
+      - name: Install scriptc ${{ env.SCRIPTC_VERSION }} and musl runtime packs
+        run: |
+          mkdir -p /tmp/sc-tools
+          npm install --prefix /tmp/sc-tools --no-audit --no-fund --ignore-scripts \
+            "scriptc@${SCRIPTC_VERSION}" \
+            "@scriptc/cli-linux-x64-gnu@${SCRIPTC_VERSION}" \
+            "@scriptc/llvm-linux-x64-gnu@${SCRIPTC_VERSION}" \
+            "@scriptc/runtime-linux-x64-musl@${SCRIPTC_VERSION}" \
+            "@scriptc/runtime-linux-arm64-musl@${SCRIPTC_VERSION}" \
+            "@types/node@24.19.5"
+          node /tmp/sc-tools/node_modules/scriptc/scripts/install-native.mjs
+          /tmp/sc-tools/node_modules/.bin/scriptc --version
+
+      - name: Check coverage, build static musl binaries, and run contract tests
+        run: |
+          SC=/tmp/sc-tools/node_modules/.bin/scriptc
+          mkdir -p dist/x64 dist/arm64 release-assets
+
+          "$SC" coverage ask-ts/client/ask-client.ts --fail-on=blockers --node-islands=off
+
+          SCRIPTC_TARGET=x86_64-linux-musl \
+            SCRIPTC_RUNTIME_PACK=/tmp/sc-tools/node_modules/@scriptc/runtime-linux-x64-musl \
+            "$SC" build ask-ts/client/ask-client.ts --node-islands=off -o dist/x64/ask-client
+          SCRIPTC_TARGET=aarch64-linux-musl \
+            SCRIPTC_RUNTIME_PACK=/tmp/sc-tools/node_modules/@scriptc/runtime-linux-arm64-musl \
+            "$SC" build ask-ts/client/ask-client.ts --node-islands=off -o dist/arm64/ask-client
+
+          file dist/x64/ask-client dist/arm64/ask-client
+          ! ldd dist/x64/ask-client 2>&1 | grep -q 'libc\.so'
+          python3 ask-ts/client/test_client.py dist/x64/ask-client
+
+          tar -C dist/x64 -czf release-assets/ask-client-linux-x64-musl.tar.gz ask-client
+          tar -C dist/arm64 -czf release-assets/ask-client-linux-arm64-musl.tar.gz ask-client
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: client-musl-assets
+          path: release-assets/*.tar.gz
+
+  server-tarballs:
+    name: Build Linux server tarballs (${{ matrix.arch }})
+    if: startsWith(github.ref, 'refs/tags/ask-ts-v') || github.event_name == 'workflow_dispatch'
+    needs: [verify]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            bun_arch: x64
+            runner: ubuntu-24.04
+          - arch: arm64
+            bun_arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    container:
+      image: debian:13-slim
+      env:
+        LANG: C.UTF-8
+        LC_ALL: C.UTF-8
+    steps:
+      - name: Install Debian 13 build tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl unzip git g++ make \
+            librecoll39-dev libxapian-dev nlohmann-json3-dev \
+            python3 python3-recoll recollcmd
+          rm -rf /var/lib/apt/lists/*
+          git config --global --add safe.directory '*'
+
+      - uses: actions/checkout@v4
+
+      - name: Install Bun ${{ env.BUN_VERSION }} (${{ matrix.bun_arch }})
+        run: |
+          if [ "${{ matrix.bun_arch }}" = "x64" ]; then
+            sha="${BUN_SHA256_X64}"
+          else
+            sha="${BUN_SHA256_AARCH64}"
+          fi
+          curl -fsSLo /tmp/bun.zip \
+            "https://github.com/oven-sh/bun/releases/download/bun-v${BUN_VERSION}/bun-linux-${{ matrix.bun_arch }}.zip"
+          echo "${sha}  /tmp/bun.zip" | sha256sum -c -
+          unzip -q /tmp/bun.zip -d /tmp/bun
+          install -m 0755 "/tmp/bun/bun-linux-${{ matrix.bun_arch }}/bun" /usr/local/bin/bun
+          rm -rf /tmp/bun /tmp/bun.zip
+
+      - name: Build, smoke-test, and package server and Recoll worker
+        run: |
+          mkdir -p dist/server dist/worker release-assets
+          BUN=/usr/local/bin/bun ask-ts/server/build.sh dist/server/ask-web-bun
+          cp -a ask-web/static dist/server/static
+          make -C ask-ts/recoll-worker OUTPUT="$PWD/dist/worker/ask-recoll-worker"
+
+          file dist/server/ask-web-bun dist/worker/ask-recoll-worker
+          python3 ask-ts/recoll-worker/test_recoll_worker.py dist/worker/ask-recoll-worker
+          dist/server/ask-web-bun --help 2>&1 | grep -q 'usage: ask-web'
+
+          tar -C dist/server -czf "release-assets/ask-web-bun-linux-${{ matrix.arch }}.tar.gz" ask-web-bun static
+          tar -C dist/worker -czf "release-assets/ask-recoll-worker-linux-${{ matrix.arch }}-debian13.tar.gz" ask-recoll-worker
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: server-assets-${{ matrix.arch }}
+          path: release-assets/*.tar.gz
+
+  docker-build:
+    name: Build Zero-Python Docker image (${{ matrix.platform }})
+    if: startsWith(github.ref, 'refs/tags/ask-ts-v') || github.event_name == 'workflow_dispatch'
+    needs: [verify]
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        if: startsWith(github.ref, 'refs/tags/ask-ts-v')
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and verify Zero-Python container locally
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ask-ts/Dockerfile
+          platforms: ${{ matrix.platform }}
+          load: true
+          tags: ask-web:ci-${{ matrix.arch }}
+
+      - name: Smoke-test container (0 python3 + native binaries)
+        run: |
+          docker run --rm --entrypoint /bin/sh "ask-web:ci-${{ matrix.arch }}" -ec '
+            ! command -v python3
+            test -x /usr/local/bin/ask-web-bun
+            test -x /usr/local/bin/ask-recoll-worker
+            test -x /usr/local/bin/wacli
+            test -f /opt/agent-tools/ask-web/static/index.html
+            /usr/local/bin/ask-web-bun --help 2>&1 | grep -q "usage: ask-web"
+            /usr/local/bin/wacli --version
+          '
+
+      - name: Push per-arch image by digest to GHCR
+        if: startsWith(github.ref, 'refs/tags/ask-ts-v')
+        id: push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ask-ts/Dockerfile
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=${{ env.GHCR_IMAGE }},push-by-digest=true,name-canonical=true,push=true
+
+      - name: Export image digest
+        if: startsWith(github.ref, 'refs/tags/ask-ts-v')
+        run: |
+          mkdir -p /tmp/digests
+          digest="${{ steps.push.outputs.digest }}"
+          touch "/tmp/digests/${digest#sha256:}"
+
+      - name: Upload digest artifact
+        if: startsWith(github.ref, 'refs/tags/ask-ts-v')
+        uses: actions/upload-artifact@v4
+        with:
+          name: digests-${{ matrix.arch }}
+          path: /tmp/digests/*
+
+  docker-manifest:
+    name: Publish multi-arch GHCR manifest
+    if: startsWith(github.ref, 'refs/tags/ask-ts-v')
+    needs: [docker-build]
+    permissions:
+      contents: read
+      packages: write
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: /tmp/digests
+          pattern: digests-*
+          merge-multiple: true
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Create multi-arch manifest tags
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          ver="${tag#ask-ts-}"
+          short_sha="${GITHUB_SHA:0:7}"
+          sources=()
+          for f in /tmp/digests/*; do
+            sources+=("${GHCR_IMAGE}@sha256:$(basename "$f")")
+          done
+          docker buildx imagetools create \
+            -t "${GHCR_IMAGE}:${ver}" \
+            -t "${GHCR_IMAGE}:sha-${short_sha}" \
+            -t "${GHCR_IMAGE}:latest" \
+            "${sources[@]}"
+          docker buildx imagetools inspect "${GHCR_IMAGE}:${ver}"
+
+  release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/ask-ts-v')
+    needs: [verify, client-musl, server-tarballs, docker-manifest]
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-files
+          pattern: "*-assets*"
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cd release-files
+          sha256sum *.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+          tag="${GITHUB_REF_NAME}"
+          ver="${tag#ask-ts-}"
+          cat > /tmp/release-notes.md <<EOF
+          ## Native \`ask-ts\` (${ver})
+
+          Zero-Python native builds for the \`ask\` CLI client and \`ask-web\` search server (\`Bun ${BUN_VERSION} AOT --trim\` + \`scriptc ${SCRIPTC_VERSION}\` + C++ Recoll worker).
+
+          ### Docker image (recommended for servers — any Linux distro, amd64 + arm64)
+
+          \`\`\`bash
+          docker pull ghcr.io/musicode1/ask-web:${ver}
+          \`\`\`
+
+          Includes \`ask-web-bun\`, \`ask-recoll-worker\`, \`librecoll39\`, \`git\`, \`wacli\`, and \`ask-web/static\` with no \`python3\` installed.
+
+          ### Prebuilt Linux binaries
+
+          - **\`ask-client-linux-x64-musl.tar.gz\` / \`ask-client-linux-arm64-musl.tar.gz\`**: static \`musl\` remote CLI client — works on any Linux distribution without libc dependencies.
+          - **\`ask-web-bun-linux-x64.tar.gz\` / \`ask-web-bun-linux-arm64.tar.gz\`**: native HTTP server (\`GLIBC_2.17+\`) with \`static/\` assets.
+          - **\`ask-recoll-worker-linux-x64-debian13.tar.gz\` / \`ask-recoll-worker-linux-arm64-debian13.tar.gz\`**: C++ Recoll worker linked against Debian 13 \`librecoll.so.39\` (on other distros, run the Docker image or build via \`make -C ask-ts/recoll-worker\`).
+
+          Verify downloads with \`sha256sum -c SHA256SUMS.txt\`.
+          EOF
+
+          gh release create "${tag}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "ask-ts ${ver}" \
+            --notes-file /tmp/release-notes.md \
+            *.tar.gz SHA256SUMS.txt
