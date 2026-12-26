@@ -242,7 +242,12 @@ def run_studio(host, sha, command, options, *, allow_fallback):
             if may_fallback and released.get("fallback_safe") is True:
                 return None
             raise error
-        studio.job("run", job_id)
+        try:
+            studio.job("run", job_id)
+        except StudioError:
+            if may_fallback and studio.retry("release", job_id).get("fallback_safe") is True:
+                return None
+            raise
         return studio.wait(job_id, options.studio_timeout + 120, options.artifact_dir)
     except KeyboardInterrupt:
         try:

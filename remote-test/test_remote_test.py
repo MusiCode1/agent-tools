@@ -59,8 +59,11 @@ if command.startswith("studio-runner "):
     if operation == "reserve" and case in {{"rejected", "unsafe-rejection"}}:
         print(json.dumps({{"accepted": False, "fallback_safe": case == "rejected", "reason": "busy"}}))
         sys.exit(0)
-    if operation == "run" and case == "lost-run":
+    if operation == "run" and case in {{"lost-run", "capacity-changed"}}:
         sys.exit(255)
+    if operation == "release" and case == "capacity-changed":
+        print(json.dumps({{"fallback_safe": True}}))
+        sys.exit(0)
     job = {{
         "id": args[0], "state": {{"upload": "uploaded", "status": "succeeded"}}.get(operation, "running"),
         "log_size": 0, "cleanup": "verified", "delivery": "none", "exit_code": 0, "artifacts": [],
@@ -132,6 +135,10 @@ echo install >> "$HOME/installs"
         permitted = self.run_cli(*args, "--allow-backup-default-memory", "--", "true", STUDIO_TEST_CASE="rejected")
         self.assertEqual(permitted.returncode, 0, permitted.stderr)
         self.assertIn("backup runner", permitted.stderr)
+        fenced = self.run_cli(*args, "--allow-backup-default-memory", "--", "true",
+                              STUDIO_TEST_CASE="capacity-changed")
+        self.assertEqual(fenced.returncode, 0, fenced.stderr)
+        self.assertIn("backup runner", fenced.stderr)
         ambiguous = self.run_cli(*args, "--allow-backup-default-memory", "--", "true", STUDIO_TEST_CASE="lost-run")
         self.assertEqual(ambiguous.returncode, 3, ambiguous.stderr)
         self.assertNotIn("backup runner", ambiguous.stderr)
