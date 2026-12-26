@@ -1,6 +1,7 @@
 """Exercise the client with real Git, replacing only the SSH transport and test tools."""
 
 import fcntl
+import json
 import os
 from pathlib import Path
 import shlex
@@ -54,10 +55,8 @@ if command.startswith("studio-runner "):
     operation, *args = shlex.split(command)[1:]
     case = os.environ.get("STUDIO_TEST_CASE", "")
     if operation == "probe":
-        print(json.dumps({{"protocol": "studio-runner/1", "ready": case != "unavailable"}}))
-        sys.exit(0)
-    if operation == "reserve" and case in {{"rejected", "unsafe-rejection"}}:
-        print(json.dumps({{"accepted": False, "fallback_safe": case == "rejected", "reason": "busy"}}))
+        capabilities = ["dashboard_metadata"] if os.environ.get("STUDIO_DASHBOARD") else []
+        print(json.dumps({{"protocol": "studio-runner/1", "ready": case != "unavailable", "capabilities": capabilities}}))
         sys.exit(0)
     if operation == "run" and case in {{"lost-run", "capacity-changed"}}:
         sys.exit(255)
@@ -79,13 +78,29 @@ if command.startswith("studio-runner "):
     if operation == "reserve":
         spec = json.loads(base64.urlsafe_b64decode(args[1] + "=="))
         assert spec["sha"] and spec["argv"]
+        with open(os.path.expanduser("~/studio-spec.json"), "w") as record:
+            json.dump(spec, record)
+        if case in {{"rejected", "rejected-with-receipt", "unsafe-rejection"}}:
+            receipt = {{"id": args[0]}} if case == "rejected-with-receipt" else None
+            print(json.dumps({{"accepted": False, "fallback_safe": case != "unsafe-rejection",
+                               "reason": "busy", "job": receipt}}))
+            sys.exit(0)
     print(json.dumps({{"accepted": True, "job": job}}))
     sys.exit(0)
+if command == "remote-test-dashboard-probe":
+    if os.environ.get("BACKUP_DASHBOARD"):
+        print("remote-test-dashboard/1")
+        sys.exit(0)
+    sys.exit(3)
 if command.startswith("git-receive-pack") and os.environ.get("FAIL_PUSH"):
     sys.exit("original push error")
 if command.startswith("remote-test-run") and os.environ.get("FAIL_SSH"):
     print("original SSH error", file=sys.stderr)
     sys.exit(255)
+if command.startswith("remote-test-run-v3 "):
+    import shlex
+    fields = shlex.split(command)
+    command = shlex.join(["remote-test-run-v2", *fields[1:7], *fields[10:]])
 os.environ["SSH_ORIGINAL_COMMAND"] = command
 os.execv({str(HERE / "runner")!r}, [{str(HERE / "runner")!r}])
 """,
@@ -202,6 +217,30 @@ echo install >> "$HOME/installs"
                     self.assertEqual(len(runs), 2)
                     self.assertEqual(len(set(runs)), 1)
                     self.assertIn("studio-status", result.stderr)
+
+    def test_dashboard_links_a_large_budget_fallback_without_changing_routing(self):
+        self.git("config", "--local", "remote-test.studioHost", "studio-test")
+        self.git("config", "--local", "remote-test.dashboardProject", "example")
+        for case, number, reason in (
+            ("rejected-with-receipt", "2", "studio_rejected"),
+            ("rejected", "1", "studio_rejected"),
+            ("capacity-changed", "2", "studio_released"),
+        ):
+            with self.subTest(case=case):
+                log = self.root / "ssh.log"
+                log.unlink(missing_ok=True)
+                result = self.run_cli("--target", "auto", "--studio-memory-mib", "4096",
+                                      "--allow-backup-default-memory", "--", "true",
+                                      STUDIO_TEST_CASE=case, STUDIO_DASHBOARD="1", BACKUP_DASHBOARD="1")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                calls = [shlex.split(line) for line in log.read_text().splitlines()]
+                studio_id = next(call[2] for call in calls if call[:2] == ["studio-runner", "reserve"])
+                backups = [call for call in calls if call[0] == "remote-test-run-v3"]
+                self.assertEqual(len(backups), 1)
+                self.assertEqual(backups[0][7:10], [studio_id, number, reason])
+                labels = json.loads((self.root / "studio-spec.json").read_text())["dashboard"]
+                self.assertEqual(labels["logical_id"], studio_id)
+                self.assertEqual(labels["project"], "example")
 
     def test_runner_push_does_not_run_local_pre_push_hook(self):
         hook = self.repo / ".git/hooks/pre-push"

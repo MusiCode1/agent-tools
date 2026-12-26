@@ -3,6 +3,7 @@
 
 import argparse
 import base64
+from dataclasses import dataclass
 import hashlib
 import json
 import os
@@ -205,33 +206,60 @@ def backup_compatible(options):
     return not options.artifact and (options.studio_memory_mib <= 2048 or options.allow_backup_default_memory)
 
 
-def run_studio(host, sha, command, options, *, allow_fallback):
-    """Return None only when nothing started and the backup may be selected."""
+@dataclass(frozen=True)
+class Backup:
+    reason: str
+    attempt: int = 1
+
+
+def studio_dashboard_metadata(options, logical_id):
+    labels = {"logical_id": logical_id, "routing_reason": {
+        "studio": "explicit_studio", "auto": "explicit_auto", None: "eligible_label",
+    }[options.target]}
+    for field in ("project", "operation", "agent"):
+        values = git_config("remote-test.dashboard" + field.title())
+        if len(values) == 1 and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,95}", values[0]):
+            labels[field] = values[0]
+    branch = subprocess.run(["git", "symbolic-ref", "--quiet", "--short", "HEAD"],
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False, text=True)
+    name = branch.stdout.strip()
+    if (branch.returncode == 0 and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,95}", name)
+            and name in git_config("remote-test.dashboardBranch")):
+        labels["branch"] = name
+    return labels
+
+
+def run_studio(host, sha, command, options, job_id, *, allow_fallback):
+    """Return a backup decision only when nothing started in Studio."""
     studio = Studio(host)
     may_fallback = allow_fallback and backup_compatible(options)
     try:
         probe = studio.request("probe")
     except StudioError:
         if may_fallback:
-            return None
+            return Backup("studio_unavailable")
         raise
     if probe.get("protocol") != "studio-runner/1" or probe.get("ready") is not True:
         if may_fallback:
-            return None
+            return Backup("studio_unavailable")
         raise StudioError(f"studio unavailable: {probe.get('reason', 'protocol mismatch')}")
 
-    job_id = str(uuid.uuid4())
     print(f"remote-test: studio job {job_id}", file=sys.stderr, flush=True)
     spec = {
         "sha": sha, "argv": command, "artifacts": options.artifact,
         "memory_mib": options.studio_memory_mib, "cpu_millis": options.studio_cpu_millis,
         "timeout_seconds": options.studio_timeout,
     }
+    capabilities = probe.get("capabilities")
+    if isinstance(capabilities, list) and "dashboard_metadata" in capabilities:
+        spec["dashboard"] = studio_dashboard_metadata(options, job_id)
     try:
         reply = studio.retry("reserve", job_id, spec)
         if reply.get("accepted") is not True:
             if may_fallback and reply.get("fallback_safe") is True:
-                return None
+                receipt = reply.get("job")
+                known_attempt = isinstance(receipt, dict) and receipt.get("id") == job_id
+                return Backup("studio_rejected", 2 if known_attempt else 1)
             raise StudioError(f"reservation rejected: {reply.get('reason', 'unknown')}")
         try:
             upload = studio.upload(job_id, sha)
@@ -240,13 +268,13 @@ def run_studio(host, sha, command, options, *, allow_fallback):
         except StudioError as error:
             released = studio.retry("release", job_id)
             if may_fallback and released.get("fallback_safe") is True:
-                return None
+                return Backup("studio_released", 2)
             raise error
         try:
             studio.job("run", job_id)
         except StudioError:
             if may_fallback and studio.retry("release", job_id).get("fallback_safe") is True:
-                return None
+                return Backup("studio_released", 2)
             raise
         return studio.wait(job_id, options.studio_timeout + 120, options.artifact_dir)
     except KeyboardInterrupt:
@@ -335,21 +363,37 @@ def main():
 
     eligible = args.label is not None and args.label in git_config("remote-test.studioLabel")
     target = args.target or ("auto" if eligible else "runner")
+    logical_id = str(uuid.uuid4())
+    backup = Backup("runner")
     if target in {"studio", "auto"}:
         hosts = git_config("remote-test.studioHost")
         if len(hosts) == 1:
-            result = run_studio(hosts[0], head, command, args, allow_fallback=target == "auto")
-            if result is not None:
+            result = run_studio(hosts[0], head, command, args, logical_id, allow_fallback=target == "auto")
+            if isinstance(result, int):
                 return result
+            backup = result
         elif hosts or target == "studio" or not backup_compatible(args):
             raise StudioError("configure one remote-test.studioHost in this repository")
+        else:
+            backup = Backup("studio_unconfigured")
         print("remote-test: sending work to the backup runner.", file=sys.stderr)
     elif args.artifact:
         parser.error("retained artifacts require --target studio or an eligible Studio label")
-    return run_backup(args.label, command, worktree_id, head)
+    return run_backup(args.label, command, worktree_id, head, logical_id, backup)
 
 
-def run_backup(label, command, worktree_id, head):
+def supports_dashboard():
+    # A read-only probe selects the format before sending a work request.
+    try:
+        result = subprocess.run([*SSH, "remote-test-dashboard-probe"], stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                timeout=3, check=False)
+        return result.returncode == 0 and result.stdout == b"remote-test-dashboard/1\n"
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def run_backup(label, command, worktree_id, head, logical_id, backup):
     try:
         urls = git_output("remote", "get-url", "--push", "--all", "runner").decode().splitlines()
         if len(urls) != 1 or urls[0] not in RUNNER_URLS:
@@ -363,7 +407,12 @@ def run_backup(label, command, worktree_id, head):
             "git", "push", "--force", "--no-follow-tags", "--no-verify",
             "runner", f"{head}:refs/heads/rt/{worktree_id}",
         ]
-        remote = shlex.join(["remote-test-run-v2", worktree_id, head, token, "--label", label, "--", *command])
+        protocol = "remote-test-run-v2"
+        metadata = []
+        if supports_dashboard():
+            protocol = "remote-test-run-v3"
+            metadata = [logical_id, str(backup.attempt), backup.reason]
+        remote = shlex.join([protocol, worktree_id, head, token, "--label", label, "--", *metadata, *command])
         ssh = [*SSH, remote]
         for step in (push, ssh):
             print(shlex.join(step), file=sys.stderr, flush=True)
