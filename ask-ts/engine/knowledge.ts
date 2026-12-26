@@ -278,7 +278,7 @@ export class Knowledge {
   }
 
   private async run(source: "knowledge" | "diary", args: SearchArgs, ctx: number, signal?: AbortSignal): Promise<SourceResult> {
-    const confdir = join(homedir(), source === "knowledge" ? ".recoll" : ".recoll-diary");
+    const confdir = join(process.env.HOME || homedir(), source === "knowledge" ? ".recoll" : ".recoll-diary");
     const state = source === "knowledge" ? refreshState() : null;
     let checkpoint: KnowledgeResult | undefined;
     let result: SourceResult;
@@ -366,7 +366,7 @@ export class Knowledge {
 }
 
 export function diaryLag(): number | null {
-  const dir = join(homedir(), ".recoll-diary");
+  const dir = join(process.env.HOME || homedir(), ".recoll-diary");
   try {
     const latest = Math.max(...readdirSync(dir).filter((name) => name.startsWith("xapiandb"))
       .map((name) => statSync(join(dir, name)).mtimeMs));

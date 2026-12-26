@@ -62,7 +62,10 @@ type Discovery = Hint & { words: string[] };
 const classifierValue = (doc: RecollDoc, field: string) => field === "tags"
   ? doc.kbtags || doc.tags || doc.keywords || null : doc[field] || null;
 const fileUnder = (path: string, root: string) => path.startsWith(root.replace(/\/$/, "") + "/");
-export const showPath = (path: string) => fileUnder(path, homedir()) ? relative(homedir(), path) : path;
+export const showPath = (path: string) => {
+  const home = process.env.HOME || homedir();
+  return fileUnder(path, home) ? relative(home, path) : path;
+};
 
 export function recollPath(url: string): string {
   if (url.includes("://") && !url.startsWith("file://")) return url;

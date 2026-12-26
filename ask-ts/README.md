@@ -23,10 +23,9 @@ Mount your configuration (`ASK_WEB_CONFIG`), device state directory (`ASK_WEB_ST
 Download the tarball matching your architecture (`x64` or `arm64`) from [GitHub Releases](https://github.com/MusiCode1/agent-tools/releases), verify against `SHA256SUMS.txt`, and install into `PATH`:
 
 ```bash
-TAG="ask-ts-v0.1.0"
 ARCH="x64" # or arm64
-curl -fsSLO "https://github.com/MusiCode1/agent-tools/releases/download/${TAG}/ask-client-linux-${ARCH}-musl.tar.gz"
-curl -fsSLO "https://github.com/MusiCode1/agent-tools/releases/download/${TAG}/SHA256SUMS.txt"
+curl -fsSLO "https://github.com/MusiCode1/agent-tools/releases/latest/download/ask-client-linux-${ARCH}-musl.tar.gz"
+curl -fsSLO "https://github.com/MusiCode1/agent-tools/releases/latest/download/SHA256SUMS.txt"
 grep "ask-client-linux-${ARCH}-musl.tar.gz" SHA256SUMS.txt | sha256sum -c -
 tar -xzf "ask-client-linux-${ARCH}-musl.tar.gz" -C ~/.local/bin ask-client
 ```
