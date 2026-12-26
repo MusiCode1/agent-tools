@@ -190,6 +190,24 @@ class AppendTest(Fixture):
         self.assertEqual(second["lines"], 1)
         self.assertEqual(self.remote_log(), b'{"n": 0}\n{"n": 1}\n{"n": 2}\n')
 
+    def test_push_source_is_a_ref_name_and_the_ref_is_removed(self):
+        seen = self.base / "pushed-refs"
+        hook = self.live.parent / "live-hooks" / "pre-push"
+        hook.write_text(f"#!/bin/sh\ncat >> '{seen}'\n")
+        hook.chmod(0o755)
+        reject = self.remote / "hooks" / "pre-receive"
+        reject.write_text("#!/bin/sh\nexit 1\n")
+        reject.chmod(0o755)
+        self.pending.write_bytes(b'{"n": 1}\n')
+        self.stop(Append(self.config("append", max_attempts=2)), "push_not_accepted")
+        reject.unlink()
+        self.assertEqual(Append(self.config("append")).run()["status"], "pushed")
+        sources = [line.split()[0] for line in seen.read_text().splitlines()]
+        self.assertEqual(len(sources), 3, "two rejected attempts and the one that passed")
+        for source in sources:
+            self.assertRegex(source, r"^refs/knowledge-sync/[0-9a-f]+/push$")
+        self.assertNotIn(b"/push", git(self.live, "for-each-ref", "--format=%(refname)", "refs/knowledge-sync"))
+
     def test_invalid_json_line_stops_before_anything_is_pushed(self):
         self.pending.write_bytes(b'{"n": 1}\nnot json\n')
         result = self.stop(Append(self.config("append")), "invalid_json_line")

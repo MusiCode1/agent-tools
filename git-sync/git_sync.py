@@ -414,6 +414,14 @@ class Sync:
         self.g("update-ref", ref, value, "0" * len(value))
         return ref
 
+    def push(self, commit):
+        """Push by ref name: some remote helpers (go-git based ones) refuse a bare commit id as the source."""
+        ref = self.save_ref("push", commit)
+        try:
+            return self.g("push", "--porcelain", self.c.remote, f"{ref}:refs/heads/{self.c.branch}", check=False)
+        finally:
+            self.g("update-ref", "-d", ref, commit)
+
     @contextmanager
     def lock(self):
         key = hashlib.sha256(str(self.root).encode()).hexdigest()[:24]
@@ -978,8 +986,7 @@ class Sync:
                     self.say(f"דוחף {len(log)} קומיטים…" if log else "אין מה לדחוף; מוודא מול השרת…")
                     self.guard(candidate, push_files, push_index)
                     self.idle()
-                    result = self.g("push", "--porcelain", self.c.remote,
-                                    f"{candidate}:refs/heads/{self.c.branch}", check=False)
+                    result = self.push(candidate)
                     if result.returncode == 0:
                         self.checkpoint("pushed", head=candidate)
                         self.say("הסתיים")
@@ -1135,8 +1142,7 @@ class Append(Sync):
                         raise Stop("commit_failed", evidence=str(evidence))
                     candidate = oid(scratch)
                     self.checkpoint("before_push", candidate=candidate, lines=len(new))
-                    result = self.g("push", "--porcelain", self.c.remote,
-                                    f"{candidate}:refs/heads/{self.c.branch}", check=False)
+                    result = self.push(candidate)
                     self.g("worktree", "remove", "--force", str(scratch))
                     if result.returncode == 0:
                         self.inflight_path().unlink()
