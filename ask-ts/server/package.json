@@ -1,0 +1,8 @@
+{
+  "name": "ask-web-native",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "bun build --compile --aot --trim main.ts --outfile ask-web"
+  }
+}
