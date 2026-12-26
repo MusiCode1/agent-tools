@@ -123,6 +123,19 @@ echo install >> "$HOME/installs"
             cwd=self.repo, input=stdin, text=True, capture_output=True, timeout=20,
         )
 
+    def test_larger_studio_budget_requires_a_verified_backup_budget(self):
+        self.git("config", "remote-test.studioHost", "studio-test")
+        args = ("--target", "auto", "--studio-memory-mib", "4096")
+        blocked = self.run_cli(*args, "--", "true", STUDIO_TEST_CASE="rejected")
+        self.assertEqual(blocked.returncode, 3, blocked.stderr)
+        self.assertNotIn("backup runner", blocked.stderr)
+        permitted = self.run_cli(*args, "--allow-backup-default-memory", "--", "true", STUDIO_TEST_CASE="rejected")
+        self.assertEqual(permitted.returncode, 0, permitted.stderr)
+        self.assertIn("backup runner", permitted.stderr)
+        ambiguous = self.run_cli(*args, "--allow-backup-default-memory", "--", "true", STUDIO_TEST_CASE="lost-run")
+        self.assertEqual(ambiguous.returncode, 3, ambiguous.stderr)
+        self.assertNotIn("backup runner", ambiguous.stderr)
+
     def test_dirty_worktree_exits_before_contacting_runner(self):
         for filename in ("untracked", "tracked"):
             (self.repo / filename).write_text("changed")

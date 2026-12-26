@@ -201,10 +201,14 @@ class Studio:
         return rc if type(rc) is int and 0 < rc <= 255 else 3
 
 
+def backup_compatible(options):
+    return not options.artifact and (options.studio_memory_mib <= 2048 or options.allow_backup_default_memory)
+
+
 def run_studio(host, sha, command, options, *, allow_fallback):
     """Return None only when nothing started and the backup may be selected."""
     studio = Studio(host)
-    may_fallback = allow_fallback and not options.artifact and options.studio_memory_mib <= 2048
+    may_fallback = allow_fallback and backup_compatible(options)
     try:
         probe = studio.request("probe")
     except StudioError:
@@ -285,6 +289,8 @@ def main():
     parser.add_argument("--label")
     parser.add_argument("--target", choices=("studio", "runner", "auto"))
     parser.add_argument("--studio-memory-mib", type=int, default=2048)
+    parser.add_argument("--allow-backup-default-memory", action="store_true",
+                        help="confirm the workload fits the backup runner memory budget")
     parser.add_argument("--studio-cpu-millis", type=int, default=1000)
     parser.add_argument("--studio-timeout", type=int, default=900)
     parser.add_argument("--artifact", action="append", default=[])
@@ -330,7 +336,7 @@ def main():
             result = run_studio(hosts[0], head, command, args, allow_fallback=target == "auto")
             if result is not None:
                 return result
-        elif hosts or target == "studio" or args.artifact:
+        elif hosts or target == "studio" or not backup_compatible(args):
             raise StudioError("configure one remote-test.studioHost in this repository")
         print("remote-test: sending work to the backup runner.", file=sys.stderr)
     elif args.artifact:
