@@ -70,7 +70,7 @@ def alias(value):
 
 class Studio:
     def __init__(self, host):
-        self.ssh = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5"]
+        self.ssh = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15"]
         if config := os.environ.get("REMOTE_TEST_STUDIO_SSH_CONFIG"):
             self.ssh.extend(["-F", config])
         self.ssh.append(alias(host))
