@@ -24,8 +24,6 @@ SERVER = Path(sys.argv.pop(1)).resolve()
 FIXTURE_SERVER = Path(sys.argv.pop(1)).resolve()
 HERE = Path(__file__).resolve().parent
 PROJECT = HERE.parents[1]
-FIXTURE = HERE / "fixtures" / "ask.py"
-ASK = PROJECT / "ask" / "ask"
 OPEN = "fixture-open"
 NARROW = "fixture-knowledge"
 REMOTE = "https://example.test/fixture/source"
@@ -42,15 +40,15 @@ def free_port():
 
 
 class Server:
-    def __init__(self, root, binary=SERVER, ask=FIXTURE, overrides=None, extra_env=None):
-        self.binary = binary
+    def __init__(self, root, binary=SERVER, overrides=None, extra_env=None, fixture=False):
+        self.binary = FIXTURE_SERVER if fixture else binary
         self.listen = f"127.0.0.1:{free_port()}"
         self.config = root / f"config-{self.listen.split(':')[1]}.json"
         self.state = self.config.with_suffix(".state")
         self.base = "http://" + self.listen
         self.cookie = ""
         self.config.write_bytes(encode({
-            "listen": [self.listen], "ask": str(ask), "roots": [str(root / "docs")],
+            "listen": [self.listen], "roots": [str(root / "docs")],
             "obsidian": {str(root / "docs"): "fixture vault"},
             "clients": [
                 {"name": "open", "sha256": hashlib.sha256(OPEN.encode()).hexdigest()},
@@ -61,9 +59,10 @@ class Server:
         self.env = {k: v for k, v in os.environ.items() if not k.startswith(("SESSIONS_DB_", "ASK_"))}
         self.env.update({
             "HOME": str(root), "ASK_WEB_CONFIG": str(self.config), "ASK_WEB_STATE": str(self.state),
-            "ASK_WEB_WORKER": str(HERE / "bridge" / "ask_warm_worker.py"),
+            "ASK_RECOLL_WORKER": os.environ.get("ASK_RECOLL_WORKER", str(SERVER.with_name("ask-recoll-worker"))),
             "ASK_WEB_STATIC": str(PROJECT / "ask-web" / "static"),
             "FIXTURE_ROOT": str(root), "PYTHONDONTWRITEBYTECODE": "1",
+            **({"FIXTURE_SEARCH": "1"} if fixture else {}),
             **(extra_env or {}),
         })
 
@@ -200,7 +199,7 @@ class Contract(unittest.TestCase):
         flags = server.pair()["Set-Cookie"]
         self.assertIn("HttpOnly", flags)
         self.assertIn("SameSite=Lax", flags)
-        self.assertEqual(server.api("search", src="docs", q="word")[0], 200)
+        self.assertEqual(server.api("doc", path=self.docs / "note.md")[0], 200)
         self.assertEqual(server.call("/api/search?src=docs&q=x", Cookie=server.cookie + "0")[0], 401)
         for filename in ("pair.json", "key"):
             self.assertEqual((server.state / filename).stat().st_mode & 0o777, 0o600)
@@ -217,22 +216,13 @@ class Contract(unittest.TestCase):
             "ASK_REFRESH_STATE": str(self.root / "refresh"),
             "ASK_SESSIONS_STATUS_FILE": str(self.root / "receipt"),
         })
-        def data(argv, token=OPEN):
-            status, reply = server.cli(argv, token)
-            self.assertEqual(status, 200)
-            return reply["code"], json.loads(reply["stdout"])
-        code, restricted = data(["env", "--", "a b", "מונח"], NARROW)
-        self.assertEqual(code, 5)
-        self.assertEqual(restricted["argv"], ["--", "a b", "מונח"])
-        self.assertEqual(restricted["sources"], "knowledge")
-        self.assertIsNone(restricted["remote"])
-        self.assertIsNone(restricted["receipt"])
-        self.assertEqual(server.cli(["mutate"], NARROW)[0], 200)
-        _, opened = data(["env"])
-        self.assertEqual(opened["pid"], restricted["pid"])
-        self.assertIsNone(opened["sources"])
-        self.assertEqual(opened["receipt"], str(self.root / "receipt"))
-        self.assertEqual(opened["refresh"], str(self.root / "refresh"))
+        status, restricted = server.cli(["--sessions", "--status"], NARROW)
+        self.assertEqual((status, restricted["code"], restricted["stdout"]), (200, 2, ""))
+        self.assertIn("sessions", restricted["stderr"])
+        status, opened = server.cli(["--sessions", "--status", "--json"])
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(opened["stdout"])["sources"], ["sessions"])
+        self.assertEqual(server.cli(["--help"])[1]["code"], 0)
         for token in (None, "invalid"):
             self.assertEqual(server.cli(["env"], token)[0], 401)
         self.assertEqual(server.cli(["env"], None, Authorization="Basic fixture")[0], 401)
@@ -244,31 +234,20 @@ class Contract(unittest.TestCase):
         self.assertEqual(server.cli(["env"], Host="invalid.example.test")[0], 421)
         self.assertEqual(server.cli(["--sessions", "--status"], NARROW)[1]["code"], 2)
 
-    def test_warm_worker_timeouts_and_recovery(self):
-        server = self.start(binary=FIXTURE_SERVER)
-        def output(args, token=OPEN):
-            return json.loads(server.cli(args, token)[1]["stdout"])
-        first = output(["env"])
-        warm = output(["recoll", "ok"], NARROW)
-        self.assertEqual(warm["sources"], "knowledge")
-        self.assertEqual(output(["recoll", "ok"])["pid"], warm["pid"])
-        self.assertIsNone(output(["recoll", "ok"])["sources"])
-        self.assertEqual(output(["recoll", "checkpoint"])["partial"], "EXPANSION_TIMEOUT")
-        self.assertNotEqual(output(["recoll", "ok"])["pid"], warm["pid"])
-        self.assertEqual(output(["recoll", "crash"])["error_code"], "WORKER_FAILED")
-        self.assertIn("pid", output(["recoll", "ok"]))
+    def test_cli_deadline_releases_request_slot(self):
+        server = self.start(fixture=True)
         status, timeout = server.cli(["timeout"])
         self.assertEqual((status, timeout["code"]), (200, 124))
-        self.assertNotEqual(output(["env"])["pid"], first["pid"])
+        self.assertEqual(server.cli(["--reader-receipts"])[1]["code"], 2)
 
     def test_search_intents_status_and_document_policy(self):
-        server = self.start()
+        server = self.start(fixture=True)
         server.pair()
         src = {"src": "docs", "q": '"two words"', "since": "2026-01-31"}
         status, result = server.api("search", **src)
         self.assertEqual(status, 200)
         self.assertEqual([row["path"] for row in result["hits"]], [str(self.docs / "note.md")])
-        self.assertTrue(result["hits"][0]["text"].startswith('"two words" date:2026-01-31/ mime:'))
+        self.assertEqual(result["hits"][0]["text"], '"two words"')
         for intent in ("howto", "runbooks", "troubleshoot", "facts", "decisions", "docs", "code", "history"):
             self.assertEqual(server.api("search", **src, intent=intent)[0], 200)
         for source, intent in (("diary", "history"), ("comms", "troubleshoot"), ("sessions", "code"),
@@ -313,7 +292,7 @@ class Contract(unittest.TestCase):
         self.assertNotIn("secret", json.dumps(status))
 
     def test_partial_search_suggestions_and_explanations(self):
-        server = self.start()
+        server = self.start(fixture=True)
         server.pair()
         doc = {"path": str(self.docs / "note.md"), "title": "Widget cache", "kbdescription": "Fixture description",
                "language_expanded": True, "snippets": [{"text": "Widget in context", "provenance": "indexed"}]}
@@ -383,7 +362,12 @@ class Contract(unittest.TestCase):
             ("assistant", 4, "התשובה"), ("user", 5, "<system-reminder>x</system-reminder>תודה"),
             ("user", 6, "a" * 30_001),
         ], "<user_query>כותרת</user_query>")
-        server = self.start(extra_env={"SESSIONS_DB_URL": path.as_uri(), "FIXTURE_STALE": "yes"})
+        receipt = self.root / "sessions-receipt.json"
+        receipt.write_bytes(encode({"schema": 1, "sources": {"fixture": {
+            "last_checked_at": "2021-01-01T00:00:00Z", "last_success_at": "2021-01-01T00:00:00Z", "outcome": "ok",
+        }}}))
+        server = self.start(extra_env={"SESSIONS_DB_URL": path.as_uri(),
+                                      "ASK_SESSIONS_STATUS_FILE": str(receipt), "ASK_SESSIONS_STATUS_SOURCES": "fixture"})
         server.pair()
 
         def search(term, **filters):
@@ -488,7 +472,7 @@ console.log(message + '.' + sign('RSA-SHA256', Buffer.from(message), pem).toStri
             with Server(self.root, FIXTURE_SERVER, overrides={"access": access},
                         extra_env={"FIXTURE_JWKS": jwks + "/certs"}) as server:
                 def status(assertion):
-                    return server.call("/api/search?src=docs&q=fixture", Host=access["host"],
+                    return server.call("/api/search?src=docs&q=", Host=access["host"],
                                        **{"Cf-Access-Jwt-Assertion": assertion})[0]
                 self.assertEqual(status(token(good)), 200)
                 self.assertEqual(status(token(good)), 200)
@@ -543,7 +527,7 @@ console.log(message + '.' + sign('RSA-SHA256', Buffer.from(message), pem).toStri
             self.result({"source": source, "hits": list(hits)})
             return server.api("search", src="docs" if source == "knowledge" else "diary", q="proofneedle")[1]["hits"]
 
-        server = self.start(overrides=config)
+        server = self.start(overrides=config, fixture=True)
         server.pair()
         row, = results(hit)
         reader = row["reader"]
@@ -638,7 +622,7 @@ console.log(message + '.' + sign('RSA-SHA256', Buffer.from(message), pem).toStri
             }],
         }))
         publish("first", revision)
-        server = self.start(ask=ASK, overrides=config, extra_env={
+        server = self.start(overrides=config, extra_env={
             "ASK_REFRESH_STATE": str(state), "ASK_FLEXIBLE_SEARCH": "1", "ASK_SEARCH_TELEMETRY": "1",
             "ASK_ENRICHMENT_INDEX": str(snapshot), "ASK_ENRICHMENT_POLICY": str(policy),
             "ASK_ENRICHMENT_PROJECTS": str(self.docs),

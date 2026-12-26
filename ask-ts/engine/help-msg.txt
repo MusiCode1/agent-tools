@@ -1,0 +1,11 @@
+usage: ask msg [-h] [--around N] [--json] ref
+
+🔒 הודעה מהאינדקס, עם ההודעות שסביבה בשיחה
+
+positional arguments:
+  ref         מזהה מפלט החיפוש (ask msg <ref>)
+
+options:
+  -h, --help  show this help message and exit
+  --around N  הודעות לפני ואחרי (8)
+  --json

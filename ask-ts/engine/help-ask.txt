@@ -1,0 +1,78 @@
+usage: ask [-h] [--knowledge] [--sessions] [--howto | --troubleshoot |
+           --facts | --decisions | --docs | --code | --history] [--runbooks]
+           [--kind K] [--space {wiki,library,agents}] [--entity ID]
+           [--lifecycle {current,history}] [--original] [--document-media]
+           [--document-since YYYY-MM-DD] [--include-tools] [--all-matches]
+           [--max-output BYTES] [--comms] [--diary] [--src A,B] [--channel C]
+           [--chat X] [--from X] [--until YYYY-MM-DD] [--live] [-n N]
+           [--context W] [--project X] [--cli Y] [--role R]
+           [--since YYYY-MM-DD] [--no-word] [--stem] [--json | --compact]
+           [--status]
+           [term]
+
+חיפוש בידע מאונדקס ובסשנים קודמים.
+
+positional arguments:
+  term                  מונח חיפוש. ב־--comms עם --chat או --from אפשר להשמיט.
+
+options:
+  -h, --help            show this help message and exit
+  --knowledge           ויקי, נהלים וקוד (~/.recoll)
+  --sessions            חיפוש שיחות קודמות, מקובצות לפי סשן
+  --howto               נוהל נוכחי לסוכנים, ואחריו מדריכים ודפי ישות
+  --troubleshoot        תסמין, נוהל וראיות מתוך סשנים
+  --facts               עובדות ודפי ישות נוכחיים
+  --decisions           הכרעות והצעות
+  --docs                שם, כותרת ותוכן של מסמכים
+  --code                קוד ותצורה מאונדקסים
+  --history             מסמכים היסטוריים
+  --runbooks            סוג runbook בלבד
+  --kind K              ערך סיווג מדויק בידע
+  --space {wiki,library,agents}
+                        מרחב הידע
+  --entity ID           מזהה ישות מדויק בידע
+  --lifecycle {current,history}
+                        מעמד מסמך בידע
+  --original            חיפוש ידע לפי השאילתה המקורית בלבד
+  --document-media      סוגי המדיה של מקור המסמכים באתר
+  --document-since YYYY-MM-DD
+                        מסמכים מתאריך זה והלאה
+  --include-tools       כולל פלט כלים בסשנים
+  --all-matches         הצגת הודעות תואמות בנפרד בפלט הטקסט
+  --max-output, --max-output-bytes BYTES
+                        תקרת בתים ב־UTF-8 לפלט חיפוש (320000)
+  --comms               🔒 הודעות אישיות (ווטסאפ, SMS, RCS) — מפורש בלבד. מה
+                        שמודפס נכנס לארכיון השיחות
+  --diary               🔒 יומן וכספת אישית — מפורש בלבד
+  --src A,B             בורר כללי: knowledge,sessions,comms,diary
+  --channel C           בהודעות: wa,sms,rcs
+  --chat X              בהודעות: שם, מספר או מזהה שיחה. בחיפוש מונח: שם שיחה
+                        או שולח
+  --from X              בהודעות: שם, מספר או מזהה שולח
+  --until YYYY-MM-DD    בהודעות: עד סוף היום המצוין
+  --live                קריאה בלי מונח ממאגר ווטסאפ המקומי דרך wacli --read-
+                        only
+  -n, --limit N         תוצאות לכל מקור (8 בחיפוש, 20 בקריאת הודעות)
+  --context W           מילות הקשר סביב המילה (12). 4≈50 תווים · 30≈500.
+                        בשיחות מתורגם לטוקני-trigram ונחסם ב-64 (מגבלת SQLite)
+  --project X
+  --cli Y
+  --role R
+  --since YYYY-MM-DD
+  --no-word             בלי סינון מילה-שלמה בשיחות (ה-FTS הוא trigram:
+                        rust⊂trust)
+  --stem                הרחבת גזירה (inotify→notify/notifier). כבוי — recoll
+                        הוא צורה מדויקת
+  --json
+  --compact             תוצאות ידע עם פרטי פתיחה ושורת הסבר אחת
+  --status              בדיקת זמינות החיפוש ועדכניות המקורות שנבחרו
+
+מסננים לפי מקור
+  knowledge  --runbooks --kind --space --entity --lifecycle, או תחביר שדות של Recoll
+  sessions   --project --cli --role --since --all-matches --include-tools
+  comms      --channel --chat --from --since --until --live
+  diary      תחביר שדות של Recoll
+
+ברירת מחדל: knowledge + sessions. מקורות פרטיים נבחרים במפורש.
+תת-פקודות: ask session <id> · ask msg <ref> · ask chats --comms · ask contacts --comms.
+לחיפוש שם של תת־פקודה: ask -- session.

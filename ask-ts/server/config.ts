@@ -1,6 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { resolve } from "node:path";
 
 export const SOURCES = ["knowledge", "sessions", "comms", "diary"] as const;
 export type Source = typeof SOURCES[number];
@@ -26,7 +25,6 @@ export interface IndexedConfig {
 
 export interface Config {
   listen: string[];
-  ask: string;
   roots: string[];
   obsidian: Record<string, string>;
   indexed_repositories: Record<string, IndexedConfig>;
@@ -42,7 +40,6 @@ export function loadConfig(): Config {
   const name = expandHome(process.env.ASK_WEB_CONFIG ?? "~/.config/ask-web/config.json");
   const defaults: Config = {
     listen: ["127.0.0.1:4390"],
-    ask: process.env.ASK_WEB_ASK ? expandHome(process.env.ASK_WEB_ASK) : resolve("ask/ask"),
     roots: ["~/Projects"],
     obsidian: {},
     indexed_repositories: {},

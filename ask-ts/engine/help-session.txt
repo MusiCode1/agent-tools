@@ -1,0 +1,10 @@
+usage: ask session [-h] [--json] id
+
+קריאת סשן מלא מהארכיון
+
+positional arguments:
+  id          מזהה סשן — מלא או קיצור מפלט החיפוש
+
+options:
+  -h, --help  show this help message and exit
+  --json

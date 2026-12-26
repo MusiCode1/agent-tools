@@ -1,7 +1,8 @@
-import { Database } from "bun:sqlite";
-import { readFileSync } from "node:fs";
-import { fileURLToPath } from "node:url";
-import { expandHome } from "./config";
+import { clip, ftsPhrase, partRe, termParts } from "../engine/text";
+import { withConnection, type SqlParam } from "../engine/sessions-db";
+
+export { SessionsConnectionError, SessionsPermissionError } from "../engine/sessions-db";
+export { clip, partRe as partPattern } from "../engine/text";
 
 const ROW_LIMIT = 400;
 const SNIPPET_BEFORE = 120;
@@ -25,9 +26,6 @@ const WRAPPED = new RegExp(WRAPPERS.map((tag) => `<${tag}\\b[^>]*>.*?</${tag}>`)
 const REQUEST = /<(user_query|user_request)>(.*?)(?:<\/\1>|$)/s;
 export const HIDDEN_TITLES = ["Guardian review"];
 
-export class SessionsConnectionError extends Error {}
-export class SessionsPermissionError extends SessionsConnectionError {}
-
 function readable(raw: string | null, mixed = false): string {
   let text = raw ?? "";
   const request = REQUEST.exec(text);
@@ -38,127 +36,10 @@ function readable(raw: string | null, mixed = false): string {
   return text;
 }
 
-export function clip(text: string, limit: number): string {
-  return Array.from(text).slice(0, limit).join("");
-}
-
 export function titleOf(raw: string | null): string {
   const first = readable(raw).split(/\r?\n/).map((line) => line.trim()).find(Boolean) ?? "";
   if (first.startsWith("<") || first.startsWith("You are Codex") || first === "New Agent" || first === "ok") return "";
   return clip(first, 120);
-}
-
-function markGershayim(text: string): string {
-  return text.replace(/(?<=[א-ת])"(?=[א-ת])/g, "״");
-}
-
-export function termParts(term: string): string[][] {
-  const marked = markGershayim(term);
-  const quoted = [...marked.matchAll(/"([^"]*)"/g)]
-    .map((match) => match[1].trim().split(/\s+/).filter(Boolean)).filter((part) => part.length);
-  const rest = marked.replace(/"[^"]*"/g, " ").replace(/"/g, " ");
-  return quoted.concat(rest.split(/\s+/).map((token) => token.replace(/^[()]+|[()]+$/g, ""))
-    .filter((token) => token && !["AND", "OR", "NOT", "NEAR"].includes(token)).map((token) => [token]));
-}
-
-export function partPattern(words: string[]): RegExp | null {
-  const star = words.at(-1)?.endsWith("*");
-  const actual = words.map((word) => word.replace(/^\*+|\*+$/g, "")).filter(Boolean);
-  if (!actual.length) return null;
-  const body = actual.map((word) => word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/״/g, '["״]')).join("\\s+");
-  const boundary = "[\\p{L}\\p{N}_\\u0590-\\u05ff]";
-  const prefix = /^[א-ת]/.test(actual[0]) ? "[ובהלמשכ]{0,3}" : "";
-  return new RegExp(`(?<!${boundary})${prefix}${body}${star ? "" : `(?!${boundary})`}`, "iu");
-}
-
-function ftsPhrase(text: string): string {
-  const forms = text.includes("״") ? [text.replace(/״/g, '"'), text] : [text];
-  const quoted = forms.map((form) => '"' + form.replace(/"/g, '""') + '"');
-  return quoted.length === 1 ? quoted[0] : "(" + quoted.join(" OR ") + ")";
-}
-
-type SqlParam = string | number;
-type Cell = string | number | null | Uint8Array;
-type Row = Cell[];
-type Query = (sql: string, params: SqlParam[]) => Promise<Row[]>;
-
-function decode(cell: { type: string; value: string; base64: string }): Cell {
-  switch (cell.type) {
-    case "null": return null;
-    case "integer":
-    case "float": return Number(cell.value);
-    case "text": return cell.value;
-    case "blob": return Buffer.from(cell.base64, "base64");
-    default: throw new SessionsConnectionError("unexpected Hrana value type");
-  }
-}
-
-function remoteQuery(rawUrl: string): Query {
-  const endpoint = new URL(rawUrl.startsWith("libsql:") ? "https:" + rawUrl.slice(7) : rawUrl);
-  if (!["http:", "https:"].includes(endpoint.protocol) || !endpoint.hostname ||
-      endpoint.username || endpoint.password || endpoint.search || endpoint.hash) {
-    throw new SessionsConnectionError("invalid SESSIONS_DB_URL");
-  }
-  endpoint.pathname = endpoint.pathname.replace(/\/+$/, "") + "/v3/pipeline";
-  const headers: Record<string, string> = { "Content-Type": "application/json" };
-  const host = process.env.SESSIONS_DB_HOST;
-  if (host) {
-    if (!/^[a-zA-Z0-9_.-]+$/.test(host)) throw new SessionsConnectionError("invalid SESSIONS_DB_HOST");
-    headers.Host = host;
-  }
-  const tokenPath = process.env.SESSIONS_DB_AUTH_TOKEN_FILE;
-  const token = tokenPath ? readFileSync(tokenPath, "utf8").trim() : process.env.SESSIONS_DB_AUTH_TOKEN;
-  if (tokenPath && !token) throw new SessionsConnectionError("empty sessions bearer token file");
-  if (token) headers.Authorization = "Bearer " + token;
-
-  return async (sql, params) => {
-    const args = params.map((value) => typeof value === "number" ?
-      { type: "integer", value: String(value) } : { type: "text", value });
-    const response = await fetch(endpoint, {
-      method: "POST", headers, redirect: "manual", signal: AbortSignal.timeout(15_000),
-      body: JSON.stringify({ requests: [{ type: "execute", stmt: { sql, args } }, { type: "close" }] }),
-    });
-    if (response.status === 401 || response.status === 403) throw new SessionsPermissionError();
-    if (!response.ok) throw new SessionsConnectionError("sessions HTTP request failed");
-    const { results } = await response.json() as { results: Array<{
-      type: string; response?: { result: { rows: Parameters<typeof decode>[0][][] } };
-    }> };
-    if (results.length !== 2 || results.some((item) => item.type !== "ok") || !results[0].response) {
-      throw new SessionsConnectionError("incomplete Hrana response");
-    }
-    return results[0].response.result.rows.map((row) => row.map(decode));
-  };
-}
-
-function localPath(rawUrl?: string): string {
-  if (rawUrl) {
-    const url = new URL(rawUrl);
-    if (url.search || url.hash) throw new SessionsConnectionError("invalid SQLite file URL");
-    return fileURLToPath(url);
-  }
-  let configured: string | undefined;
-  try {
-    configured = JSON.parse(readFileSync(expandHome("~/.config/agent-sessions/config.json"), "utf8")).db_path;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-  }
-  return expandHome(configured || "~/.local/state/agent-sessions/sessions.db");
-}
-
-async function withConnection<T>(fn: (query: Query) => Promise<T>): Promise<T> {
-  const rawUrl = process.env.SESSIONS_DB_URL;
-  try {
-    if (rawUrl && !rawUrl.startsWith("file:")) return await fn(remoteQuery(rawUrl));
-    const db = new Database(localPath(rawUrl), { readonly: true });
-    try {
-      return await fn(async (sql, params) => db.query(sql).values(...params) as Row[]);
-    } finally {
-      db.close();
-    }
-  } catch (error) {
-    if (error instanceof SessionsConnectionError) throw error;
-    throw new SessionsConnectionError("session lookup failed");
-  }
 }
 
 interface SessionHit {
@@ -173,7 +54,7 @@ interface SessionHit {
 export class Sessions {
   async search(term: string, since: string, limit: number): Promise<SessionHit[]> {
     const parts = termParts(term);
-    const words = parts.map(partPattern).filter((part): part is RegExp => part !== null);
+    const words = parts.map((part) => partRe(part)).filter((part): part is RegExp => part !== null);
     const phrases = parts.map((part) => part.map((word) => word.replace(/^\*+|\*+$/g, "")).join(" "))
       .filter((part) => Array.from(part).length >= 3);
     if (!words.length || !phrases.length) return [];

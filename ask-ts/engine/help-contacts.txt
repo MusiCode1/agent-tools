@@ -1,0 +1,11 @@
+usage: ask contacts [-h] --comms [--json] query
+
+🔒 חיפוש אנשי קשר לפי שם, טלפון או מזהה
+
+positional arguments:
+  query
+
+options:
+  -h, --help  show this help message and exit
+  --comms     בקשה מפורשת לגישה להודעות אישיות
+  --json

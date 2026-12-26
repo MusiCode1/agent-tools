@@ -5,7 +5,7 @@ import { Access, Clients, createToken, deviceCookie, isDevice, newPairCode, pair
 import { expandHome, loadConfig, stateDir, type Config } from "./config";
 import { IndexedDocumentUnavailable } from "./documents";
 import { encodeJson } from "./json";
-import { Search, SearchError, UnsupportedSearch } from "./search";
+import { Search, SearchError, UnsupportedSearch, type CliRunner } from "./search";
 import { clip } from "./sessions";
 
 const CLI_BODY = 64 * 1024;
@@ -24,7 +24,7 @@ const HEADERS = {
 };
 
 type Reply = (code: number, value: unknown, type?: string, headers?: Record<string, string>) => void;
-type Dependencies = { fetchKeys?: (url: string, init: RequestInit) => Promise<Response>; cliSeconds?: number };
+type Dependencies = { fetchKeys?: (url: string, init: RequestInit) => Promise<Response>; cliSeconds?: number; runner?: CliRunner };
 
 function cleanTerm(raw: string): string {
   let term = clip(raw.trim().replace(/\s+/g, " "), 500);
@@ -112,8 +112,7 @@ export function start(config: Config, state: string, dependencies: Dependencies 
   const hosts = new Set(config.listen);
   if (config.access) hosts.add(config.access.host);
   const staticRoot = realpathSync(expandHome(process.env.ASK_WEB_STATIC ?? "ask-web/static"));
-  const worker = expandHome(process.env.ASK_WEB_WORKER ?? "ask-ts/server/bridge/ask_warm_worker.py");
-  const search = new Search(config, key, resolve(worker), dependencies.cliSeconds);
+  const search = new Search(config, key, dependencies.cliSeconds, dependencies.runner);
   let active = 0;
   const waiting: Array<() => void> = [];
 

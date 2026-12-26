@@ -1,9 +1,13 @@
-import { basename } from "node:path";
-import { Pool, WorkerTimeout } from "./bridge/pool";
-import { expandHome, type Config, type Source } from "./config";
+import { recollFieldsIn, type CliReply } from "../engine/args";
+import { Engine } from "../engine/engine";
+import { Knowledge, diaryLag } from "../engine/knowledge";
+import { indexWarningSeconds } from "../engine/knowledge-status";
+import { knowledgeExplanation, type Hit as EngineHit } from "../engine/render";
+import { delayedSessionSources, searchSessions, showSession } from "../engine/sessions-cli";
+import { type Config, type Source } from "./config";
 import { Documents, INDEXED, IndexedDocumentUnavailable } from "./documents";
 import { encodeJson } from "./json";
-import { clip, HIDDEN_TITLES, partPattern, Sessions, SessionsConnectionError, SessionsPermissionError, titleOf } from "./sessions";
+import { HIDDEN_TITLES, partPattern, Sessions, SessionsConnectionError, SessionsPermissionError, titleOf } from "./sessions";
 
 const CLI_SECONDS = 120;
 const INTENTS: Record<string, string[]> = {
@@ -11,9 +15,6 @@ const INTENTS: Record<string, string[]> = {
   troubleshoot: ["--troubleshoot"], facts: ["--facts"], decisions: ["--decisions"],
   docs: ["--docs"], code: ["--code"], history: ["--history"],
 };
-const DOCUMENT_TYPES = ["text/markdown", "text/html", "application/pdf", "application/msword",
-  "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-  "application/vnd.oasis.opendocument.text"];
 const HIT_FIELDS = ["group", "kind", "effective_lifecycle", "decision_status", "verified_on", "decided_on"];
 const UPDATE_FIELDS = ["update_status", "last_outcome", "last_checked_at", "last_success_at",
   "check_age_seconds", "success_age_seconds", "warning_after_seconds"];
@@ -22,7 +23,7 @@ const REPO_FIELDS = ["id", "status", "sync_status", "last_checked_at", "last_syn
 
 type RecordData = Record<string, unknown>;
 type Snippet = { text: string; provenance?: string; match?: [number, number] };
-type Hit = RecordData & {
+type Hit = EngineHit & {
   path: string; title: string; kbtitle?: string; kbdescription?: string; rbdesc?: string;
   session: string; text: string; ts: number; project: string; cli: string;
   document_proof?: { path?: string; repository?: string; revision?: string; sha256?: string };
@@ -39,7 +40,7 @@ type Result = {
   warning_details?: Array<{ source: string; code: string }>;
 };
 type SearchReply = RecordData & { hits: unknown[] };
-export type CliReply = { code: number; stdout: string; stderr: string };
+export type CliRunner = (argv: string[], sources: Source[] | null, signal?: AbortSignal) => Promise<CliReply>;
 export class SearchError extends Error {}
 export class UnsupportedSearch extends SearchError {}
 
@@ -59,45 +60,6 @@ function attachSuggestion(reply: SearchReply, item: Item, result: Result): void 
   if (result.status === "ok" && !result.warnings?.length && !result.output_truncated &&
       !reply.hits.length && !reply.error && item.query_suggestion) {
     reply.query_suggestion = item.query_suggestion;
-  }
-}
-
-function excerpt(text: string, maximum: number, match?: [number, number]): string {
-  const chars = Array.from(text);
-  if (chars.length <= maximum) return text;
-  let start = match ? Math.max(0, match[0] - Math.floor(maximum / 3)) : 0;
-  let end = start + maximum - 2;
-  if (start && match) {
-    const space = chars.indexOf(" ", start);
-    if (space >= 0 && space < match[0]) start = space + 1;
-  }
-  if (end < chars.length) {
-    const space = chars.lastIndexOf(" ", end - 1);
-    if (space >= (match?.[1] ?? 0)) end = space;
-  }
-  return (start ? "…" : "") + chars.slice(start, end).join("") + (end < chars.length ? "…" : "");
-}
-
-function knowledgeExplanation(hit: Hit, intent: string): { kind: string; text: string } | undefined {
-  const normalized = (text: string) => text.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
-  const title = normalized(hit.kbtitle || hit.title || basename(hit.path));
-  const snippets = hit.snippets ?? [];
-  const descriptions = [hit.kbdescription, hit.rbdesc];
-  const matches = snippets.filter((snippet) => snippet.provenance !== "index_preview");
-  const choices: Array<[string, Array<Snippet | string | undefined>]> =
-    [["description", descriptions], ["match", matches]];
-  if (["facts", "troubleshoot", "code", "decisions"].includes(intent)) choices.reverse();
-  choices.push(["index_preview", snippets.filter((snippet) => snippet.provenance === "index_preview")]);
-  for (const [kind, texts] of choices) {
-    for (const entry of texts) {
-      const text = typeof entry === "string" ? entry : entry?.text;
-      if (!text) continue;
-      const meaning = normalized(text);
-      if (meaning && meaning !== title) {
-        return { kind, text: excerpt(text.trim().replace(/\s+/g, " "), 180,
-                                     typeof entry === "string" ? undefined : entry?.match) };
-      }
-    }
   }
 }
 
@@ -123,27 +85,25 @@ function searchStatus(result: RecordData): RecordData {
 export class Search {
   readonly documents: Documents;
   readonly sessions = new Sessions();
-  private readonly pool: Pool;
-  private capabilities?: Promise<{ language: boolean }>;
+  private readonly knowledge = new Knowledge();
+  private readonly engine = new Engine({
+    knowledge: (args, ctx, signal) => this.knowledge.search(args, ctx, signal),
+    diary: (args, ctx, signal) => this.knowledge.diary(args, ctx, signal),
+    sessions: searchSessions, session: showSession, delayedSessions: delayedSessionSources, diaryLag, indexWarningSeconds,
+  });
 
-  constructor(config: Config, key: Buffer, workerScript: string, private readonly cliSeconds = CLI_SECONDS) {
+  constructor(config: Config, key: Buffer, private readonly cliSeconds = CLI_SECONDS,
+    private readonly runner: CliRunner = (argv, sources, signal) => this.engine.cli(argv, sources, signal)) {
     this.documents = new Documents(config.roots, config.obsidian, config.indexed_repositories, key);
-    this.pool = new Pool(expandHome(config.ask), workerScript);
   }
 
   close(): void {
-    this.pool.close();
-  }
-
-  private supportsLanguage(): Promise<boolean> {
-    this.capabilities ??= this.pool.run<{ language: boolean }>({ op: "capabilities" })
-      .catch((error) => { this.capabilities = undefined; throw error; });
-    return this.capabilities.then((value) => value.language);
+    this.knowledge.close();
   }
 
   private async ask(...argv: string[]): Promise<Result> {
-    const reply = await this.pool.run<CliReply>({ op: "cli", argv, env_overrides: { ASK_SOURCES: null }, inherit: true })
-      .catch((error) => { throw new SearchError(error instanceof WorkerTimeout ? "timeout" : "failed"); });
+    const reply = await this.runner(argv, null)
+      .catch(() => { throw new SearchError("failed"); });
     const flags = argv.includes("--") ? argv.slice(0, argv.indexOf("--")) : argv;
     if (reply.code !== 0 && !([1, 2].includes(reply.code) && flags.includes("--json") && reply.stdout.trim())) {
       throw new SearchError("failed");
@@ -169,7 +129,7 @@ export class Search {
     if (source === "sessions" && intent !== "troubleshoot") {
       try {
         const hits = await this.sessions.search(term, since, limit);
-        const delayed = await this.pool.run<boolean>({ op: "sessions_delayed" });
+        const delayed = delayedSessionSources().length > 0;
         return { hits, ...(delayed ? { stale: true } : {}) };
       } catch (error) {
         if (error instanceof SessionsConnectionError) {
@@ -180,7 +140,7 @@ export class Search {
     }
     const extra = since ? ["--since", since] : [];
     if (source === "sessions") {
-      if (await this.pool.run<boolean>({ op: "recoll_fields", term })) throw new UnsupportedSearch("knowledge_query");
+      if (recollFieldsIn(term).length > 0) throw new UnsupportedSearch("knowledge_query");
       const result = await this.ask("--json", "--sessions", "--troubleshoot", "-n", String(limit), ...extra, "--", term);
       return { ...sessionReply(result.results[0]), stale: statusWarning(result, "sessions", "UPDATE_DELAYED") };
     }
@@ -191,17 +151,14 @@ export class Search {
     }
     if (source !== "docs" && source !== "diary") throw new SearchError("failed");
 
-    let query = term;
     const documentOptions: string[] = [];
-    if (source === "docs" && await this.supportsLanguage()) {
+    let query = term;
+    if (source === "docs") {
       if (since) documentOptions.push("--document-since", since);
       if (!intent) documentOptions.push("--document-media");
       if (original) documentOptions.push("--original");
-    } else {
-      if (since) query = `${intent ? "(" + term + ")" : term} date:${since}/`;
-      if (source === "docs" && !intent) query += DOCUMENT_TYPES.map((type) => " mime:" + type).join("");
-    }
-    if (source === "docs") documentOptions.push(...this.documents.proofPrefixes());
+      documentOptions.push(...this.documents.proofPrefixes());
+    } else if (since) query += " date:" + since + "/";
     const flags = Object.hasOwn(INTENTS, intent) ? INTENTS[intent] : [];
     const result = await this.ask("--json", source === "docs" ? "--knowledge" : "--diary", ...flags, "-n", String(limit),
                                   "--context", "16", ...documentOptions, "--", query);
@@ -214,8 +171,8 @@ export class Search {
   }
 
   private async troubleshoot(term: string, limit: number, original: boolean) {
-    const fields = await this.pool.run<boolean>({ op: "recoll_fields", term });
-    const mode = original && await this.supportsLanguage() ? ["--original"] : [];
+    const fields = recollFieldsIn(term).length > 0;
+    const mode = original ? ["--original"] : [];
     const result = await this.ask("--json", "--src", fields ? "knowledge" : "knowledge,sessions", "--troubleshoot",
                                   "-n", String(limit), "--context", "16", ...mode, ...this.documents.proofPrefixes(), "--", term);
     const parts: Record<string, SearchReply | { error: string }> = {};
@@ -359,15 +316,23 @@ export class Search {
       }
       argv = [...flags.filter((arg) => arg !== "--reader-receipts"), ...this.documents.proofPrefixes(), ...argv.slice(stop)];
     }
+    const signal = AbortSignal.timeout(this.cliSeconds * 1000);
+    // Pass request scope explicitly. In particular, never set ASK_SOURCES or
+    // modify process.env while other requests may be running.
+    let abort: (() => void) | undefined;
     try {
-      const reply = await this.pool.run<CliReply>({
-        op: "cli", argv, env_overrides: { ASK_SOURCES: sources === null ? null : sources.join(",") }, inherit: false,
-      }, this.cliSeconds * 1000);
+      const timeout = new Promise<never>((_, reject) => {
+        abort = () => reject(signal.reason);
+        signal.addEventListener("abort", abort, { once: true });
+      });
+      const reply = await Promise.race([this.runner(argv, sources, signal), timeout]);
       if (receipts && reply.code === 0) reply.stdout = this.readerReceipts(reply.stdout);
       return reply;
-    } catch (error) {
-      return error instanceof WorkerTimeout ? cliError(`ask: no reply within ${this.cliSeconds} seconds\n`, 124)
+    } catch {
+      return signal.aborted ? cliError(`ask: no reply within ${this.cliSeconds} seconds\n`, 124)
         : cliError("ask: request worker failed\n", 1);
+    } finally {
+      if (abort) signal.removeEventListener("abort", abort);
     }
   }
 

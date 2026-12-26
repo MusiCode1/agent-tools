@@ -102,28 +102,28 @@ class Worker {
 public:
     Json dispatch(const Json& request) {
         const auto operation = request.at("op").get<std::string>();
-        const auto confdir = request.at("confdir").get<std::string>();
-        if (confdir.empty() || confdir.find('\0') != std::string::npos) {
-            throw std::invalid_argument("invalid confdir");
+        if (operation == "end") {
+            if (!leased_) throw std::invalid_argument("no open lease");
+            if (!immutable_) db_.reset();
+            leased_.reset();
+            reader_.reset();
+            return {{"ok", true}};
         }
-
-        auto path = fs::canonical(confdir);
-        std::optional<ReadLock> lock;
-        if (request.value("resolve_generation", false)) {
-            lock.emplace(path / "ask-read.lock");
-            const auto pointer = path / "ask-active";
-            if (lock->held() && fs::is_symlink(pointer)) {
-                const auto target = fs::weakly_canonical(pointer);
-                if (target.parent_path() == path / "ask-generations" && fs::is_directory(target)) {
-                    path = target;
-                }
-            }
+        if (operation == "begin" && leased_) throw std::invalid_argument("lease already open");
+        std::unique_ptr<ReadLock> lock;
+        const auto path = leased_ ? *leased_ : resolve_index(request, lock);
+        if (operation == "begin") {
+            immutable_ = lock && lock->held() && path.parent_path().filename() == "ask-generations";
+            reader_ = std::move(lock);
+            if (!immutable_) db_.reset();
+            leased_ = path;
+            return {{"ok", true}, {"resolved_confdir", path.string()}};
         }
 
         open_index(path);
         if (operation == "open") return {{"ok", true}, {"confdir", path.string()}};
         if (operation == "term_match") return term_match(request);
-        if (operation != "query" && operation != "xquery" && operation != "snippets") {
+        if (operation != "query" && operation != "xquery" && operation != "snippets" && operation != "details") {
             throw std::invalid_argument("unknown operation");
         }
 
@@ -154,6 +154,24 @@ public:
             return {{"ok", true}, {"snippets", snippets(query, doc, maxoccs, ctxwords)}};
         }
 
+        if (operation == "details") {
+            const auto ranks = request.at("ranks").get<std::vector<int>>();
+            const auto text_ranks = request.value("text_ranks", std::vector<int>{});
+            if (ranks.size() > 800 || text_ranks.size() > 800) throw std::invalid_argument("too many ranks");
+            auto rows = Json::array();
+            for (const int rank : ranks) {
+                Rcl::Doc doc;
+                const bool fetch = std::find(text_ranks.begin(), text_ranks.end(), rank) != text_ranks.end();
+                if (rank < 0 || !query.getDoc(rank, doc, fetch)) throw std::out_of_range("document rank out of range");
+                // Full bodies are only needed for receipts at or below the reader limit.
+                if (doc.text.size() > 2000000) doc.text.resize(1024000);
+                rows.push_back({{"rank", rank}, {"url", doc.url}, {"ipath", doc.ipath},
+                                {"mtype", doc.mimetype}, {"dbytes", doc.dbytes}, {"text", doc.text},
+                                {"snippets", snippets(query, doc, maxoccs, ctxwords)}});
+            }
+            return {{"ok", true}, {"rows", rows}};
+        }
+
         const int limit = integer(request, "limit", 20, 0);
         const int scan_cap = integer(request, "scan_cap", limit, 0);
         const auto fields = request.value("fields", std::vector<std::string>{"url", "ipath", "title", "mtype"});
@@ -173,6 +191,23 @@ public:
     }
 
 private:
+    fs::path resolve_index(const Json& request, std::unique_ptr<ReadLock>& lock) {
+        const auto confdir = request.at("confdir").get<std::string>();
+        if (confdir.empty() || confdir.find('\0') != std::string::npos) {
+            throw std::invalid_argument("invalid confdir");
+        }
+        auto path = fs::canonical(confdir);
+        if (request.value("resolve_generation", false)) {
+            lock = std::make_unique<ReadLock>(path / "ask-read.lock");
+            const auto pointer = path / "ask-active";
+            if (lock->held() && fs::is_symlink(pointer)) {
+                const auto target = fs::weakly_canonical(pointer);
+                if (target.parent_path() == path / "ask-generations" && fs::is_directory(target)) path = target;
+            }
+        }
+        return path;
+    }
+
     void open_index(const fs::path& path) {
         if (db_ && path == path_) return;
         if (!fs::is_directory(path)) throw std::runtime_error("index configuration directory is missing");
@@ -185,6 +220,7 @@ private:
         if (!db->open(Rcl::Db::DbRO)) throw std::runtime_error("cannot open Recoll index");
         path_ = path;
         db_ = std::move(db);
+        config_ = std::move(config);
     }
 
     Json term_match(const Json& request) {
@@ -201,7 +237,11 @@ private:
     }
 
     fs::path path_;
+    std::unique_ptr<RclConfig> config_;
     std::unique_ptr<Rcl::Db> db_;
+    std::unique_ptr<ReadLock> reader_;
+    std::optional<fs::path> leased_;
+    bool immutable_ = false;
 };
 
 } // namespace
@@ -226,6 +266,9 @@ int main() {
             response = worker.dispatch(Json::parse(line));
         } catch (const Xapian::Error& error) {
             response = {{"ok", false}, {"error", error.get_msg()}};
+        } catch (const std::system_error& error) {
+            response = {{"ok", false}, {"error", error.what()}};
+            if (error.code() == std::errc::permission_denied) response["code"] = "PERMISSION_DENIED";
         } catch (const std::exception& error) {
             response = {{"ok", false}, {"error", error.what()}};
         }

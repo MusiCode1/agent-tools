@@ -188,6 +188,30 @@ class WorkerContract(unittest.TestCase):
                 {field: doc.get(field) for field in ("url", "ipath", "title", "mtype")}
             ])
 
+    def test_lease_holds_generation_across_requests_and_reads_stored_text(self):
+        fixture = self.fixture
+        fixture.publish(self.first)
+        with worker() as process, (fixture.base / "ask-read.lock").open("rb") as lock:
+            result = request(process, fixture.base, "begin", resolve_generation=True)
+            self.assertEqual(result["resolved_confdir"], str(self.first))
+            with self.assertRaises(BlockingIOError):
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            result = send(process, json.dumps({"op": "query", "expr": "widget", "stemming": 0}))
+            self.assertEqual(result["total"], 2)
+            result = send(process, json.dumps({
+                "op": "details", "expr": "widget", "stemming": 0, "ranks": [0], "text_ranks": [0],
+            }))
+            self.assertIn("Widget", result["rows"][0]["text"])
+            self.assertTrue(result["rows"][0]["url"].startswith("file://"))
+            self.assertEqual(send(process, json.dumps({"op": "end"})), {"ok": True})
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fixture.publish(self.second)
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            result = request(process, fixture.base, "begin", resolve_generation=True)
+            self.assertEqual(result["resolved_confdir"], str(self.second))
+            self.assertEqual(send(process, json.dumps({"op": "query", "expr": "widget"}))["total"], 1)
+            self.assertEqual(send(process, json.dumps({"op": "end"})), {"ok": True})
+
 
 if __name__ == "__main__":
     unittest.main()

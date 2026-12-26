@@ -1,0 +1,16 @@
+usage: ask chats [-h] --comms [--json] [--kind {group,direct}] [--channel C]
+                 [-n LIMIT]
+                 [query]
+
+🔒 שיחות מכל ערוצי ההודעות, לפי הפעילות האחרונה
+
+positional arguments:
+  query
+
+options:
+  -h, --help            show this help message and exit
+  --comms               בקשה מפורשת לגישה להודעות אישיות
+  --json
+  --kind {group,direct}
+  --channel C           wa,sms,rcs
+  -n, --limit LIMIT
