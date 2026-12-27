@@ -4,9 +4,9 @@ usage: ask [-h] [--knowledge] [--sessions] [--howto | --troubleshoot |
            [--lifecycle {current,history}] [--original] [--document-media]
            [--document-since YYYY-MM-DD] [--all-matches] [--max-output BYTES]
            [--comms] [--diary] [--src A,B] [--channel C] [--chat X] [--from X]
-           [--until YYYY-MM-DD] [--live] [-n N] [--context W] [--project X]
-           [--cli Y] [--role R] [--since YYYY-MM-DD] [--no-word] [--stem]
-           [--json | --compact] [--status]
+           [--until YYYY-MM-DD] [--live] [--sync] [-n N] [--context W]
+           [--project X] [--cli Y] [--role R] [--since YYYY-MM-DD] [--no-word]
+           [--stem] [--json | --compact] [--status]
            [term]
 
 חיפוש בידע מאונדקס ובסשנים קודמים.
@@ -50,6 +50,8 @@ options:
   --until YYYY-MM-DD    בהודעות: עד סוף היום המצוין
   --live                קריאה בלי מונח ממאגר ווטסאפ המקומי דרך wacli --read-
                         only
+  --sync                בהודעות: סנכרון Google Messages מהטלפון לפני הקריאה,
+                        עד 60 שניות. SMS חדש נכנס לערוץ rcs
   -n, --limit N         תוצאות לכל מקור (8 בחיפוש, 20 בקריאת הודעות)
   --context W           מילות הקשר סביב המילה (12). 4≈50 תווים · 30≈500.
                         בשיחות מתורגם לטוקני-trigram ונחסם ב-64 (מגבלת SQLite)
@@ -68,7 +70,7 @@ options:
 מסננים לפי מקור
   knowledge  --runbooks --kind --space --entity --lifecycle, או תחביר שדות של Recoll
   sessions   --project --cli --role --since --all-matches
-  comms      --channel --chat --from --since --until --live
+  comms      --channel --chat --from --since --until --live --sync
   diary      תחביר שדות של Recoll
 
 ברירת מחדל: knowledge + sessions. מקורות פרטיים נבחרים במפורש.

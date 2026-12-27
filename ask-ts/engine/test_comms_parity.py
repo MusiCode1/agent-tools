@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 """Compare the CLI contract using the reference suite's synthetic comms fixtures."""
+import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
+import threading
+import time
 import unittest
 
 ENGINE = Path(__file__).resolve().parent
@@ -55,6 +59,75 @@ class CommsSearch(Parity, reference.CommsSearchTest):
 
 class CommsRead(Parity, reference.CommsReadTest):
     pass
+
+
+class CommsSync(unittest.TestCase):
+    """--sync in the native engine only: a request file, then the state that sync-watch records."""
+    GROUP, PEER, T0 = reference.CommsReadTest.GROUP, reference.CommsReadTest.PEER, reference.CommsReadTest.T0
+    setUp = reference.CommsReadTest.setUp
+
+    def watch(self, error=""):
+        """Plays comms-index sync-watch: each request gets a pass that starts after the request was seen."""
+        self.config.write_text(json.dumps({"db_path": str(self.db), "rcs": {"account": "fixture-rcs", "db": "/none"}}))
+        requests = self.home / "sync-requests"
+        requests.mkdir(exist_ok=True)
+        stop, seen = threading.Event(), []
+
+        def run():
+            with sqlite3.connect(self.db) as con:
+                while not stop.is_set():
+                    names = [path for path in requests.iterdir() if path.suffix == ".req"]
+                    if names:
+                        started = time.time()
+                        keys = reference.comms_index.sync_state(started, started + 0.1, not error, error)
+                        reference.comms_index.state_set(con, "rcs", "fixture-rcs", **keys)
+                        con.commit()
+                        seen.extend(path.name for path in names)
+                        for path in names:
+                            path.unlink(missing_ok=True)
+                    time.sleep(0.02)
+        thread = threading.Thread(target=run)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(stop.set)
+        return requests, seen
+
+    def ask(self, *args):
+        return native(args, self.env)
+
+    def test_reading_waits_for_a_pass_that_started_after_the_request(self):
+        requests, seen = self.watch()
+        asked = time.time()
+        result = self.ask("--comms", "--chat", "Example RCS Group", "--sync", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        data = json.loads(result.stdout)
+        self.assertEqual(data["sync"]["status"], "ok")
+        self.assertGreaterEqual(data["sync"]["at"], int(asked * 1000) / 1000)
+        self.assertEqual(data["index_updates"], [{"channel": "rcs", "account": "fixture-rcs",
+                                                  "last_update": self.T0 + 901, "last_phone_sync": data["sync"]["at"]}])
+        self.assertEqual([m["text"] for m in data["messages"]], ["example rcs"])
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(list(requests.iterdir()), [])
+        text = self.ask("--comms", "--chat", "Example RCS Group", "--sync")
+        self.assertTrue(text.stdout.startswith("🔒 סנכרון עם הטלפון הושלם · "), text.stdout)
+        self.assertIn("· סנכרון עם הטלפון 20", text.stdout.splitlines()[1])
+
+    def test_failure_is_reported_in_reading_and_in_search(self):
+        self.watch(error="unpaired")
+        result = self.ask("--comms", "--chat", "Example RCS Group", "--sync")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines()[0], "⚠️ סנכרון עם הטלפון נכשל (unpaired) · סנכרון מוצלח אחרון אין")
+        data = json.loads(self.ask("example", "--comms", "--sync", "--json").stdout)
+        self.assertIn("comms: סנכרון עם הטלפון נכשל (unpaired) · סנכרון מוצלח אחרון אין", data["warnings"])
+        self.assertIn("comms: rcs/fixture-rcs לא סונכרן עם הטלפון אף פעם (unpaired)", data["warnings"])
+
+    def test_without_sync_watch_and_with_a_channel_that_hides_fresh_sms(self):
+        self.config.write_text(json.dumps({"db_path": str(self.db), "rcs": {"account": "fixture-rcs", "db": "/none"}}))
+        data = json.loads(self.ask("--comms", "--chat", "Example RCS Group", "--sync", "--json").stdout)
+        self.assertEqual(data["sync"], {"status": "unavailable"})
+        result = self.ask("--comms", "--chat", "Example Team SMS", "--channel", "sms", "--sync")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("יש לכלול rcs ב־--channel", result.stderr)
 
 
 if __name__ == "__main__":

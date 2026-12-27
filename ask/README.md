@@ -17,7 +17,7 @@ ask session --tools <id>       # תמציות קלט של כלים שנשמרו 
 ask session --json -- <full-id>  # מזהה מלא, גם אם הוא מתחיל במקף; כל שדות ה-DB
 ask msg <ref> [--around 8]       # 🔒 הודעה וההודעות שסביבה באותה שיחה
 
-ask --comms --chat X [--from X] [-n 20] [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--live] [--json]
+ask --comms --chat X [--from X] [-n 20] [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--live | --sync] [--json]
 ask --comms --from X [--channel wa,sms,rcs] [-n 20] [--json]
 ask chats --comms [שם] [--kind group|direct] [--channel wa,sms,rcs] [-n 20] [--json]
 ask contacts --comms <שם|מספר> [--json]
@@ -72,7 +72,7 @@ ask contacts --comms <שם|מספר> [--json]
 | `--project`, `--cli`, `--role` | סשנים. הפרויקט מתאים לחלק משם הפרויקט או מנתיב העבודה. |
 | `--since YYYY-MM-DD` | סשנים והודעות, מחצות באזור הזמן של התהליך שמחפש. מסמכים תומכים בתחביר התאריכים של Recoll, למשל `date:2026-01-01/`. |
 | `--runbooks`, `--kind`, `--space`, `--entity`, `--lifecycle` | ידע |
-| `--channel`, `--chat`, `--from`, `--until`, `--live` | הודעות |
+| `--channel`, `--chat`, `--from`, `--until`, `--live`, `--sync` | הודעות |
 | `--all-matches` | סשנים. מציג התאמות ברמת ההודעה בטקסט. |
 
 כאשר מקור שנבחר אינו תומך במסנן, הפלט מציין את שמו ואת המסנן שלא חל עליו.
@@ -99,7 +99,8 @@ ask contacts --comms <שם|מספר> [--json]
 ‏`--channel` מצמצם לערוץ, ו־`--chat` לחלק משם השיחה או השולח. ‏`--since` חל גם כאן.
 מונח קצר משלושה תווים עובר לסריקה ישירה, כי trigram אינו מוצא אותו. הפקודה
 `ask msg <ref>` מציגה את ההודעה ואת ההודעות שסביבה. כשהאינדקס מתיישן מוצגת אזהרה:
-ווטסאפ ו־RCS אחרי שעה, ו־SMS אחרי יום.
+ווטסאפ ו־RCS אחרי שעה, ו־SMS אחרי יום. כשבשרת רץ `comms-index sync-watch`, האזהרה של RCS
+נמדדת מהסנכרון המוצלח האחרון עם הטלפון.
 
 ### קריאת הודעות ושיחות
 
@@ -112,6 +113,14 @@ ask contacts --comms <שם|מספר> [--json]
 - `--live` קורא דרך `wacli --read-only messages list` ממאגר הווטסאפ המקומי שמוגדר
   ב־`comms-index`. כך אפשר לקרוא הודעות ש־`wacli` כבר סנכרן. הדגל זמין בקריאה בלי
   מונח חיפוש בווטסאפ, וחותמת העדכון בראש הפלט עדיין מתייחסת לאינדקס.
+- `--sync` מבקש מ־`comms-index sync-watch` סנכרון קצר של Google Messages מול הטלפון, ומחכה
+  לו עד 60 שניות לפני הקריאה או החיפוש. כך נכנסת לאינדקס הודעה שהגיעה בדקות האחרונות,
+  למשל קוד אימות ב־SMS. ‏Google Messages מביא גם SMS, וההודעות האלה נכנסות לערוץ `rcs`
+  עד שהארכיון מהטלפון קולט אותן. לכן `--channel` חייב לכלול `rcs`. השורה הראשונה בפלט
+  מדווחת על הסנכרון. כשהוא נכשל או לא הסתיים בזמן, הקריאה ממשיכה עם מה שכבר באינדקס,
+  ובחיפוש נוספת אזהרה. ב־`--json` השדה `sync.status` הוא `ok`, ‏`failed`, ‏`timeout` או
+  `unavailable`, ו־`index_updates[].last_phone_sync` הוא הסנכרון המוצלח האחרון בשניות.
+  הדגל זמין רק דרך שרת ask, ואינו מתאים ל־`--live`.
 - `ask chats --comms` מונה שיחות לפי פעילות אחרונה ומציג ערוץ, שם, מזהה, סוג, מספר
   הודעות ומועד ההודעה האחרונה. `--kind direct` מציג את השיחות הישירות האחרונות.
 - `ask contacts --comms "Example Person"` מחפש שם, מספר או מזהה באינדקס. כשהאינדקס

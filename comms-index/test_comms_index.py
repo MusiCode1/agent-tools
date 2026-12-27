@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 from types import SimpleNamespace
 
@@ -257,35 +258,44 @@ class SmsImportTest(unittest.TestCase):
         self.assertEqual(st["archive_rows"], "4")
 
 
+GMCLI_SCHEMA = """
+  create table contacts (participant_id text, source_platform text, contact_id text, name text,
+                         e164 text, formatted_number text, avatar_color text, is_me integer, updated_at integer);
+  create table conversations (conversation_id text, source_platform text, name text, is_group integer,
+                              participants_json text, last_message_ts integer, unread integer,
+                              pinned integer, archived integer, updated_at integer);
+  create table messages (message_id text, conversation_id text, source_platform text, sender_id text,
+                         body text, timestamp_ms integer, status integer, is_from_me integer,
+                         media_id text, mime_type text, decryption_key blob, reactions_json text,
+                         reply_to_id text, raw_proto blob, updated_at integer);
+"""
+
+
+def make_gmcli(path, messages):
+    """DB של gmcli עם שיחה ישירה אחת (c1, ‏p1)."""
+    con = sqlite3.connect(path)
+    con.executescript(GMCLI_SCHEMA)
+    con.execute("insert into contacts(participant_id, name, e164) values ('p1', 'דנה', '+972500000001')")
+    con.execute("insert into conversations(conversation_id, name, participants_json) values "
+                "('c1', '', '[{\"id\": \"p1\", \"name\": \"דנה\", \"is_me\": false}]')")
+    con.executemany("insert into messages(message_id, conversation_id, sender_id, body, timestamp_ms, "
+                    "is_from_me) values (?,?,?,?,?,?)", messages)
+    con.commit()
+    con.close()
+
+
 class RcsSourceTest(unittest.TestCase):
     def test_gm_rows_skip_messages_already_in_sms_archive(self):
         with tempfile.TemporaryDirectory(prefix="comms-index-rcs-") as d:
             d = Path(d)
             make_archive(d / "archive.db", [(1, "2026-01-01 10:00:00", 1767254400, 7, "inbox", 1,
                                              "0500000001", "התור שלך נקבע")], [])
-            con = sqlite3.connect(d / "gmcli.db")
-            con.executescript("""
-              create table contacts (participant_id text, source_platform text, contact_id text, name text,
-                                     e164 text, formatted_number text, avatar_color text, is_me integer, updated_at integer);
-              create table conversations (conversation_id text, source_platform text, name text, is_group integer,
-                                          participants_json text, last_message_ts integer, unread integer,
-                                          pinned integer, archived integer, updated_at integer);
-              create table messages (message_id text, conversation_id text, source_platform text, sender_id text,
-                                     body text, timestamp_ms integer, status integer, is_from_me integer,
-                                     media_id text, mime_type text, decryption_key blob, reactions_json text,
-                                     reply_to_id text, raw_proto blob, updated_at integer);""")
-            con.execute("insert into contacts(participant_id, name, e164) values ('p1', 'דנה', '+972500000001')")
-            con.execute("insert into conversations(conversation_id, name, participants_json) values "
-                        "('c1', '', '[{\"id\": \"p1\", \"name\": \"דנה\", \"is_me\": false}]')")
-            con.executemany("insert into messages(message_id, conversation_id, sender_id, body, timestamp_ms, "
-                            "is_from_me) values (?,?,?,?,?,?)", [
+            make_gmcli(d / "gmcli.db", [
                 ("m1", "c1", "p1", "התור שלך נקבע", 1767254400 * 1000 + 30_000, 0),   # כבר ב-SMS
                 ("m2", "c1", "p1", "הודעת RCS חדשה", 1767254500 * 1000, 0),
                 ("m3", "c1", "", "תשובה שלי", 1767254600 * 1000, 1),
                 ("m4", "c1", "p1", "", 1767254700 * 1000, 0),
             ])
-            con.commit()
-            con.close()
             rows = {r[0]: r for r in ci.gm_rows(str(d / "gmcli.db"), str(d / "archive.db"))}
             self.assertEqual(set(rows), {"m2", "m3"})
             self.assertEqual(rows["m2"][1:5], ("c1", "דנה", "דנה", False))
@@ -559,6 +569,476 @@ class CliTest(unittest.TestCase):
             ci.phone_fetch(route, str(dest))
             self.assertEqual(dest.read_bytes(), b"SQLite format 3\x00")
         self.assertEqual(captured[1][-1], f"run-as com.termux cat files/home/{ci.SNAPSHOT}")
+
+
+# ── סנכרון Google Messages ───────────────────────────────────────────────
+
+HISTORY = {"level": "info", "conversations": 5, "messages": 12, "message": "Imported recent conversation history"}
+GOOD = {"imported": True, "conversations": 5, "messages": 12, "failed": False}
+QUICK, PERIODIC = ci.SYNC_PASSES["quick"], ci.SYNC_PASSES["periodic"]
+
+
+class SyncDecisionTest(unittest.TestCase):
+    def test_request_comes_before_the_periodic_pass(self):
+        for args, want in [((True, 50, 100), "quick"), ((True, 200, 100), "quick"),
+                           ((False, 100, 100), "periodic"), ((False, 99.9, 100), None)]:
+            self.assertEqual(ci.sync_next(*args), want, args)
+
+    def test_summary_reads_counts_and_skips_other_lines(self):
+        lines = ["Connecting to Google Messages relay...", "[1]", "",
+                 json.dumps({"level": "info", "contacts": 3, "message": "Imported contacts"}), json.dumps(HISTORY)]
+        self.assertEqual(ci.gm_sync_summary(lines), GOOD)
+        failed = ci.gm_sync_summary([json.dumps({"level": "warn", "error": "x", "message": "Conversation import failed"})])
+        self.assertEqual(failed, {"imported": False, "conversations": 0, "messages": 0, "failed": True})
+
+    def test_classify(self):
+        empty = ci.gm_sync_summary([json.dumps({**HISTORY, "conversations": 0, "messages": 0})])
+        failed = {**GOOD, "failed": True}
+        for args, want in [((0, False, GOOD), (True, "")),
+                           ((0, True, GOOD), (False, "timeout")),
+                           ((-15, True, GOOD), (False, "timeout")),
+                           ((3, False, GOOD), (False, "unpaired")),
+                           ((1, False, GOOD), (False, "exit-1")),
+                           ((127, False, ci.gm_sync_summary([])), (False, "exit-127")),
+                           ((0, False, failed), (False, "no-history")),
+                           ((0, False, ci.gm_sync_summary([])), (False, "no-history")),
+                           ((0, False, empty), (False, "no-conversations"))]:
+            self.assertEqual(ci.sync_classify(*args), want, args)
+
+    def test_state_keys_floor_to_milliseconds(self):
+        self.assertEqual(ci.sync_state(100.0019, 107.5, True, ""), {
+            "last_sync_try_ms": 100001, "last_sync_done_ms": 107500, "last_sync_error": "", "last_sync_ok_ms": 100001})
+        self.assertEqual(ci.sync_state(100, 101, False, "timeout"), {
+            "last_sync_try_ms": 100000, "last_sync_done_ms": 101000, "last_sync_error": "timeout"})
+
+
+class FakeSyncIO:
+    """ports מתעדים ל-sync_watch: כל קריאה נרשמת לפי הסדר, והשעון זז רק בקריאות."""
+
+    def __init__(self, requests=(), runs=(), locks=(), imports=(), stop_after_sleeps=1, on_run=None, on_sleep=None):
+        self.t = 1000.0
+        self.calls = []
+        self.pending = list(requests)
+        self.runs, self.locks, self.imports = list(runs), list(locks), list(imports)
+        self.stop, self.held = False, False
+        self.sleeps, self.stop_after = 0, stop_after_sleeps
+        self.on_run, self.on_sleep = on_run, on_sleep
+
+    def now(self):
+        self.t += 1
+        return self.t
+
+    def stopping(self):
+        return self.stop
+
+    def sleep(self, seconds):
+        self.calls.append(("sleep",))
+        self.t += seconds
+        self.sleeps += 1
+        if self.on_sleep:
+            self.on_sleep(self)
+        if self.sleeps >= self.stop_after:
+            self.stop = True
+
+    def requests(self):
+        self.calls.append(("requests", *self.pending))
+        return list(self.pending)
+
+    def run_pass(self, spec):
+        self.calls.append(("run", "quick" if spec is QUICK else "periodic"))
+        if self.on_run:
+            self.on_run(self)
+        return self.runs.pop(0) if self.runs else (0, False, GOOD)
+
+    def lock(self):
+        got = self.locks.pop(0) if self.locks else True
+        self.calls.append(("lock", got))
+        self.held = got
+        return got
+
+    def unlock(self):
+        assert self.held
+        self.held = False
+        self.calls.append(("unlock",))
+
+    def import_rcs(self):
+        assert self.held
+        result = self.imports.pop(0) if self.imports else True
+        if isinstance(result, Exception):
+            raise result
+        self.calls.append(("import", result))
+        return result
+
+    def record(self, kind, keys, summary):
+        assert self.held
+        self.calls.append(("record", kind, keys["last_sync_error"]))
+
+    def forget(self, names):
+        self.calls.append(("forget", *names))
+        for name in names:
+            self.pending.remove(name)
+
+
+def finish(kind, error=""):
+    steps = [("lock", True)] + ([("import", True)] if not error else []) + [("record", kind, error), ("unlock",)]
+    return steps
+
+
+class SyncWatchTest(unittest.TestCase):
+    def test_startup_runs_the_periodic_pass_then_idles(self):
+        io = FakeSyncIO()
+        ci.sync_watch(io, interval=1800)
+        self.assertEqual(io.calls, [("requests",), ("run", "periodic"), *finish("periodic"), ("forget",),
+                                    ("requests",), ("sleep",), ("requests",)])
+
+    def test_request_is_served_first_and_forgotten_after_the_record(self):
+        io = FakeSyncIO(requests=["a.req"])
+        ci.sync_watch(io, interval=1800)
+        self.assertEqual(io.calls, [("requests", "a.req"), ("run", "quick"), *finish("quick"), ("forget", "a.req"),
+                                    ("requests",), ("run", "periodic"), *finish("periodic"), ("forget",),
+                                    ("requests",), ("sleep",), ("requests",)])
+
+    def test_request_that_arrives_during_a_pass_gets_its_own_pass(self):
+        def arrive(io):
+            if "b.req" not in io.pending and not any(c[0] == "forget" for c in io.calls):
+                io.pending.append("b.req")
+        io = FakeSyncIO(requests=["a.req"], on_run=arrive)
+        ci.sync_watch(io, interval=1800)
+        self.assertEqual(io.calls[:14], [("requests", "a.req"), ("run", "quick"), *finish("quick"), ("forget", "a.req"),
+                                         ("requests", "b.req"), ("run", "quick"), *finish("quick"),
+                                         ("forget", "b.req")])
+        self.assertEqual(io.pending, [])
+
+    def test_failed_pass_is_recorded_without_import(self):
+        io = FakeSyncIO(requests=["a.req"], runs=[(1, False, GOOD), (None, True, GOOD)])
+        ci.sync_watch(io, interval=1800)
+        self.assertEqual(io.calls[:12], [("requests", "a.req"), ("run", "quick"), *finish("quick", "exit-1"),
+                                         ("forget", "a.req"), ("requests",), ("run", "periodic"),
+                                         *finish("periodic", "timeout"), ("forget",)])
+
+    def test_import_failure_marks_the_attempt_failed(self):
+        io = FakeSyncIO(imports=[False])
+        ci.sync_watch(io, interval=1800)
+        self.assertEqual(io.calls[:6], [("requests",), ("run", "periodic"), ("lock", True), ("import", False),
+                                        ("record", "periodic", "import-failed"), ("unlock",)])
+
+    def test_import_waits_for_the_lock(self):
+        io = FakeSyncIO(locks=[False, False], stop_after_sleeps=3)
+        ci.sync_watch(io, interval=1800)
+        self.assertEqual(io.calls[:10], [("requests",), ("run", "periodic"), ("lock", False), ("sleep",),
+                                        ("lock", False), ("sleep",), *finish("periodic")])
+
+    def test_stop_during_a_pass_keeps_the_requests(self):
+        io = FakeSyncIO(requests=["a.req"], runs=[None])
+        ci.sync_watch(io, interval=1800)
+        self.assertEqual(io.calls, [("requests", "a.req"), ("run", "quick")])
+        self.assertEqual(io.pending, ["a.req"])
+
+    def test_stop_while_waiting_for_the_lock(self):
+        io = FakeSyncIO(requests=["a.req"], locks=[False, False])
+        ci.sync_watch(io, interval=1800)
+        self.assertEqual(io.calls, [("requests", "a.req"), ("run", "quick"), ("lock", False), ("sleep",),
+                                    ("lock", False)])
+        self.assertEqual(io.pending, ["a.req"])
+
+    def test_stop_that_arrives_while_listing_starts_no_pass(self):
+        io = FakeSyncIO(requests=["a.req"])
+        listing = io.requests
+
+        def stop_while_listing():
+            io.stop = True
+            return listing()
+        io.requests = stop_while_listing
+        ci.sync_watch(io, interval=1800)
+        self.assertEqual(io.calls, [("requests", "a.req")])
+
+    def test_lock_is_released_when_the_import_raises(self):
+        io = FakeSyncIO(requests=["a.req"], imports=[sqlite3.OperationalError("disk I/O error")])
+        with self.assertRaises(sqlite3.OperationalError):
+            ci.sync_watch(io, interval=1800)
+        self.assertEqual(io.calls[-2:], [("lock", True), ("unlock",)])
+        self.assertEqual(io.pending, ["a.req"])
+
+    def test_quick_passes_do_not_move_the_periodic_schedule(self):
+        def request_once(io):
+            if io.sleeps == 1:
+                io.pending.append("a.req")
+        io = FakeSyncIO(stop_after_sleeps=2, on_sleep=request_once)
+        ci.sync_watch(io, interval=6)
+        self.assertEqual([c[1] for c in io.calls if c[0] == "run"], ["periodic", "quick", "periodic"])
+
+
+class SyncInterleavingTest(unittest.TestCase):
+    """כל סדרי האירועים עד עומק חסום, על sync_watch עצמו: בקשות, עצירה, תוצאות, נעילה וייבוא."""
+    DEPTH = 11
+
+    def test_every_order_serves_requests_with_a_later_pass(self):
+        explored, stack = 0, [[]]
+        while stack:
+            env = ExploreIO(stack.pop(), self.DEPTH)
+            try:
+                ci.sync_watch(env, interval=5)
+            except ExploreDone:
+                pass
+            env.check(self)
+            stack.extend(env.branches())
+            explored += 1
+        self.assertGreater(explored, 1000)
+
+
+class ExploreDone(Exception):
+    pass
+
+
+class ExploreIO:
+    """סביבה שכל הכרעה בה נבחרת לפי prefix; מעבר לעומק נבחרת ברירת המחדל: אין אירוע, הצלחה."""
+
+    def __init__(self, prefix, depth):
+        self.prefix, self.depth = prefix, depth
+        self.taken, self.widths = [], []
+        self.t, self.steps = 0, 0
+        self.created, self.pending = {}, []
+        self.stop = self.held = False
+        self.stop_chosen = False
+        self.last_try = None
+        self.violations = []
+
+    def choose(self, width):
+        i = len(self.taken)
+        pick = self.prefix[i] if i < len(self.prefix) else 0
+        self.taken.append(pick)
+        self.widths.append(width)
+        return pick
+
+    def branches(self):
+        out = []
+        for i in range(len(self.prefix), min(len(self.taken), self.depth)):
+            out += [self.taken[:i] + [k] for k in range(1, self.widths[i])]
+        return out
+
+    def step(self):
+        self.steps += 1
+        if self.steps > 400:
+            self.violations.append("אין התקדמות")
+            raise ExploreDone
+
+    def external(self):
+        pick = self.choose(3)
+        if pick == 1:
+            name = f"r{len(self.created)}.req"
+            self.created[name] = self.t + 0.5
+            self.pending.append(name)
+        elif pick == 2:
+            self.stop = self.stop_chosen = True
+
+    def now(self):
+        self.t += 1
+        return self.t
+
+    def stopping(self):
+        return self.stop
+
+    def sleep(self, seconds):
+        self.step()
+        self.t += seconds
+        if len(self.taken) >= self.depth and not self.pending and not self.stop:
+            raise ExploreDone                    # שקט מעבר לעומק: אין עוד מה לבדוק
+        self.external()
+
+    def requests(self):
+        self.step()
+        self.external()
+        return list(self.pending)
+
+    def run_pass(self, spec):
+        self.step()
+        if self.stop_chosen:
+            self.violations.append("ריצה התחילה אחרי עצירה")
+        self.external()
+        if self.stop:
+            return None
+        return (0, False, GOOD) if self.choose(2) == 0 else (1, False, GOOD)
+
+    def lock(self):
+        self.step()
+        if self.held:
+            self.violations.append("נעילה כפולה")
+        self.held = self.choose(2) == 0
+        return self.held
+
+    def unlock(self):
+        if not self.held:
+            self.violations.append("שחרור בלי נעילה")
+        self.held = False
+
+    def import_rcs(self):
+        if not self.held:
+            self.violations.append("ייבוא בלי נעילה")
+        return self.choose(2) == 0
+
+    def record(self, kind, keys, summary):
+        if not self.held:
+            self.violations.append("רישום בלי נעילה")
+        self.last_try = keys["last_sync_try_ms"] / 1000
+
+    def forget(self, names):
+        for name in names:
+            if self.last_try is None or not self.created[name] < self.last_try:
+                self.violations.append(f"{name} נמחקה בלי ריצה שהתחילה אחריה")
+            self.pending.remove(name)
+
+    def check(self, test):
+        if not self.stop_chosen and self.pending:
+            self.violations.append("בקשה נשארה בלי ריצה")
+        if self.held:
+            self.violations.append("הנעילה לא שוחררה")
+        test.assertEqual(self.violations, [], self.taken)
+
+
+FAKE_GMCLI = textwrap.dedent("""\
+    #!/bin/sh
+    echo "$@" > "$FAKE_GM_DIR/args"
+    case "$FAKE_GM_MODE" in
+      ok) echo "Connecting to Google Messages relay..." >&2
+          echo '{"level":"info","conversations":5,"messages":12,"message":"Imported recent conversation history"}' >&2 ;;
+      unpaired) exit 3 ;;
+      slow) trap 'echo term > "$FAKE_GM_DIR/mark"; exit 143' TERM
+            sleep 30 & wait ;;
+      stubborn) trap '' TERM
+                sleep 30 ;;
+    esac
+""")
+
+
+class GmcliSyncAdapterTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="comms-index-sync-")
+        self.d = Path(self.tmp.name)
+        self.gmcli = self.d / "bin" / "gmcli"
+        self.gmcli.parent.mkdir()
+        self.gmcli.write_text(FAKE_GMCLI)
+        self.gmcli.chmod(0o755)
+        os.environ["FAKE_GM_DIR"] = str(self.d)
+        self.cfg = {"db_path": str(self.d / "state" / "comms.db"),
+                    "rcs": {"account": "google", "db": str(self.d / "gmcli.db")}}
+        self.io = ci.GmcliSync(self.cfg, gmcli=str(self.gmcli))
+        self.io.grace, self.io.poll = 0.5, 0.02
+
+    def tearDown(self):
+        os.environ.pop("FAKE_GM_MODE", None)
+        os.environ.pop("FAKE_GM_DIR", None)
+        self.tmp.cleanup()
+
+    def run_mode(self, mode, timeout=5):
+        os.environ["FAKE_GM_MODE"] = mode
+        return self.io.run_pass({"conversations": 5, "recent": 10, "timeout": timeout})
+
+    def test_pass_reads_counts_and_runs_read_only(self):
+        self.assertEqual(self.run_mode("ok"), (0, False, GOOD))
+        self.assertEqual((self.d / "args").read_text().split(),
+                         ["--read-only", "--json", "sync", "--conversations", "5", "--recent", "10"])
+        self.assertEqual(self.run_mode("unpaired")[:2], (3, False))
+
+    def test_timeout_ends_the_pass_with_term(self):
+        code, timed_out, _ = self.run_mode("slow", timeout=0.3)
+        self.assertEqual((code, timed_out), (143, True))
+        self.assertEqual((self.d / "mark").read_text().strip(), "term")
+
+    def test_pass_that_ignores_term_is_killed_after_the_grace(self):
+        code, timed_out, _ = self.run_mode("stubborn", timeout=0.2)
+        self.assertEqual((code, timed_out), (-9, True))
+
+    def test_stop_ends_the_pass_and_returns_nothing(self):
+        import threading
+        timer = threading.Timer(0.3, lambda: setattr(self.io, "stop", True))
+        timer.start()
+        try:
+            self.assertIsNone(self.run_mode("slow"))
+        finally:
+            timer.cancel()
+        self.assertEqual((self.d / "mark").read_text().strip(), "term")
+
+    def test_missing_binary(self):
+        self.io.gmcli = str(self.d / "none")
+        self.assertEqual(self.run_mode("ok"), (127, False, ci.gm_sync_summary([])))
+
+    def test_requests_lists_only_finished_request_files(self):
+        Path(self.io.dir).mkdir(parents=True)
+        for name in ("b.req", "a.req", ".tmp-c", "d.txt"):
+            (Path(self.io.dir) / name).touch()
+        self.assertEqual(self.io.requests(), ["a.req", "b.req"])
+        self.io.forget(["a.req", "gone.req"])
+        self.assertEqual(self.io.requests(), ["b.req"])
+
+    def test_lock_is_the_update_lock(self):
+        held = ci.try_lock(self.cfg["db_path"])
+        self.assertIsNotNone(held)
+        try:
+            self.assertFalse(self.io.lock())
+        finally:
+            os.close(held)
+        self.assertTrue(self.io.lock())
+        self.assertIsNone(ci.try_lock(self.cfg["db_path"]))
+        self.io.unlock()
+
+    def test_import_and_record_show_in_status(self):
+        make_gmcli(self.d / "gmcli.db", [("m2", "c1", "p1", "הודעת RCS חדשה", 1767254500 * 1000, 0)])
+        self.assertTrue(self.io.lock())
+        self.assertTrue(self.io.import_rcs())
+        now = time.time()
+        self.io.record("quick", ci.sync_state(now - 7, now, True, ""), GOOD)
+        self.io.unlock()
+        Path(self.io.dir).mkdir()
+        (Path(self.io.dir) / "x.req").touch()
+        cfg = self.d / "config.json"
+        cfg.write_text(json.dumps(self.cfg))
+        env = {**os.environ, "COMMS_INDEX_CONFIG": str(cfg), "HOME": str(self.d)}
+        r = subprocess.run([sys.executable, str(TOOL), "status"], env=env, text=True, capture_output=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("rcs/google: 1 הודעות", r.stdout)
+        self.assertIn("סנכרון עם הטלפון: הצליח לפני", r.stdout)
+        self.assertIn("בקשות סנכרון ממתינות: 1", r.stdout)
+        r = subprocess.run([sys.executable, str(TOOL), "status", "--json"], env=env, text=True, capture_output=True)
+        rcs = json.loads(r.stdout)["sources"][0]
+        self.assertEqual((rcs["last_sync_error"], rcs["last_sync_ok_ms"]), ("", rcs["last_sync_try_ms"]))
+
+    def test_sync_watch_serves_a_request_and_stops_on_term(self):
+        import signal, time as clock
+        make_gmcli(self.d / "gmcli.db", [("m2", "c1", "p1", "הודעת RCS חדשה", 1767254500 * 1000, 0)])
+        cfg = self.d / "config.json"
+        cfg.write_text(json.dumps(self.cfg))
+        env = {**os.environ, "COMMS_INDEX_CONFIG": str(cfg), "HOME": str(self.d), "FAKE_GM_MODE": "ok",
+               "PATH": f"{self.gmcli.parent}:{os.environ['PATH']}"}
+        proc = subprocess.Popen([sys.executable, str(TOOL), "sync-watch"], env=env, text=True,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            requests = Path(self.io.dir)
+            deadline = clock.monotonic() + 10
+            while not requests.is_dir() and clock.monotonic() < deadline:
+                clock.sleep(0.05)
+            asked = int(clock.time() * 1000)
+            (requests / "agent.req").touch()
+            served = None
+            while clock.monotonic() < deadline:
+                if os.path.exists(self.cfg["db_path"]):
+                    with closing(sqlite3.connect(self.cfg["db_path"])) as con:
+                        row = con.execute("select value from state where source='rcs' and key='last_sync_try_ms'").fetchone()
+                    if row and int(row[0]) >= asked and not (requests / "agent.req").exists():
+                        served = int(row[0])
+                        break
+                clock.sleep(0.05)
+            self.assertIsNotNone(served, "הבקשה לא קיבלה ריצה")
+            proc.send_signal(signal.SIGTERM)
+            out, err = proc.communicate(timeout=5)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate()
+        self.assertEqual(proc.returncode, 0, err)
+        self.assertIn("gmcli periodic: הצליח · 5 שיחות · 12 הודעות", out)
+        self.assertIn("gmcli quick: הצליח", out)
+        self.assertNotIn("הודעת RCS חדשה", out + err)
+
 
 
 if __name__ == "__main__":

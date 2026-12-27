@@ -6,7 +6,7 @@
 
 קונפיג: ~/.config/comms-index/config.json (ראו config.example.json). ‏README באותה תיקייה.
 """
-import argparse, fcntl, hashlib, json, os, re, shlex, sqlite3, subprocess, sys, tempfile, time
+import argparse, fcntl, hashlib, json, os, re, shlex, signal, sqlite3, subprocess, sys, tempfile, time
 from contextlib import closing
 
 HOME = os.path.expanduser("~")
@@ -153,13 +153,22 @@ def open_db(path):
     return con
 
 
-def take_lock(db_path):
-    """ריצה אחת בכל פעם. טיימר שחופף לריצה ידנית מדלג — זה תקין, לא תקלה."""
+def try_lock(db_path):
+    """נעילת הכתיבה בלי המתנה: fd כשהתקבלה, None כשריצה אחרת מחזיקה בה."""
     os.makedirs(os.path.dirname(db_path), mode=0o700, exist_ok=True)
     fd = os.open(db_path + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
+        os.close(fd)
+        return None
+    return fd
+
+
+def take_lock(db_path):
+    """ריצה אחת בכל פעם. טיימר שחופף לריצה ידנית מדלג — זה תקין, לא תקלה."""
+    fd = try_lock(db_path)
+    if fd is None:
         print("comms-index: ריצה אחרת פעילה — דילוג", file=sys.stderr)
         sys.exit(0)
     return fd
@@ -677,6 +686,217 @@ def cmd_pull(cfg, args):
     return 0
 
 
+# ── סנכרון Google Messages ───────────────────────────────────────────────
+# כל עוד gmcli מחובר, השירות של Messages for Web בטלפון מחזיק את הטלפון ער. לכן אין
+# חיבור קבוע: ריצה מלאה פעם בכמה דקות, וריצה קצרה כשסוכן מבקש (ask --comms --sync).
+# ההחלטות בפונקציות הטהורות, sync_watch מתזמר, ו-GmcliSync מדבר עם gmcli, הקבצים וה-DB.
+
+SYNC_PASSES = {"quick": {"conversations": 5, "recent": 10, "timeout": 60},
+               "periodic": {"conversations": 25, "recent": 50, "timeout": 240}}
+GMCLI_UNPAIRED = 3                       # gmcli: החיבור לחשבון נותק, צריך gmcli auth מחדש
+
+
+def sync_dir(cfg):
+    """תיקיית הבקשות. ‏ask-web יוצר בה קובץ ‎.req‏ ריק לכל בקשה, ולכן שני הצדדים גוזרים אותה כך."""
+    return os.path.join(os.path.dirname(cfg["db_path"]), "sync-requests")
+
+
+def sync_next(pending, now, next_periodic):
+    """איזו ריצה להתחיל עכשיו. בקשה קודמת לריצה המלאה, כי סוכן מחכה לה."""
+    if pending:
+        return "quick"
+    if now >= next_periodic:
+        return "periodic"
+    return None
+
+
+def gm_sync_summary(lines):
+    """הספירות מיומן ה-JSON של gmcli sync. תוכן הודעות לא נקרא ולא נשמר."""
+    out = {"imported": False, "conversations": 0, "messages": 0, "failed": False}
+    for line in lines:
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        if event.get("message") == "Imported recent conversation history":
+            out.update(imported=True, conversations=int(event.get("conversations") or 0),
+                       messages=int(event.get("messages") or 0))
+        elif event.get("message") == "Conversation import failed":
+            out["failed"] = True
+    return out
+
+
+def sync_classify(code, timed_out, summary):
+    """(הצליח, סיבה). ‏gmcli יוצא ב-0 גם כשרשימת השיחות לא נטענה, ולכן נבדק גם הסיכום."""
+    if timed_out:
+        return False, "timeout"
+    if code == GMCLI_UNPAIRED:
+        return False, "unpaired"
+    if code != 0:
+        return False, f"exit-{code}"
+    if summary["failed"] or not summary["imported"]:
+        return False, "no-history"
+    if not summary["conversations"]:
+        return False, "no-conversations"
+    return True, ""
+
+
+def sync_state(started, finished, ok, reason):
+    """מפתחות ה-state של rcs. ‏ask --sync ממתין עד ש-last_sync_try_ms אינו מוקדם מרגע הבקשה."""
+    keys = {"last_sync_try_ms": int(started * 1000), "last_sync_done_ms": int(finished * 1000),
+            "last_sync_error": "" if ok else reason}
+    if ok:
+        keys["last_sync_ok_ms"] = int(started * 1000)
+    return keys
+
+
+def sync_watch(io, interval, passes=SYNC_PASSES, tick=1.0):
+    """ריצה אחת של gmcli בכל פעם. בקשה נמחקת רק אחרי ריצה שהתחילה אחריה, ואחרי רישום התוצאה שלה."""
+    next_periodic = io.now()                    # ריצה מלאה מיד בהפעלה
+    while True:
+        names = io.requests()
+        started = io.now()                      # אחרי הרשימה: כל בקשה שבה קדמה לריצה
+        kind = sync_next(bool(names), started, next_periodic)
+        if io.stopping():                       # אחרי הרשימה, כדי שעצירה שהגיעה בזמנה לא תתחיל ריצה
+            return
+        if kind is None:
+            io.sleep(tick)
+            continue
+        if kind == "periodic":
+            next_periodic = started + interval
+        result = io.run_pass(passes[kind])
+        if result is None:                      # נעצר באמצע. הבקשות נשארות לריצה הבאה
+            return
+        ok, reason = sync_classify(*result)
+        while not io.lock():
+            if io.stopping():
+                return
+            io.sleep(tick)
+        try:
+            if ok and not io.import_rcs():
+                ok, reason = False, "import-failed"
+            io.record(kind, sync_state(started, io.now(), ok, reason), result[2])
+        finally:
+            io.unlock()
+        io.forget(names)
+
+
+class GmcliSync:
+    """המתאמים של sync-watch: תיקיית הבקשות, הרצת gmcli, נעילת הכתיבה והאינדקס."""
+    grace = 10                                  # שניות ל-gmcli להתנתק מהטלפון אחרי TERM
+    poll = 0.2
+
+    def __init__(self, cfg, gmcli="gmcli"):
+        self.cfg, self.gmcli = cfg, gmcli
+        self.dir = sync_dir(cfg)
+        self.stop = False
+        self.fd = None
+
+    def now(self):
+        return time.time()
+
+    def stopping(self):
+        return self.stop
+
+    def sleep(self, seconds):
+        time.sleep(seconds)
+
+    def requests(self):
+        try:
+            return sorted(name for name in os.listdir(self.dir) if name.endswith(".req"))
+        except OSError:
+            return []
+
+    def forget(self, names):
+        for name in names:
+            try:
+                os.unlink(os.path.join(self.dir, name))
+            except FileNotFoundError:
+                pass
+
+    def run_pass(self, spec):
+        """ריצת gmcli אחת: (קוד, חרג מהזמן, סיכום), או None כשהתבקשה עצירה."""
+        cmd = [self.gmcli, "--read-only", "--json", "sync",
+               "--conversations", str(spec["conversations"]), "--recent", str(spec["recent"])]
+        with tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace") as log:
+            try:
+                proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=log)
+            except OSError:
+                return 127, False, gm_sync_summary([])
+            deadline = time.monotonic() + spec["timeout"]
+            stopped = timed_out = False
+            while proc.poll() is None:
+                stopped, timed_out = self.stop, time.monotonic() >= deadline
+                if stopped or timed_out:
+                    self.end(proc)
+                    break
+                time.sleep(self.poll)
+            if stopped:
+                return None
+            log.seek(0)
+            return proc.returncode, timed_out, gm_sync_summary(log)
+
+    def end(self, proc):
+        # TERM תחילה: gmcli מתנתק מהממסר כמו בעצירה רגילה, שאחריה נמדד שהשירות בטלפון נעצר.
+        proc.terminate()
+        try:
+            proc.wait(self.grace)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+    def lock(self):
+        self.fd = try_lock(self.cfg["db_path"])
+        return self.fd is not None
+
+    def unlock(self):
+        os.close(self.fd)
+        self.fd = None
+
+    def import_rcs(self):
+        try:
+            with closing(open_db(self.cfg["db_path"])) as con:
+                return update_rcs(self.cfg, con, False, True)
+        except sqlite3.Error as e:
+            print(f"comms-index: ייבוא rcs נכשל: {e}", file=sys.stderr)
+            return False
+
+    def record(self, kind, keys, summary):
+        try:
+            with closing(open_db(self.cfg["db_path"])) as con:
+                state_set(con, "rcs", self.cfg["rcs"]["account"], **keys)
+                con.commit()
+        except sqlite3.Error as e:
+            print(f"comms-index: רישום הסנכרון נכשל: {e}", file=sys.stderr)
+        took = (keys["last_sync_done_ms"] - keys["last_sync_try_ms"]) / 1000
+        verdict = f"נכשל ({keys['last_sync_error']})" if keys["last_sync_error"] else "הצליח"
+        print(f"gmcli {kind}: {verdict} · {summary['conversations']} שיחות · "
+              f"{summary['messages']} הודעות · {took:.1f}s", flush=True)
+
+
+def cmd_sync_watch(cfg, args):
+    if not cfg.get("rcs"):
+        die("אין rcs בקונפיג")
+    if args.every < 1:
+        die("--every חייב להיות חיובי")
+    io = GmcliSync(cfg)
+    os.makedirs(io.dir, mode=0o700, exist_ok=True)
+
+    def stop(*_):
+        io.stop = True
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    print(f"comms-index sync-watch: ריצה מלאה כל {args.every} דקות, ריצה קצרה לבקשות ב-{io.dir}", flush=True)
+    sync_watch(io, args.every * 60)
+    return 0
+
+
+def ms_age(value):
+    return fmt_age(int(value) / 1000 if value else None)
+
+
 def fmt_age(ts):
     if not ts:
         return "אף פעם"
@@ -718,6 +938,13 @@ def cmd_status(cfg, args):
                 print(f"     ⚠️  שגיאה אחרונה בטלפון: {st['phone_last_error'][:300]}")
             if st.get("phone_warning"):
                 print(f"     ⚠️  הודעות בלי כתובת שולח לא נקראו: {st['phone_warning'][:300]}")
+        if s == "rcs" and st.get("last_sync_try_ms"):
+            error = st.get("last_sync_error")
+            print(f"     סנכרון עם הטלפון: הצליח {ms_age(st.get('last_sync_ok_ms'))}"
+                  f" · ניסיון אחרון {ms_age(st['last_sync_try_ms'])}" + (f" ⚠️  {error}" if error else ""))
+    if cfg.get("rcs") and os.path.isdir(sync_dir(cfg)):
+        waiting = len([name for name in os.listdir(sync_dir(cfg)) if name.endswith(".req")])
+        print(f"  בקשות סנכרון ממתינות: {waiting}")
     return 0
 
 
@@ -807,10 +1034,12 @@ def main():
     i = sub.add_parser("sms-install", help="התקנת הארכיון בטלפון ורישום משימה מתוזמנת")
     i.add_argument("--route", choices=("ssh", "adb"))
     i.add_argument("--no-job", action="store_true", help="בלי רישום משימה")
+    w = sub.add_parser("sync-watch", help="סנכרון Google Messages: ריצה מלאה תקופתית וריצה קצרה לבקשות ask --sync")
+    w.add_argument("--every", type=int, default=30, metavar="MIN", help="דקות בין ריצות מלאות (30)")
     args = p.parse_args()
     cfg = load_config()
-    return {"update": cmd_update, "pull-sms": cmd_pull, "status": cmd_status,
-            "rebuild": cmd_rebuild, "sms-install": cmd_sms_install}[args.cmd](cfg, args)
+    return {"update": cmd_update, "pull-sms": cmd_pull, "status": cmd_status, "rebuild": cmd_rebuild,
+            "sms-install": cmd_sms_install, "sync-watch": cmd_sync_watch}[args.cmd](cfg, args)
 
 
 if __name__ == "__main__":

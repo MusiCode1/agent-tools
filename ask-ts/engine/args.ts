@@ -41,7 +41,7 @@ export function requireSource(source: Source, sources: readonly Source[] | null)
 const filterSources = {
   project: ["sessions"], cli: ["sessions"], role: ["sessions"],
   since: ["sessions", "comms"], channel: ["comms"], chat: ["comms"],
-  sender: ["comms"], until: ["comms"], live: ["comms"],
+  sender: ["comms"], until: ["comms"], live: ["comms"], sync: ["comms"],
   all_matches: ["sessions"],
   kind: ["knowledge"], space: ["knowledge"], entity: ["knowledge"],
   lifecycle: ["knowledge"], runbooks: ["knowledge"],
@@ -85,6 +85,7 @@ export interface SearchArgs {
   sender: string | null;
   until: string | null;
   live: boolean;
+  sync: boolean;
   limit: number;
   context: number;
   project: string | null;
@@ -116,7 +117,7 @@ type Options = Record<string, Option>;
 
 const searchOptions: Options = {};
 for (const name of [...SOURCES, "runbooks", "original", "document-media", "all-matches",
-  "live", "no-word", "stem", "json", "compact", "status"]) {
+  "live", "sync", "no-word", "stem", "json", "compact", "status"]) {
   searchOptions["--" + name] = { key: name.replaceAll("-", "_"), type: "flag" };
 }
 for (const name of ["kind", "space", "entity", "lifecycle", "document-since", "src", "channel",
@@ -407,7 +408,7 @@ export function parseArgs(argv: string[], sources: readonly Source[] | null): Co
     src: null, intent: null, runbooks: false, kind: null, space: null, entity: null, lifecycle: null,
     original: false, document_media: false, document_since: null, document_proof_prefix: [],
     all_matches: false, max_output: 320000, channel: null, chat: null,
-    sender: null, until: null, live: false, limit: 0, context: 12, project: null, cli: null, role: null,
+    sender: null, until: null, live: false, sync: false, limit: 0, context: 12, project: null, cli: null, role: null,
     since: null, no_word: false, stem: false, json: false, compact: false, status: false, ...values,
   };
   if (args.status && (args.term !== null || args.intent ||
@@ -439,6 +440,7 @@ export function parseArgs(argv: string[], sources: readonly Source[] | null): Co
   }
   if (reading_comms && !(args.chat || args.sender)) parserError("קריאת הודעות בלי מונח דורשת --chat או --from");
   if (!reading_comms && args.live) parserError("--live מיועד לקריאת הודעות בלי מונח חיפוש");
+  if (args.sync && args.live) parserError("--sync מסנכרן את Google Messages, ו־--live קורא את ווטסאפ ישירות");
   args.limit ||= reading_comms ? 20 : 8;
   return { ...args, used, excluded, ignored, knowledge_options, reading_comms, bounds };
 }

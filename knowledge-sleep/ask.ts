@@ -11,7 +11,7 @@ const WITH_VALUE = new Set(["-n", "--limit", "--context", "--kind", "--space", "
   "--role", "--since", "--until", "--channel", "--chat", "--from", "--max-output", "--max-output-bytes", "--document-media", "--document-since"]);
 
 const PLAIN = new Set(["--knowledge", "--sessions", "--howto", "--troubleshoot", "--facts", "--decisions", "--docs", "--code", "--history", "--runbooks",
-  "--original", "--all-matches", "--live", "--no-word", "--stem", "--json", "--compact"]);
+  "--original", "--all-matches", "--live", "--sync", "--no-word", "--stem", "--json", "--compact"]);
 /** Only the name of a flag that `ask` has may be repeated. Anything else is text that somebody wrote. */
 export const isFlag = (name: string) => WITH_VALUE.has(name) || PLAIN.has(name);
 

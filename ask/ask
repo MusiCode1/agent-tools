@@ -3387,7 +3387,7 @@ def main():
         epilog="""מסננים לפי מקור
   knowledge  --runbooks --kind --space --entity --lifecycle, או תחביר שדות של Recoll
   sessions   --project --cli --role --since --all-matches
-  comms      --channel --chat --from --since --until --live
+  comms      --channel --chat --from --since --until --live --sync
   diary      תחביר שדות של Recoll
 
 ברירת מחדל: knowledge + sessions. מקורות פרטיים נבחרים במפורש.
@@ -3420,6 +3420,8 @@ def main():
     p.add_argument("--from", dest="sender", metavar="X", help="בהודעות: שם, מספר או מזהה שולח")
     p.add_argument("--until", metavar="YYYY-MM-DD", help="בהודעות: עד סוף היום המצוין")
     p.add_argument("--live", action="store_true", help="קריאה בלי מונח ממאגר ווטסאפ המקומי דרך wacli --read-only")
+    p.add_argument("--sync", action="store_true",
+                   help="בהודעות: סנכרון Google Messages מהטלפון לפני הקריאה, עד 60 שניות. SMS חדש נכנס לערוץ rcs")
     p.add_argument("-n", "--limit", type=int, metavar="N", help="תוצאות לכל מקור (8 בחיפוש, 20 בקריאת הודעות)")
     p.add_argument("--context", type=int, default=12, metavar="W",
                    help="מילות הקשר סביב המילה (12). 4≈50 תווים · 30≈500. "
@@ -3473,6 +3475,8 @@ def main():
                                data.get("warnings", []), data.get("warning_details", []), data["status"],
                                truncated=bool(data.get("output_truncated")))
         return int(reply.get("code", 1))
+    if args.sync:
+        p.error("--sync זמין רק דרך שרת ask (ASK_REMOTE)")
     bounds = (None, None)
     if args.since or args.until:
         bounds = timestamp_limits(args.since, args.until)

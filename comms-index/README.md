@@ -6,6 +6,7 @@
 comms-index update [--source all|wa|sms|rcs] [--force-pull] [--refresh] [--no-pull] [--allow-shrink]
 comms-index pull-sms [--refresh]        # משיכת ארכיון ה-SMS מהטלפון עכשיו
 comms-index status [--json]
+comms-index sync-watch [--every 30]     # gmcli: ריצה מלאה כל 30 דקות, וריצה קצרה לכל ask --sync
 comms-index rebuild                     # בנייה מחדש מהמקורות המקומיים, בלי משיכה
 comms-index sms-install [--route ssh|adb] [--no-job]
 ```
@@ -54,9 +55,21 @@ Messages for Web ושומר ב־SQLite. ‏`comms-index` קורא את ה־DB ש
   התאמה בארכיון ה־SMS: אותו גוף, בהפרש של עד שתי דקות. בפועל אלה RCS ו־MMS.
 - **צימוד:** חשבון Google עם אישור אימוג'י בטלפון. אפשר להעביר את ה־cookies של
   פרופיל דפדפן מחובר דרך `gmcli auth --cookies-file -`, בצינור ובלי קובץ.
-- **שירות:** ‏`systemd/gmcli-sync.service` מריץ `gmcli --read-only sync --follow`.
-  Google מנתקת צימוד אחרי כ־14 ימים בלי פעילות. קוד יציאה 3 פירושו התנתקות מהחשבון,
-  והשירות לא מופעל מחדש במקרה כזה.
+- **שירות:** ‏`comms-index sync-watch` (ב־`systemd/gmcli-sync.service`) מריץ
+  `gmcli --read-only sync` בריצות קצובות, ולא בחיבור קבוע. חיבור קבוע מחזיק את
+  שירות הממסר של Google Messages בטלפון פעיל כל הזמן, ומונע מהטלפון לישון.
+  - ריצה מלאה בהפעלה ואחר כך כל 30 דקות: 25 השיחות האחרונות, ועד 50 הודעות בכל אחת.
+  - ריצה קצרה לכל בקשה של `ask --sync`: 5 שיחות ועד 10 הודעות בכל אחת. בקשה היא קובץ
+    ריק `<uuid>.req` בתיקייה `sync-requests` שליד `comms.db`.
+  - רק ריצה אחת בכל פעם. בקשה שהגיעה באמצע ריצה מקבלת ריצה משלה, והקובץ שלה נמחק רק
+    אחרי שנרשמה ריצה שהתחילה אחריה.
+  - אחרי ריצה מוצלחת ההודעות מיובאות לאינדקס מיד. התוצאה נרשמת ב־`state`, ו־`status`
+    מציג אותה: `last_sync_try_ms`, ‏`last_sync_ok_ms`, ‏`last_sync_error`.
+  - ⚠️ ריצה אוספת רק את ההודעות האחרונות בכל שיחה. הודעה בשיחה שקיבלה יותר מ־50 הודעות
+    בין שתי ריצות מלאות לא תיכנס לאינדקס עד `gmcli history backfill` לאותה שיחה.
+  - Google מנתקת צימוד אחרי כ־14 ימים בלי פעילות, והריצה התקופתית שומרת עליו. קוד
+    יציאה 3 של `gmcli` פירושו התנתקות מהחשבון. הוא נרשם כשגיאה `unpaired`, ו־`ask`
+    מזהיר עליו.
 - **היסטוריה:** ‏`gmcli history backfill --chat <id>` לכל שיחה.
 
 ⚠️ ‏`gmcli` v1.3.0 בנוי על libgm `v0.2608.0`. גרסאות Google Messages מסוף 2026 דוחות
