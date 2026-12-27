@@ -140,6 +140,18 @@ class FileMode(unittest.TestCase):
             for table in ("messages_fts", "messages_words_fts"):
                 self.assertEqual(db.execute(f"SELECT count(*) FROM {table}_docsize").fetchone(), (3,))
 
+    def test_legacy_image_markers_preserve_dialogue_after_the_marker(self):
+        messages = [{"role": "user", "content": body} for body in (
+            "[Image: sample]",
+            "[Image: sample A]\n[Image: sample B]",
+            "[Image] with dialogue",
+            "[Image: sample]\nwith dialogue",
+        )]
+        self.rebuild(SESSION, messages, self.env | {"SESSIONS_DB_URL": self.file_db.as_uri()})
+        with closing(sqlite3.connect(self.file_db)) as db:
+            self.assertEqual(db.execute("SELECT seq,text FROM messages ORDER BY seq").fetchall(),
+                             [(2, messages[2]["content"]), (3, messages[3]["content"])])
+
     def test_capture_tool_inputs_from_rollout_and_expire_only_trail(self):
         from datetime import datetime, timezone
 

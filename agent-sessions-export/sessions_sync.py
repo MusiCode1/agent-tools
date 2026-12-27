@@ -45,10 +45,20 @@ SESS = "session_id machine cli project cwd title started_at ended_at model model
 MSGS = "id content_hash session_id seq role model ts parent_id text extra heavy updated_at".split()
 TOOLS = 'id session_id seq ts tool summary stage_updated_at'.split()
 STAGED_SESSIONS = " and s.title is not 'Guardian review'"
+LEGACY_IMAGE_ONLY = """(instr(m.text, '[Image:') = 1 AND EXISTS (
+    WITH RECURSIVE markers(rest) AS (
+        SELECT m.text UNION ALL
+        SELECT ltrim(substr(rest, instr(rest, ']') + 1), ' '||char(9)||char(10)||char(13))
+        FROM markers WHERE instr(rest, '[Image:') = 1 AND instr(rest, ']') > 7
+          AND instr(substr(rest, 1, instr(rest, ']')), char(10)) = 0
+          AND instr(substr(rest, 1, instr(rest, ']')), char(13)) = 0
+    ) SELECT 1 FROM markers WHERE rest = ''
+))"""
 STAGED_MESSAGES = (" and (m.role is null or m.role not in ('control','tool','developer','system','synthetic'))"
                    " and length(m.text) > 0"
                    + "".join(f" and instr(m.text, '{prefix}') <> 1" for prefix in
-                             ("[Tool:", "[tool_result:", "[thinking:", "[redacted_thinking:", "[reasoning:", "[image")))
+                             ("[Tool:", "[tool_result:", "[thinking:", "[redacted_thinking:", "[reasoning:", "[image"))
+                   + " and not " + LEGACY_IMAGE_ONLY)
 TEXT = set("session_id machine cli project cwd title model model_provider parent_session_id usage meta "
            "id content_hash role parent_id text extra".split())
 INDEXED = (b"user", b"assistant")
