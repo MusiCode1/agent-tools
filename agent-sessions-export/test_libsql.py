@@ -781,6 +781,35 @@ await db.close();
             self.assertEqual(con.execute("SELECT title FROM sessions ORDER BY session_id").fetchall(),
                              [("Aged",), ("Batch",)])
 
+    def test_staged_tool_trail_reclaims_acknowledged_rows_outside_overlap(self):
+        from datetime import datetime, timezone
+
+        stage = self.temp / "tool-stage.sqlite"
+        cursor = int(time.time() * 1000)
+        stamp = datetime.fromtimestamp(cursor / 1000, timezone.utc).isoformat()
+        env = self.env | {"SESSIONS_TOOL_TRAIL": "1", "SESSIONS_TOOL_TRAIL_SINCE": str(cursor - 1000)}
+        opener = f'import {{ SessionsDb }} from "./db.ts"; const db = await SessionsDb.open({json.dumps(str(stage))}, 4);'
+        self.cli(BUN, "-e", opener + f"""
+            await db.upsertSession({json.dumps(SESSION)}, [
+              {{ role: "user", content: "Question", created_at: {json.dumps(stamp)} }},
+              {{ role: "assistant", content: "[Tool: exec]", created_at: {json.dumps(stamp)},
+                 toolTrail: [{{ tool: "older", summary: "delivered" }}, {{ tool: "newer", summary: "replay" }}] }},
+            ]);
+            await db.close();
+        """, env=env)
+        with closing(sqlite3.connect(stage)) as db, db:
+            db.execute("UPDATE tool_trail SET stage_updated_at=? WHERE tool='older'", (cursor - 31 * 60_000,))
+            db.execute("UPDATE tool_trail SET stage_updated_at=? WHERE tool='newer'", (cursor - 10 * 60_000,))
+        self.cli(BUN, "-e", opener + f'await db.drainStage({cursor}, "local"); await db.close();', env=env)
+        with closing(sqlite3.connect(stage)) as db:
+            self.assertEqual(db.execute("SELECT tool,summary FROM tool_trail").fetchall(), [("newer", "replay")])
+            self.assertEqual(db.execute("SELECT text FROM messages").fetchall(), [("Question",)])
+            self.assertEqual(db.execute("SELECT value FROM export_state WHERE key='staging:replay_floor'").fetchone(),
+                             (str(cursor - 30 * 60_000),))
+        rejected = self.cli(BUN, "-e", opener + f'await db.drainStage({cursor - 31 * 60_000}, "local");',
+                            env=env, ok=False)
+        self.assertIn("below replay floor", rejected.stderr)
+
     def test_stage_mutable_prefix_keeps_room_after_merging_old_payload_metadata(self):
         stage = self.temp / "mutable.sqlite"
         cursor = int(time.time() * 1000)

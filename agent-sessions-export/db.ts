@@ -479,7 +479,14 @@ export class SessionsDb {
                 AND session_id IN (SELECT session_id FROM sessions WHERE machine = ?)`,
           args: [cutoff, machine],
         });
-        if (rowsAffected > 0) {
+        // The central copy keeps its TTL. Staging keeps only the replay window
+        // after acknowledgement so delivered tool inputs can free stage pages.
+        const removedTools = trail.length ? (await this.db.execute({
+          sql: `DELETE FROM tool_trail WHERE stage_updated_at <= ?
+                AND session_id IN (SELECT session_id FROM sessions WHERE machine = ?)`,
+          args: [cutoff, machine],
+        })).rowsAffected : 0;
+        if (rowsAffected > 0 || removedTools > 0) {
           await this.saveStageReceipts(reclaimed);
           await this.db.execute({
             sql: "INSERT OR REPLACE INTO export_state(key, value) VALUES (?, ?)",
