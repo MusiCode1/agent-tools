@@ -2769,7 +2769,7 @@ def _show_session(con, sid_frag, jsonout, tools=False):
 
     msgs = session_rows("select role, model, ts, text from messages where session_id = ? order by seq, rowid")
     has_tools = tools and con.execute(
-        "select 1 from sqlite_schema where name = 'tool_trail' and type = 'table'"
+        "select 1 from sqlite_schema where name = 'tool_trail' and type = 'table'", ()
     ).fetchone()
     trail = session_rows("select seq, ts, tool, summary from tool_trail where session_id = ? order by seq, ts, id") if has_tools else []
     if jsonout:

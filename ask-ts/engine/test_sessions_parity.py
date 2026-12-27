@@ -60,6 +60,8 @@ class SessionParity(reference.SessionLookupTest):
             database.executemany("insert into messages values (?, 'user', 'fixture', ?, 'fixture message', ?)",
                                  [(self.target, seq, seq) for seq in range(2, 205)])
             database.execute("insert into messages_fts(messages_fts) values('rebuild')")
+            database.execute("create table tool_trail(id, session_id, seq, ts, tool, summary)")
+            database.execute("insert into tool_trail values(?,?,4,5,'exec','sample input')", ("one", self.target))
         requests = []
         reject = threading.Event()
 
@@ -112,6 +114,10 @@ class SessionParity(reference.SessionLookupTest):
                 result = self.ask("session", "--json", "--", self.target, **env)
                 self.assertEqual(len(json.loads(result.stdout)["messages"]), 204)
                 self.assertEqual(sum("limit ? offset ?" in sql for batch in requests for sql in batch), 4)
+                result = self.ask("session", "--json", "--tools", "--", self.target, **env)
+                self.assertEqual(json.loads(result.stdout)["tool_trail"], [
+                    {"seq": 4, "ts": 5, "tool": "exec", "summary": "sample input"},
+                ])
                 self.assertEqual(self.ask("--sessions", "--status", "--json", **env).returncode, 0)
                 reject.set()
                 self.assertEqual(self.ask("--sessions", "fixture", "--json", **env).returncode, 2)
