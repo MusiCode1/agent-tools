@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Runs from its own folder, so that the .env or bunfig.toml of a project cannot change it.
+set -e
+export PATH="$HOME/.local/bin:$HOME/.bun/bin:$PATH"
+cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+exec bun main.ts "$@"

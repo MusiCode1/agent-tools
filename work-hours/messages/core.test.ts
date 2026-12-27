@@ -4,7 +4,7 @@ import { type DbRow, type T3Row, fromDb, fromT3 } from "./core";
 const own = { prefixes: ["NIGHTLY-JOB"], patterns: [/^Run slice \d+/u] };
 const t3 = (fields: Partial<T3Row>): T3Row => ({ id: "m", thread: "t", at: 1, title: "", project: "", text: "hello", createdBy: "user", origin: "web", automatic: false, ...fields });
 const db = (fields: Partial<DbRow>): DbRow => ({ id: "m", session: "s", at: 1, machine: "host", cli: "codex", title: "", project: "", text: "hello", subagent: false, meta: false, ...fields });
-const kept = (...rows: Partial<DbRow>[]) => fromDb(rows.map(db), ["Already in T3!"], { host: "laptop" }, own).map((m) => m.text);
+const kept = (...rows: Partial<DbRow>[]) => fromDb(rows.map(db), ["Already in T3!"], fromT3([t3({ at: 9_000_000 })], "laptop", own), { host: "laptop", other: "office" }, own).map((m) => m.text);
 
 test("a T3 message counts only when the user wrote it", () => {
   const texts = (...rows: Partial<T3Row>[]) => fromT3(rows.map(t3), "laptop", own).map((m) => m.text);
@@ -24,3 +24,7 @@ test("a repeat within ten minutes is one message, in any input order", () => {
   expect(kept({ text: "go", at: 10 * minute - 1 }, { text: "go", at: 0 })).toEqual(["go"]);
 });
 test("an unknown machine stops the run", () => expect(() => kept({ machine: "new-host" })).toThrow("new-host"));
+test("what T3 handed to a client on the same machine is not a second message", () => {
+  expect(kept({ text: "quote and hello", at: 9_060_000 }, { text: "a minute later", at: 9_060_001 }, { text: "elsewhere", at: 9_000_000, machine: "other" })).toEqual(["elsewhere", "a minute later"]);
+  expect(kept({ text: "check this", title: "Guardian review" })).toEqual([]);
+});

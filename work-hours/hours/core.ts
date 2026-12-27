@@ -70,7 +70,7 @@ export function without(range: Range, covered: Range[]): Range[] {
     [{ from: p.from, to: Math.min(p.to, c.from) }, { from: Math.max(p.from, c.to), to: p.to }].filter((x) => x.from < x.to)), [range]);
 }
 
-export type ProposedRow = { day: number; start: number; end: number; labels: number[]; /** No start was found that is clear of the sheet. */ overlaps: boolean };
+type ProposedRow = { day: number; start: number; end: number; labels: number[]; /** No start was found that is clear of the sheet. */ overlaps: boolean };
 export type Proposal = { rows: ProposedRow[]; /** Time on days that are too short for a row. */ short: number };
 
 /** One row for each day that reaches `minimum`. It starts at the day's first work, and is as long as the counted time. */

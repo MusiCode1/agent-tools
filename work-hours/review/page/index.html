@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="he" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive">
+<title>שעות</title>
+<link rel="stylesheet" href="page.css">
+<script type="module" src="page.js"></script>
+</head>
+<body>
+<div class="page">
+  <header class="topbar">
+    <div>
+      <h1 id="title">שעות</h1>
+      <p class="meta" id="meta">טוען נתונים</p>
+      <p class="meta">אומדן מקומי. ההכרעות שלך נשמרות כאן, והמסך לא כותב לגיליון.</p>
+    </div>
+    <div class="topbar-actions">
+      <button type="button" id="settingsToggle" aria-expanded="false" aria-controls="settingsPanel">הגדרות חישוב<span id="settingsModifiedDot" hidden>, שונו</span></button>
+      <button type="button" id="themeToggle" aria-pressed="false">מצב כהה</button>
+    </div>
+  </header>
+
+  <section class="settings" id="settingsPanel" hidden aria-label="הגדרות חישוב">
+    <div class="settings-head">
+      <div>
+        <h2>הגדרות חישוב</h2>
+        <span class="note">משפיעות על האומדן המקומי בלבד</span>
+      </div>
+      <button type="button" class="link" id="resetSettings" disabled>איפוס לברירת מחדל</button>
+    </div>
+    <div class="settings-grid">
+      <div class="ctl">
+        <label for="gap"><span>סף איחוד הודעות</span><span class="val" id="gapVal"></span></label>
+        <input id="gap" type="range" min="5" max="120">
+        <div class="sub">פער עד הסף מאחד הודעות לאותו בלוק</div>
+      </div>
+      <div class="ctl">
+        <label for="pad"><span>תוספת לכל בלוק</span><span class="val" id="padVal"></span></label>
+        <input id="pad" type="range" min="0" max="45">
+        <div class="sub">מתווספת גם לבלוק של הודעה יחידה</div>
+      </div>
+      <div class="ctl">
+        <label for="from"><span>טווח תאריכים</span></label>
+        <div class="dates">
+          <input id="from" type="date" aria-label="מתאריך">
+          <span class="note">עד</span>
+          <input id="to" type="date" aria-label="עד תאריך">
+        </div>
+        <div class="sub">אופן האומדן: יחסי לפי שיעור הודעות העבודה בחלון</div>
+      </div>
+      <div class="ctl">
+        <label for="zoom"><span>גובה שעה בציר הזמן</span><span class="val" id="zoomVal"></span></label>
+        <input id="zoom" type="range" min="12" max="56" step="2">
+        <div class="sub" id="zoomHint"></div>
+      </div>
+    </div>
+  </section>
+
+  <p class="loading" id="loadingState">טוען את נתוני החודש</p>
+
+  <section class="error" id="errorState" hidden role="alert">
+    <h2>לא ניתן לטעון את נתוני התצוגה</h2>
+    <p id="errorMessage">אירעה שגיאה בטעינת הנתונים.</p>
+    <p class="note">יש לוודא שקובץ הנתונים הוכן לפני הפעלת השרת ולנסות שוב.</p>
+    <button type="button" id="retryLoad">נסה שוב</button>
+  </section>
+
+  <main id="appContent" hidden>
+    <section class="sum" id="summary" aria-live="polite" aria-label="סיכום החודש"></section>
+
+    <section id="reviewPanel" hidden aria-label="שיחות להכרעה">
+      <details id="reviewDetails" open>
+        <summary>
+          <h2 id="reviewHeading">שיחות להכרעה</h2>
+          <span class="count" id="reviewStatusPill"></span>
+          <span class="mirror" id="reviewLiveMirror"></span>
+        </summary>
+        <p class="save-state" id="saveState" role="status" hidden></p>
+        <div class="review-list" id="reviewSessions"></div>
+      </details>
+    </section>
+
+    <section id="draftSection" aria-label="טיוטת שורות חדשות">
+      <div class="head">
+        <h2>שורות להוספה</h2>
+        <span class="count" id="draftCountPill"></span>
+      </div>
+      <div class="tablewrap" id="draftTableWrap">
+        <table id="draftTable"></table>
+      </div>
+      <p class="note" id="draftNote"></p>
+      <div class="empty" id="draftEmpty" hidden>
+        <strong id="draftEmptyTitle"></strong>
+        <p id="draftEmptyHint"></p>
+      </div>
+    </section>
+
+    <section id="timelineSection" aria-label="ציר זמן">
+      <div class="head">
+        <h2>החודש, יום אחרי יום</h2>
+        <div class="tools">
+          <label class="check"><input id="showExisting" type="checkbox" checked><span>מה שכבר בגיליון</span></label>
+          <label class="check"><input id="showOther" type="checkbox"><span>הודעות שאינן עבודה</span></label>
+          <button type="button" class="link" id="jumpNewBtn" hidden>לימים החדשים</button>
+        </div>
+      </div>
+      <div class="legend" id="legend"></div>
+      <div class="chartwrap">
+        <div class="axis" id="axis" aria-hidden="true"></div>
+        <div class="scroller" id="timelineScroller">
+          <div class="cols" id="cols"></div>
+        </div>
+      </div>
+      <p class="note" id="explanation"></p>
+    </section>
+
+    <section id="detail" hidden aria-label="פירוט הודעות">
+      <div class="detail-head">
+        <div>
+          <h2 id="detailTitle"></h2>
+          <div class="note" id="detailHint"></div>
+        </div>
+        <button type="button" class="link" id="closeDetail" aria-label="סגירת ההודעות">סגירה</button>
+      </div>
+      <div class="msglist" id="messageList"></div>
+    </section>
+
+    <div class="more">
+      <section>
+        <details id="blockDetails">
+          <summary>
+            <span>כל החלונות בטווח</span><span class="count" id="blocksCountPill"></span>
+          </summary>
+          <div class="body">
+            <div class="tablewrap"><table id="blocksTable"></table></div>
+          </div>
+        </details>
+      </section>
+
+      <section id="notesSection" hidden>
+        <details>
+          <summary><span>הסתייגויות</span></summary>
+          <div class="body"><ul class="note" id="notes"></ul></div>
+        </details>
+      </section>
+
+    </div>
+  </main>
+</div>
+<div class="tip" id="tip" role="tooltip" hidden></div>
+</body>
+</html>

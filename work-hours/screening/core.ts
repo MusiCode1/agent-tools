@@ -1,17 +1,34 @@
 /** Decides which conversations may be shown to a decision model, in what words, and which of them the user is asked about. */
 import { createHash } from "node:crypto";
+import type { State } from "../contract";
+import type { Range } from "../hours/core";
 import type { Clock } from "../time";
 import type { Example } from "./classifier";
 
 export type Masking = { names: string[]; replace: { pattern: RegExp; with: string }[]; sensitive: RegExp[]; skipProjects: string[] };
 type Told = { at: number; thread: string; title: string; project: string; text: string };
 
-/** A conversation on one work day. It is work when most of its messages are. */
-export function examples(messages: (Told & { work: boolean })[], clock: Clock): Example[] {
-  return [...Map.groupBy(messages, (m) => `${m.thread} ${clock.day(m.at)}`).values()].map((list) => ({
+type Judged = Told & { state: State; open: boolean };
+/**
+ * What the local classifier learns from and scores: each conversation, once for every work day. It is work when most of its messages are.
+ * `answers` holds the user's decisions by conversation. A conversation that still waits for one says nothing about work, so it is left out.
+ */
+export function examples(messages: Judged[], answers: ReadonlyMap<string, boolean>, clock: Clock): Example[] {
+  const judged = messages.flatMap((m) => {
+    const decided = m.state === "ask" || m.open ? answers.get(m.thread) : undefined;
+    return m.state === "ask" && decided === undefined ? [] : [{ ...m, work: decided ?? m.state === "work" }];
+  });
+  return [...Map.groupBy(judged, (m) => `${m.thread} ${clock.day(m.at)}`).values()].map((list) => ({
     group: list[0]!.thread, work: list.filter((m) => m.work).length * 2 > list.length,
     text: [list[0]!.title, ...list.map((m) => m.text.slice(0, 500))].join("\n").slice(0, 6000),
   }));
+}
+
+/** Conversations that no rule and no answer decided, that could change the total, and that look like work. `scores` is null when nothing could be learned. */
+export function candidates<M extends Judged>(messages: M[], answers: ReadonlyMap<string, boolean>, covered: Range[], scores: ReadonlyMap<string, number> | null, cut: number): M[][] {
+  const reported = (m: M) => covered.some((c) => m.at >= c.from && m.at <= c.to);
+  return [...Map.groupBy(messages.filter((m) => m.open && !answers.has(m.thread)), (m) => m.thread)]
+    .filter(([thread, list]) => !list.every(reported) && (scores === null || (scores.get(thread) ?? 0) >= cut)).map(([, list]) => list);
 }
 
 const HIDDEN = " […] ";

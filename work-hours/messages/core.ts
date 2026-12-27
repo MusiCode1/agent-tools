@@ -12,7 +12,8 @@ const T3_IMPORT = ["<", "# AGENTS.md", "[T3 Code:", "Delegated task", "[Historic
   "Note: ", "Base directory", "[SYSTEM", "watch-dispatch"];
 const CLIENT = [...T3_IMPORT, "Continue where you left", "[Request interrupted", "Note:", "The following is the Codex", "Update on pull", "Background command",
   "Subagent completed", "You are ", "[tool", "[Tool", "# Trigger", "Stop hook"];
-const REPEAT = 10 * 60_000;
+const REPEAT = 10 * 60_000, DELIVERY = 60_000;
+const REVIEWER = "Guardian review"; // The title that Codex gives to its own approval checks.
 
 const automated = (text: string, builtIn: string[], own: Automated) => {
   const start = text.trimStart();
@@ -31,18 +32,23 @@ export function fromT3(rows: T3Row[], machine: string, own: Automated): Message[
 /** The same text is stored with other spaces and marks in each source. */
 const sameText = (text: string) => text.replace(/[^\p{L}\p{N}_]+/gu, "").slice(0, 60);
 
-/** What the user wrote outside T3. `t3` holds every T3 text, also those that were dropped, so their copies are dropped too. */
-export function fromDb(rows: DbRow[], t3: string[], machines: Record<string, string>, own: Automated): Message[] {
-  const known = new Set(t3.map(sameText)), last = new Map<string, number>();
+/**
+ * What the user wrote outside T3. T3 hands each message to a client, which keeps a copy, often with quotes and context around it.
+ * So a copy is known by its text or by its time: `texts` holds every T3 text, also those that were dropped, and `t3` what the user wrote there.
+ */
+export function fromDb(rows: DbRow[], texts: string[], t3: Message[], machines: Record<string, string>, own: Automated): Message[] {
+  const known = new Set(texts.map(sameText)), last = new Map<string, number>();
   const toolResults = new Set(rows.filter((r) => r.text.startsWith("[tool_result")).map((r) => `${r.session} ${r.at}`));
+  const typed = Map.groupBy(t3.filter((m) => m.source !== "import"), (m) => m.machine);
   return [...rows].sort((a, b) => a.at - b.at).flatMap((r) => {
     const key = sameText(r.text);
-    if (r.subagent || r.meta || !key || known.has(key) || toolResults.has(`${r.session} ${r.at}`) || automated(r.text, CLIENT, own)) return [];
+    if (r.subagent || r.meta || r.title === REVIEWER || !key || known.has(key) || toolResults.has(`${r.session} ${r.at}`) || automated(r.text, CLIENT, own)) return [];
+    const machine = machines[r.machine];
+    if (!machine) throw new Error(`The sessions database has a machine that the settings do not name: ${r.machine}`);
+    if (typed.get(machine)?.some((m) => Math.abs(m.at - r.at) <= DELIVERY)) return [];
     const before = last.get(key);
     if (before !== undefined && r.at - before < REPEAT) return [];
     last.set(key, r.at);
-    const machine = machines[r.machine];
-    if (!machine) throw new Error(`The sessions database has a machine that the settings do not name: ${r.machine}`);
     return [{ id: r.id, at: r.at, machine, source: `cli-${r.cli}`, thread: r.session, title: r.title, project: r.project, text: r.text }];
   });
 }

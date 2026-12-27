@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { clock } from "../time";
 import { outsideScores } from "./classifier";
-import { examples, gate, type Masking, masker, snippet, suggest } from "./core";
+import { candidates, examples, gate, type Masking, masker, snippet, suggest } from "./core";
 
 const rules: Masking = { names: ["Dana", "Dana Levi", "דנה"], replace: [{ pattern: /acme/giu, with: "the employer" }], sensitive: [/salary/iu], skipProjects: ["diary"] };
 const words = { title: "Title", project: "Project", messages: "Messages" };
@@ -42,9 +42,21 @@ test("answered conversations stay, and only the most likely others are asked", (
   expect(out.b!.label).toBe("Report");
 });
 
+const judged = (thread: string, at: number, state: "work" | "other" | "ask", open = state === "other") => ({ ...told("x"), thread, at, state, open });
 test("a conversation is one example a day, and work when most of its messages are", () => {
-  const day = 86_400_000, m = (at: number, work: boolean) => ({ ...told("x"), at, work });
-  expect(examples([m(0, true), m(1, true), m(2, false), m(day, true), m(day + 1, false)], clock("UTC", 0)).map((e) => e.work)).toEqual([true, false]);
+  const day = 86_400_000, list = [judged("a", 0, "work"), judged("a", 1, "work"), judged("a", 2, "other"), judged("a", day, "work"), judged("a", day + 1, "other")];
+  expect(examples(list, new Map(), clock("UTC", 0)).map((e) => e.work)).toEqual([true, false]);
+});
+test("the user's answers are learned, and what waits for an answer is not", () => {
+  const list = [judged("yes", 0, "other"), judged("no", 0, "ask"), judged("waits", 0, "ask")];
+  expect(examples(list, new Map([["yes", true], ["no", false]]), clock("UTC", 0)).map((e) => [e.group, e.work])).toEqual([["yes", true], ["no", false]]);
+});
+test("only undecided conversations that could change the total are read", () => {
+  const list = [judged("likely", 50, "other"), judged("unlikely", 50, "other"), judged("reported", 5, "other"), judged("half", 5, "other"), judged("half", 50, "other"),
+    judged("answered", 50, "other"), judged("rule", 50, "other", false), judged("work", 50, "work")];
+  const names = (scores: Map<string, number> | null) => candidates(list, new Map([["answered", false]]), [{ from: 0, to: 10 }], scores, 0.3).map((l) => l[0]!.thread);
+  expect(names(new Map([["likely", 0.3], ["unlikely", 0.29], ["reported", 1], ["half", 0.5], ["answered", 1], ["rule", 1], ["work", 1]]))).toEqual(["likely", "half"]);
+  expect(names(null)).toEqual(["likely", "unlikely", "half"]);
 });
 
 const sample = Array.from({ length: 30 }, (_, i) => ({ group: `g${i}`, work: i % 3 === 0, text: i % 3 === 0 ? `invoice for client number ${i} and payment` : `recipe for soup number ${i} and bread` }));
