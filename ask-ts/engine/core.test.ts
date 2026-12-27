@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { CliExit, parseArgs, recollFieldsIn } from "./args";
-import { awaitSync, lagWarnings, syncOutcome, type SyncPorts, type SyncState } from "./comms-sync";
+import { awaitSync, hintScope, lagWarnings, syncHint, syncHintText, syncOutcome, type SyncPorts, type SyncState } from "./comms-sync";
 import { renderWithBudget, type SourceResult } from "./render";
 import { byteExcerpt, clean, ftsQuery, window, wordFilter } from "./text";
 
@@ -264,6 +264,26 @@ describe("comms sync", () => {
     expect(lagWarnings([["wa", "personal", "last_update", ""], ["sms", "phone", "last_pull_ok", String(later - 3_600)],
       ["sms", "phone", "phone_last_run", String(later - 100_800)]], later))
       .toEqual(["wa/personal לא עודכן אף פעם", "sms/phone: הארכיון בטלפון בן 28 שעות"]);
+  });
+
+  test("a result without --sync points to it once the phone sync is two minutes old", () => {
+    expect([[], ["rcs"], ["wa", "rcs"], ["sms"], ["wa", "sms"], ["wa"]].map(hintScope)).toEqual(["rcs", "rcs", "rcs", "sms", "sms", null]);
+    const at = (okMs: number | null, error = "", tryMs: number | null = okMs) => ({ tryMs, okMs, error });
+    const cases: [SyncState, ReturnType<typeof hintScope>, number, ReturnType<typeof syncHint>][] = [
+      [at(1_000), "rcs", 120_999, null],
+      [at(1_000), "rcs", 121_000, { ageMs: 120_000, scope: "rcs", error: "" }],
+      [at(1_000), "sms", 121_000, { ageMs: 120_000, scope: "sms", error: "" }],
+      [at(1_000), null, 10_000_000, null],
+      [at(1_000, "unpaired", 900_000), "rcs", 1_000_000, { ageMs: 999_000, scope: "rcs", error: "unpaired" }],
+      [none, "rcs", 10_000_000, null],
+      [at(null, "timeout", 1_000), "rcs", 10_000_000, null],
+    ];
+    for (const [state, scope, now, want] of cases) expect([state, scope, now, syncHint(state, scope, now)]).toEqual([state, scope, now, want]);
+    expect(syncHintText({ ageMs: 23 * 60_000 + 59_000, scope: "rcs", error: "" }))
+      .toBe("הסנכרון האחרון עם הטלפון היה לפני 23 דקות. SMS ו־RCS שהגיעו אחריו עוד לא באינדקס: להוסיף --sync");
+    expect(syncHintText({ ageMs: 61 * 60_000, scope: "sms", error: "unpaired" }))
+      .toBe("הסנכרון האחרון עם הטלפון היה לפני שעה (הניסיון האחרון נכשל: unpaired). SMS חדש נכנס קודם לערוץ rcs: להוסיף rcs ל־--channel ואת --sync");
+    expect(syncHintText({ ageMs: 3 * 3_600_000, scope: "rcs", error: "" })).toContain("לפני 3 שעות.");
   });
 
   test("--sync belongs to comms and not to the live WhatsApp reader", () => {

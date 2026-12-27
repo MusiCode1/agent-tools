@@ -3421,7 +3421,8 @@ def main():
     p.add_argument("--until", metavar="YYYY-MM-DD", help="בהודעות: עד סוף היום המצוין")
     p.add_argument("--live", action="store_true", help="קריאה בלי מונח ממאגר ווטסאפ המקומי דרך wacli --read-only")
     p.add_argument("--sync", action="store_true",
-                   help="בהודעות: סנכרון Google Messages מהטלפון לפני הקריאה, עד 60 שניות. SMS חדש נכנס לערוץ rcs")
+                   help="בהודעות: סנכרון Google Messages מהטלפון לפני הקריאה, עד 60 שניות. SMS חדש נכנס לערוץ rcs. "
+                        "בלעדיו הפלט מתריע כשהסנכרון האחרון ישן משתי דקות")
     p.add_argument("-n", "--limit", type=int, metavar="N", help="תוצאות לכל מקור (8 בחיפוש, 20 בקריאת הודעות)")
     p.add_argument("--context", type=int, default=12, metavar="W",
                    help="מילות הקשר סביב המילה (12). 4≈50 תווים · 30≈500. "

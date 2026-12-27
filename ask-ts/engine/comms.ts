@@ -8,7 +8,8 @@ import { promisify } from "node:util";
 import { expandHome } from "../server/config";
 import { encodeJson } from "../server/json";
 import { CliExit, die, parserError, pythonRepr, type Command, type SearchArgs } from "./args";
-import { awaitSync, lagWarnings, SYNC_BUDGET_MS, type SyncPorts, type SyncReport, type SyncState } from "./comms-sync";
+import { awaitSync, hintScope, lagWarnings, SYNC_BUDGET_MS, syncHint, syncHintText, type SyncHint, type SyncPorts, type SyncReport,
+  type SyncState } from "./comms-sync";
 import { failure, mediaDownloadLine, type Download, type SourceResult } from "./render";
 import { fmtDt, ftsPhrase, ftsQuery, partRe, spellings, termParts, window, wordFilter } from "./text";
 
@@ -207,6 +208,17 @@ export async function syncComms(args: SearchArgs, signal?: AbortSignal): Promise
   }
   const rcs = commsConfig().rcs;
   return rcs ? awaitSync(syncPorts(rcs.account || "google"), signal) : { status: "unavailable" };
+}
+
+/** הרמז ל־--sync בתוצאה בלי --sync. ‏channels הם הערוצים שהתוצאה מכסה, ורשימה ריקה היא כולם. */
+function hintFor(channels: readonly string[]): SyncHint | null {
+  const rcs = commsConfig().rcs;
+  return rcs ? syncHint(syncPorts(rcs.account || "google").state(), hintScope(channels), Date.now()) : null;
+}
+
+export function commsSyncHint(args: SearchArgs): string | null {
+  const hint = hintFor(commsChannels(args.channel));
+  return hint && syncHintText(hint);
 }
 
 export function syncText(report: SyncReport): string {
@@ -518,13 +530,17 @@ export async function showRecent(args: SearchArgs, signal?: AbortSignal, sync?: 
       for (const channel of channels) if (!pairs.some(([value]) => value === channel)) pairs.push([channel, ""]);
     }
     const updates = indexUpdates(db, pairs);
+    // עם --sync השורה הראשונה כבר מדווחת על הסנכרון, ו־--live קורא את ווטסאפ ישירות.
+    const hint = sync || args.live ? null : hintFor(chat ? [chat.channel] : channels);
     if (args.json) {
-      return encodeJson({ mode: args.live ? "live" : "index", index_updates: updates, ...sync ? { sync } : {}, conversation: chat, messages }) + "\n";
+      return encodeJson({ mode: args.live ? "live" : "index", index_updates: updates, ...sync ? { sync } : {},
+        ...hint ? { sync_hint: syncHintText(hint) } : {}, conversation: chat, messages }) + "\n";
     }
     const lines = sync ? [(sync.status === "ok" ? "🔒 " : "⚠️ ") + syncText(sync)] : [];
     lines.push(...updates.map((update) => `🔒 עדכון אינדקס אחרון · ${[update.channel, update.account].filter(Boolean).join("/")} · ` +
       (update.last_update ? localIso(update.last_update) : "לא ידוע") +
       ("last_phone_sync" in update ? " · סנכרון עם הטלפון " + (update.last_phone_sync ? localIso(update.last_phone_sync) : "לא הצליח") : "")));
+    if (hint) lines.push("⚠️ " + syncHintText(hint));
     if (args.live) lines.push("מקור ההודעות · wacli --read-only");
     if (!messages.length) lines.push("אין הודעות תואמות");
     for (const message of messages) {
