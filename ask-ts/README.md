@@ -55,7 +55,7 @@ Per-component source build instructions and test suites:
 
 ## Development checks
 
-Use Node 22.14 or newer in the 22.x line, Bun 1.5.0 and Python 3 for the synthetic
+Use Node 22.18 or newer in the 22.x line, Bun 1.5.0 and Python 3 for the synthetic
 worker. Run the following in `ask-ts` in a trusted checkout.
 
 ```sh
