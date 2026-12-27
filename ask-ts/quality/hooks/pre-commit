@@ -1,2 +1,4 @@
 #!/bin/sh
+# work-hours is public code with private settings. Nothing is needed for commits that do not touch it.
+git diff --cached --quiet -- work-hours || bun work-hours/private-guard/main.ts staged || exit 1
 exec node ask-ts/quality/hook.mjs pre-commit

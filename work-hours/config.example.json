@@ -1,0 +1,50 @@
+{
+  "timeZone": "Europe/Lisbon",
+  "dayStartHour": 4,
+  "gapMinutes": 20,
+  "minRowMinutes": 60,
+  "rate": 50,
+  "currency": "€",
+  "goals": [{ "hours": 40, "label": "חוזה בסיס" }, { "hours": 60 }],
+  "state": "~/.local/state/work-hours",
+  "port": 47400,
+  "notes": ["פגישות שלא הוזכרו בשיחות לא נספרות"],
+  "sources": [
+    { "kind": "t3", "machine": "laptop", "command": ["python3", "-"] },
+    { "kind": "t3", "machine": "office", "command": ["ssh", "-o", "BatchMode=yes", "office.example", "python3 -"] },
+    { "kind": "sessions-db", "name": "archive", "envFile": "~/.config/agent-sessions/reader.env", "machines": { "laptop-host": "laptop", "office-host": "office" } }
+  ],
+  "automated": { "prefixes": ["NIGHTLY-JOB"], "patterns": ["^Run slice \\d+"] },
+  "rules": [
+    { "thread": ["5f1c0a77"], "as": "ignore", "why": "של עמיתה שעובדת באותה מכונה" },
+    { "machine": "laptop", "project": "bakery-site", "as": "work" },
+    { "thread": ["c0ffee00"], "from": "2026-03-05T09:00", "to": "2026-03-05T13:00", "as": "work", "label": "הדרכה" },
+    { "thread": ["ab12cd34"], "as": "ask", "label": "כלי משותף", "reason": "משמש גם את העבודה וגם את הבית" },
+    { "thread": ["beefcafe"], "as": "work", "hide": true, "why": "עבודה, אבל התוכן לא מוצג במסך" },
+    { "source": "cli-", "project": "sandbox", "as": "other" },
+    { "machine": "office", "as": "work" }
+  ],
+  "projects": { "bakery-site": "אתר המאפייה", "orders-api": "מערכת הזמנות" },
+  "sheet": {
+    "account": "dana@example.com",
+    "id": "SPREADSHEET-ID",
+    "range": "Hours!A2:G400",
+    "firstRow": 2,
+    "columns": { "startDate": 0, "startTime": 1, "endDate": 2, "endTime": 3, "notes": [5, 6] },
+    "coverage": [{ "from": "2026-03-02T07:45", "to": "2026-03-03T01:10" }],
+    "reportedUntil": "2026-03-10T04:00"
+  },
+  "screening": {
+    "keyFile": "~/.config/work-hours/gateway.key",
+    "maxUsd": 0.02,
+    "localCut": 0.3,
+    "cut": 0.9,
+    "max": 6,
+    "work": "אתר המאפייה, מערכת ההזמנות, והמחשבים והחשבונות של העסק",
+    "names": ["Dana", "דנה"],
+    "replace": [{ "pattern": "Example Bakery", "with": "העסק" }],
+    "sensitive": ["רופא", "משכנתא"],
+    "skipProjects": ["diary"]
+  },
+  "guard": { "allow": [], "terms": [] }
+}
