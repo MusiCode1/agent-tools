@@ -55,7 +55,7 @@ Per-component source build instructions and test suites:
 
 ## Development checks
 
-Use Node 22.14 or newer in the 22.x line, Bun 1.5.0 and Python 3 for the synthetic
+Use Node 22.18 or newer in the 22.x line, Bun 1.5.0 and Python 3 for the synthetic
 worker. Run the following in `ask-ts` in a trusted checkout.
 
 ```sh
@@ -89,6 +89,11 @@ signals. Missing scope, failed tools, boundary violations and failed tests block
 the check. Investigate external consumers and dynamic imports before removing a
 symbol. Review changes to roots, fixtures, baselines, build files and checks
 alongside the code. No command updates the baseline automatically.
+The synthetic selection tests import RecollDoc, so its export remains in the
+production inventory only. These tests run without an index and check which
+documents reach detail collection, including history, metadata failures and
+runbook priority. They also check partial results from the engine through
+the technical search endpoint and the source of each freshness warning.
 
 ### On-demand semantic review
 

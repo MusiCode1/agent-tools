@@ -15,7 +15,6 @@
     ["engine/knowledge-query.ts", "exports", "recollSnippets"],
     ["engine/knowledge-query.ts", "exports", "showPath"],
     ["engine/knowledge-query.ts", "types", "NativeQuery"],
-    ["engine/knowledge-query.ts", "types", "RecollDoc"],
     ["engine/render.ts", "exports", "render"],
     ["engine/sessions-cli.ts", "exports", "sessionsUpdateStatus"],
     ["engine/sessions-cli.ts", "exports", "shortSid"],

@@ -62,5 +62,5 @@ if (!staged) {
     console.log("Review packet:",report,commit);
   }
 } else if (policyChanges.length || changes.some(f => f.startsWith("engine/"))) {
-  execFileSync("bun",["test","engine/core.test.ts"],{stdio:"inherit"});
+  execFileSync("bun",["test","engine/core.test.ts","engine/selection.test.ts"],{stdio:"inherit"});
 }
