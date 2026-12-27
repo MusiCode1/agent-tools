@@ -1,18 +1,18 @@
-# חיבור קבוע ל-Google Messages דרך gmcli: מקבל הודעות בזמן אמת ושומר על הצימוד
-# (Google מנתקת צימוד אחרי כ-14 ימים בלי פעילות). comms-index קורא את ה-DB שלו.
-# קוד יציאה 3 = התנתקות מחשבון Google ⇒ לא מנסים שוב; צריך `gmcli auth` מחדש.
+# סנכרון Google Messages דרך gmcli, בריצות קצובות ולא בחיבור קבוע: חיבור קבוע מחזיק את
+# הממסר בטלפון ער. ריצה מלאה כל 30 דקות שומרת גם על הצימוד (Google מנתקת אחרי כ-14 ימים
+# בלי פעילות), וריצה קצרה עונה לכל `ask --comms --sync`. comms-index קורא את ה-DB של gmcli.
+# התנתקות מחשבון Google (קוד יציאה 3 של gmcli) נרשמת כשגיאה ומוצגת ב-status וב-ask.
 [Unit]
-Description=gmcli sync --follow (Google Messages archive for comms-index)
+Description=comms-index sync-watch (Google Messages archive for comms-index)
 Documentation=https://github.com/MusiCode1/agent-tools/tree/main/comms-index
 After=network-online.target
 
 [Service]
 Type=simple
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
-ExecStart=%h/.local/bin/gmcli --read-only sync --follow
+ExecStart=%h/.local/bin/comms-index sync-watch
 Restart=on-failure
 RestartSec=60
-RestartPreventExitStatus=3
 Nice=10
 
 [Install]

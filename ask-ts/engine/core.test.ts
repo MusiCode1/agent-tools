@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { CliExit, parseArgs, recollFieldsIn } from "./args";
+import { awaitSync, lagWarnings, syncOutcome, type SyncPorts, type SyncState } from "./comms-sync";
 import { renderWithBudget, type SourceResult } from "./render";
 import { byteExcerpt, clean, ftsQuery, window, wordFilter } from "./text";
 
@@ -170,4 +171,111 @@ test("session search rejects hidden matches in both the CLI and the server", asy
     else process.env.SESSIONS_DB_URL = previous;
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+describe("comms sync", () => {
+  const none: SyncState = { tryMs: null, okMs: null, error: "" };
+
+  test("only an attempt that started after the request answers it", () => {
+    const cases: [SyncState, number, ReturnType<typeof syncOutcome>][] = [
+      [none, 1_000, null],
+      [none, 61_000, { status: "timeout", last_ok: null }],
+      [{ tryMs: 999, okMs: 999, error: "" }, 1_000, null],
+      [{ tryMs: 999, okMs: 500, error: "" }, 61_000, { status: "timeout", last_ok: 0.5 }],
+      [{ tryMs: 1_000, okMs: 1_000, error: "" }, 1_000, { status: "ok", at: 1 }],
+      [{ tryMs: 2_000, okMs: 500, error: "unpaired" }, 2_000, { status: "failed", reason: "unpaired", at: 2, last_ok: 0.5 }],
+      [{ tryMs: 2_000, okMs: null, error: "timeout" }, 70_000, { status: "failed", reason: "timeout", at: 2, last_ok: null }],
+    ];
+    for (const [state, now, want] of cases) expect([state, now, syncOutcome(state, 1_000, now, 61_000)]).toEqual([state, now, want]);
+  });
+
+  function ports(states: SyncState[], options: { publish?: string | null; abortAt?: number; fail?: Error } = {}) {
+    const calls: string[] = [];
+    let clock = 1_000, reads = 0;
+    const io: SyncPorts = {
+      now: () => (calls.push("now"), clock),
+      publish: () => (calls.push("publish"), options.publish === undefined ? "r1" : options.publish),
+      state: () => {
+        calls.push("state");
+        if (options.fail) throw options.fail;
+        return states[Math.min(reads++, states.length - 1)];
+      },
+      wait: async (ms, signal) => {
+        calls.push("wait");
+        clock += ms;
+        if (options.abortAt !== undefined && clock >= options.abortAt) throw signal?.reason ?? new Error("aborted");
+      },
+      withdraw: (request) => void calls.push("withdraw " + request),
+    };
+    return { io, calls };
+  }
+
+  test("reads the clock before publishing and withdraws after the answer", async () => {
+    const { io, calls } = ports([none, none, { tryMs: 1_100, okMs: 1_100, error: "" }]);
+    expect(await awaitSync(io)).toEqual({ status: "ok", at: 1.1 });
+    expect(calls).toEqual(["now", "publish", "state", "now", "wait", "state", "now", "wait", "state", "now", "withdraw r1"]);
+  });
+
+  test("gives up after the budget and still withdraws once", async () => {
+    const { io, calls } = ports([{ tryMs: 900, okMs: 900, error: "" }]);
+    expect(await awaitSync(io, undefined, 1_000)).toEqual({ status: "timeout", last_ok: 0.9 });
+    expect(calls.filter((call) => call === "wait")).toHaveLength(4);
+    expect(calls.filter((call) => call.startsWith("withdraw"))).toEqual(["withdraw r1"]);
+    expect(calls.at(-1)).toBe("withdraw r1");
+  });
+
+  test("cancellation while waiting stops reading and withdraws", async () => {
+    const controller = new AbortController();
+    controller.abort(new Error("client gone"));
+    const { io, calls } = ports([none], { abortAt: 1_250 });
+    const live = new AbortController();
+    await expect(awaitSync(io, live.signal)).rejects.toThrow("aborted");
+    expect(calls).toEqual(["now", "publish", "state", "now", "wait", "withdraw r1"]);
+    const early = ports([none]);
+    await expect(awaitSync(early.io, controller.signal)).rejects.toThrow("client gone");
+    expect(early.calls).toEqual([]);
+  });
+
+  test("a failed read withdraws and propagates", async () => {
+    const { io, calls } = ports([none], { fail: new Error("database is locked") });
+    await expect(awaitSync(io)).rejects.toThrow("database is locked");
+    expect(calls).toEqual(["now", "publish", "state", "withdraw r1"]);
+  });
+
+  test("without a watcher nothing is published or awaited", async () => {
+    const { io, calls } = ports([none], { publish: null });
+    expect(await awaitSync(io)).toEqual({ status: "unavailable" });
+    expect(calls).toEqual(["now", "publish"]);
+  });
+
+  test("rcs freshness follows the phone sync once sync-watch runs", () => {
+    const now = 100_000;
+    const rows = (account: string, state: Record<string, number | string>) =>
+      Object.entries(state).map(([key, value]) => ["rcs", account, key, String(value)] as const);
+    expect(lagWarnings([...rows("legacy", { last_update: now - 7_200 })], now)).toEqual(["rcs/legacy לא עודכן 2 שעות"]);
+    expect(lagWarnings([...rows("fresh", { last_update: now - 60, last_sync_try_ms: (now - 30) * 1000,
+      last_sync_ok_ms: (now - 1_800) * 1000, last_sync_error: "" })], now)).toEqual([]);
+    expect(lagWarnings([...rows("stale", { last_update: now - 60, last_sync_try_ms: (now - 60) * 1000,
+      last_sync_ok_ms: (now - 10_800) * 1000, last_sync_error: "unpaired" })], now))
+      .toEqual(["rcs/stale לא סונכרן עם הטלפון 3 שעות (unpaired)"]);
+    expect(lagWarnings([...rows("never", { last_update: now, last_sync_try_ms: now * 1000, last_sync_error: "timeout" })], now))
+      .toEqual(["rcs/never לא סונכרן עם הטלפון אף פעם (timeout)"]);
+    const later = 1_000_000;
+    expect(lagWarnings([["wa", "personal", "last_update", ""], ["sms", "phone", "last_pull_ok", String(later - 3_600)],
+      ["sms", "phone", "phone_last_run", String(later - 100_800)]], later))
+      .toEqual(["wa/personal לא עודכן אף פעם", "sms/phone: הארכיון בטלפון בן 28 שעות"]);
+  });
+
+  test("--sync belongs to comms and not to the live WhatsApp reader", () => {
+    expect(parseArgs(["--comms", "--chat", "example", "--sync"], null)).toMatchObject({ sync: true, reading_comms: true });
+    expect(parseArgs(["קוד", "--comms", "--sync"], null)).toMatchObject({ sync: true, used: ["comms"] });
+    expect(() => parseArgs(["קוד", "--sync"], null)).toThrow(CliExit);
+    expect(() => parseArgs(["--comms", "--chat", "example", "--sync", "--live"], null)).toThrow(CliExit);
+  });
+
+  test("--sync refuses a channel filter that hides fresh SMS", async () => {
+    const { syncComms } = await import("./comms");
+    const args = parseArgs(["--comms", "--chat", "x", "--channel", "wa,sms", "--sync"], null);
+    await expect(syncComms(args as Parameters<typeof syncComms>[0])).rejects.toThrow(CliExit);
+  });
 });

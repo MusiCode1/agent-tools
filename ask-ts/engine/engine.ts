@@ -2,7 +2,7 @@ import { knowledgeUpdateStatus } from "./knowledge-status";
 import { timestamp } from "./status";
 import type { Source } from "../server/config";
 import { CliExit, parseArgs, type CliReply, type Command, type SearchArgs } from "./args";
-import { CommsConfigError, commsLags, searchComms, showChats, showContacts, showMsg, showRecent } from "./comms";
+import { CommsConfigError, commsLags, searchComms, showChats, showContacts, showMsg, showRecent, syncComms, syncText } from "./comms";
 import { failure, renderWithBudget, type SourceResult, type WarningDetail } from "./render";
 
 type SearchSource = (args: SearchArgs, context: number, signal?: AbortSignal) => Promise<SourceResult>;
@@ -81,7 +81,9 @@ export class Engine {
       if (!session) throw new Error("session reader unavailable");
       return { code: 0, stdout: await session(command.id, command.json, command.tools, signal), stderr: "" };
     }
-    if (command.reading_comms) return { code: 0, stdout: await showRecent(command, signal), stderr: "" };
+    // הסנכרון לפני הקריאה, כדי שהתוצאות והאזהרות כבר יכללו את מה שהגיע ממנו.
+    const sync = command.sync ? await syncComms(command, signal) : undefined;
+    if (command.reading_comms) return { code: 0, stdout: await showRecent(command, signal, sync), stderr: "" };
 
     const { used, excluded, ignored } = command;
     const context = Math.min(120, Math.max(1, command.context));
@@ -130,6 +132,7 @@ export class Engine {
         warnings.push(message);
         details.push({ source: "sessions", code: "UPDATE_DELAYED", message, machines: delayed });
       }
+      if (sync && sync.status !== "ok") warnings.push("comms: " + syncText(sync));
       if (healthy.includes("comms")) {
         try {
           warnings.push(...commsLags().map((warning) => "comms: " + warning));

@@ -1,12 +1,14 @@
 import { Database } from "bun:sqlite";
 import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
-import { existsSync, readFileSync, statSync } from "node:fs";
-import { basename, dirname, resolve } from "node:path";
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { expandHome } from "../server/config";
 import { encodeJson } from "../server/json";
 import { CliExit, die, parserError, pythonRepr, type Command, type SearchArgs } from "./args";
+import { awaitSync, lagWarnings, SYNC_BUDGET_MS, type SyncPorts, type SyncReport, type SyncState } from "./comms-sync";
 import { failure, mediaDownloadLine, type Download, type SourceResult } from "./render";
 import { fmtDt, ftsPhrase, ftsQuery, partRe, spellings, termParts, window, wordFilter } from "./text";
 
@@ -16,7 +18,7 @@ const COMMS_SCAN_STEPS = [40, 200, 1000, 5000];
 const CAP_COUNT = 10000;
 type SqlParam = string | number;
 
-interface CommsConfig { db_path?: string; whatsapp?: { account: string; db: string }[] }
+interface CommsConfig { db_path?: string; whatsapp?: { account: string; db: string }[]; rcs?: { account?: string } }
 interface BaseMessage { ref: string; sender: string; from_me: boolean; ts: number | null; text: string; download?: Download }
 interface Message extends BaseMessage { channel: string; account: string; conv_id?: string; conv: string }
 interface Chat {
@@ -167,30 +169,52 @@ export function commsLags(): string[] {
   } catch {
     return [];
   }
-  const states = new Map<string, { channel: string; account: string; state: Map<string, string> }>();
-  for (const [channel, account, key, value] of rows) {
-    const id = accountKey(channel, account);
-    if (!states.has(id)) states.set(id, { channel, account, state: new Map() });
-    states.get(id)!.state.set(key, value);
-  }
-  const warnings: string[] = [];
-  const now = Date.now() / 1000;
-  for (const { channel, account, state } of states.values()) {
-    const age = (key: string) => Number(state.get(key)) ? (now - Number(state.get(key))) / 3600 : null;
-    const updated = age("last_update");
-    if ((channel === "wa" || channel === "rcs") && (updated === null || updated > 1)) {
-      warnings.push(`${channel}/${account} ` + (updated === null ? "לא עודכן אף פעם" : `לא עודכן ${updated.toFixed(0)} שעות`));
-    }
-    if (channel === "sms") {
-      const pulled = age("last_pull_ok"), ran = age("phone_last_run");
-      if (pulled === null || pulled > 24) {
-        warnings.push(`sms/${account}: העותק מהטלפון ` + (pulled === null ? "לא נמשך אף פעם" : `בן ${pulled.toFixed(0)} שעות`));
-      } else if (ran === null || ran > 24) {
-        warnings.push(`sms/${account}: הארכיון בטלפון ` + (ran === null ? "לא רץ אף פעם" : `בן ${ran.toFixed(0)} שעות`));
+  return lagWarnings(rows, Date.now() / 1000);
+}
+
+// החוזה עם comms-index sync-watch: קובץ ‎.req‏ ריק בתיקייה שליד האינדקס, ומפתחות last_sync_* ב־state.
+function syncPorts(account: string): SyncPorts {
+  const dir = join(dirname(commsDb()), "sync-requests");
+  return {
+    now: () => Date.now(),
+    publish() {
+      if (!existsSync(dir)) return null;
+      const request = join(dir, randomUUID() + ".req");
+      writeFileSync(request, "", { flag: "wx", mode: 0o600 });
+      return request;
+    },
+    state(): SyncState {
+      const path = commsDb();
+      if (!existsSync(path)) return { tryMs: null, okMs: null, error: "" };
+      const db = open(path);
+      try {
+        const state = new Map(values<[string, string]>(db, "select key, value from state where source='rcs' and account=?", [account]));
+        const ms = (key: string) => Number(state.get(key)) || null;
+        return { tryMs: ms("last_sync_try_ms"), okMs: ms("last_sync_ok_ms"), error: state.get("last_sync_error") ?? "" };
+      } finally {
+        db.close();
       }
-    }
+    },
+    wait: (ms, signal) => delay(ms, undefined, { signal }),
+    withdraw: (request) => rmSync(request, { force: true }),
+  };
+}
+
+export async function syncComms(args: SearchArgs, signal?: AbortSignal): Promise<SyncReport> {
+  const channels = commsChannels(args.channel);
+  if (channels.length && !channels.includes("rcs")) {
+    parserError("--sync מביא הודעות חדשות מ־Google Messages, והן נכנסות לערוץ rcs גם כשהן SMS. יש לכלול rcs ב־--channel");
   }
-  return warnings;
+  const rcs = commsConfig().rcs;
+  return rcs ? awaitSync(syncPorts(rcs.account || "google"), signal) : { status: "unavailable" };
+}
+
+export function syncText(report: SyncReport): string {
+  const lastOk = (ts: number | null) => " · סנכרון מוצלח אחרון " + (ts ? localIso(ts) : "אין");
+  if (report.status === "ok") return "סנכרון עם הטלפון הושלם · " + localIso(report.at);
+  if (report.status === "failed") return `סנכרון עם הטלפון נכשל (${report.reason})` + lastOk(report.last_ok);
+  if (report.status === "timeout") return `סנכרון עם הטלפון לא הסתיים תוך ${SYNC_BUDGET_MS / 1000} שניות` + lastOk(report.last_ok);
+  return "אין כאן סנכרון עם הטלפון (comms-index sync-watch)";
 }
 
 function commsChannels(value: string | null): string[] {
@@ -438,10 +462,15 @@ async function liveMessages(db: Database | null, args: SearchArgs, chat: Chat | 
 }
 
 function indexUpdates(db: Database | null, pairs: [string, string][]) {
-  const rows = db ? values<[string, string, string]>(db, "select source, account, value from state where key='last_update'") : [];
-  const updates = new Map(rows.filter(([, , ts]) => ts).map(([channel, account, ts]) => [accountKey(channel, account), Number(ts)]));
-  return pairs.sort((a, b) => compareText(a[0], b[0]) || compareText(a[1], b[1]))
-    .map(([channel, account]) => ({ channel, account, last_update: updates.get(accountKey(channel, account)) ?? null }));
+  const state = (key: string) => new Map((db ? values<[string, string, string]>(db, "select source, account, value from state where key=?", [key]) : [])
+    .map(([channel, account, value]) => [accountKey(channel, account), Number(value) || null]));
+  const updates = state("last_update"), tried = state("last_sync_try_ms"), synced = state("last_sync_ok_ms");
+  return pairs.sort((a, b) => compareText(a[0], b[0]) || compareText(a[1], b[1])).map(([channel, account]) => {
+    const key = accountKey(channel, account);
+    // ב־rcs הייבוא רץ גם כש־gmcli לא הביא דבר, ולכן מוצג גם הסנכרון האחרון עם הטלפון.
+    const phone = tried.has(key) ? { last_phone_sync: (synced.get(key) ?? 0) / 1000 || null } : {};
+    return { channel, account, last_update: updates.get(key) ?? null, ...phone };
+  });
 }
 
 function localIso(ts: number): string {
@@ -452,7 +481,7 @@ function localIso(ts: number): string {
   return local + (offset < 0 ? "-" : "+") + pad(Math.floor(Math.abs(offset) / 60)) + ":" + pad(Math.abs(offset) % 60);
 }
 
-export async function showRecent(args: SearchArgs, signal?: AbortSignal): Promise<string> {
+export async function showRecent(args: SearchArgs, signal?: AbortSignal, sync?: SyncReport): Promise<string> {
   const channels = commsChannels(args.channel);
   if (args.live && channels.some((channel) => channel !== "wa")) parserError("--live זמין רק בווטסאפ (wa)");
   const path = commsDb();
@@ -489,9 +518,13 @@ export async function showRecent(args: SearchArgs, signal?: AbortSignal): Promis
       for (const channel of channels) if (!pairs.some(([value]) => value === channel)) pairs.push([channel, ""]);
     }
     const updates = indexUpdates(db, pairs);
-    if (args.json) return encodeJson({ mode: args.live ? "live" : "index", index_updates: updates, conversation: chat, messages }) + "\n";
-    const lines = updates.map(({ channel, account, last_update }) => `🔒 עדכון אינדקס אחרון · ${[channel, account].filter(Boolean).join("/")} · ` +
-      (last_update ? localIso(last_update) : "לא ידוע"));
+    if (args.json) {
+      return encodeJson({ mode: args.live ? "live" : "index", index_updates: updates, ...sync ? { sync } : {}, conversation: chat, messages }) + "\n";
+    }
+    const lines = sync ? [(sync.status === "ok" ? "🔒 " : "⚠️ ") + syncText(sync)] : [];
+    lines.push(...updates.map((update) => `🔒 עדכון אינדקס אחרון · ${[update.channel, update.account].filter(Boolean).join("/")} · ` +
+      (update.last_update ? localIso(update.last_update) : "לא ידוע") +
+      ("last_phone_sync" in update ? " · סנכרון עם הטלפון " + (update.last_phone_sync ? localIso(update.last_phone_sync) : "לא הצליח") : "")));
     if (args.live) lines.push("מקור ההודעות · wacli --read-only");
     if (!messages.length) lines.push("אין הודעות תואמות");
     for (const message of messages) {
