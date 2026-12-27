@@ -163,7 +163,7 @@ async function sessionStatus(signal?: AbortSignal): Promise<SourceResult> {
     last_sync: Object.fromEntries(machines.map((row) => [row.id, row.last_success_at])), latest_message_ms: null };
 }
 
-export async function showSession(fragment: string, json: boolean, signal?: AbortSignal): Promise<string> {
+export async function showSession(fragment: string, json: boolean, tools: boolean, signal?: AbortSignal): Promise<string> {
   try {
     return await withConnection(async (query) => {
       const selection = "select session_id, cli, project, cwd, started_at, title from sessions ";
@@ -191,27 +191,38 @@ export async function showSession(fragment: string, json: boolean, signal?: Abor
       const [id, cli, project, cwd, , title] = rows[0];
       const sid = String(id);
       const sql = "select role, model, ts, text from messages where session_id = ? order by seq, rowid";
-      const messages: Row[] = [];
-      if (query.remote) {
+      const sessionRows = async (sql: string): Promise<Row[]> => {
+        if (!query.remote) return query(sql, [sid]);
+        const rows: Row[] = [];
         const pageSize = 200;
         while (true) {
-          const page = await query(sql + " limit ? offset ?", [sid, pageSize, messages.length]);
-          messages.push(...page);
-          if (page.length < pageSize) break;
+          const page = await query(sql + " limit ? offset ?", [sid, pageSize, rows.length]);
+          rows.push(...page);
+          if (page.length < pageSize) return rows;
         }
-      } else {
-        messages.push(...await query(sql, [sid]));
-      }
+      };
+      const messages = await sessionRows(sql);
+      const hasTools = tools && (await query(
+        "select 1 from sqlite_schema where name = 'tool_trail' and type = 'table'", [],
+      )).length > 0;
+      const trail = hasTools ? await sessionRows(
+        "select seq, ts, tool, summary from tool_trail where session_id = ? order by seq, ts, id",
+      ) : [];
       if (json) {
         const [{ columns, rows: meta }] = await query.batch([["select * from sessions where session_id = ?", [sid]]]);
         const metadata = Object.fromEntries(columns.map((name, index) => [name, meta[0][index]]));
         return encodeJson({ session: { id: sid, ...metadata },
-          messages: messages.map(([role, model, ts, text]) => ({ role, model, ts, text })) }) + "\n";
+          messages: messages.map(([role, model, ts, text]) => ({ role, model, ts, text })),
+          ...(tools && { tool_trail: trail.map(([seq, ts, tool, summary]) => ({ seq, ts, tool, summary })) }) }) + "\n";
       }
       const output = ["# " + words(String(title || "(ללא כותרת)")).join(" "),
         `${cli ?? "None"} · ${project ?? "None"} · ${cwd || "?"} · ${messages.length} הודעות`, "─".repeat(60)];
       for (const [role, model, ts, text] of messages) {
         output.push(`\n## ${role}${model ? " (" + model + ")" : ""} · ${fmtTs(ts as number | null)}`, String(text ?? "None"));
+      }
+      if (tools) {
+        output.push("\n## קריאות כלים");
+        for (const [seq, , tool, summary] of trail) output.push(`[${seq}] ${tool} ${summary}`.trimEnd());
       }
       return output.join("\n") + "\n";
     }, signal, true);

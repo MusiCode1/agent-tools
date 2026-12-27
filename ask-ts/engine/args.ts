@@ -105,7 +105,7 @@ export interface SearchArgs {
 }
 
 export type Command =
-  | { command: "session"; id: string; json: boolean }
+  | { command: "session"; id: string; json: boolean; tools: boolean }
   | { command: "msg"; ref: string; around: number; json: boolean }
   | { command: "chats"; query: string; kind: string | null; channel: string | null; limit: number; json: boolean }
   | { command: "contacts"; query: string; json: boolean }
@@ -140,7 +140,7 @@ const json: Option = { key: "json", type: "flag" };
 const comms: Option = { key: "comms", type: "flag" };
 const optionsByParser: Record<Parser, Options> = {
   ask: searchOptions,
-  session: { "--json": json },
+  session: { "--json": json, "--tools": { key: "tools", type: "flag" } },
   msg: { "--json": json, "--around": { key: "around", type: "integer" } },
   chats: {
     "--json": json, "--comms": comms, "--kind": { key: "kind", type: "text", choices: ["group", "direct"] },
@@ -374,10 +374,11 @@ export function knowledgeOptions(args: SearchInput, fields: Field[]): KnowledgeO
 export function parseArgs(argv: string[], sources: readonly Source[] | null): Command {
   const [first, second] = argv;
   if (second && first === "session" &&
-      (!second.startsWith("-") || second === "--" || second === "--json" && argv.slice(2).includes("--"))) {
+      (!second.startsWith("-") || second === "--" || second === "--tools" ||
+        second === "--json" && (argv.slice(2).includes("--") || argv.slice(2).includes("--tools")))) {
     const { values, positional } = readOptions("session", argv.slice(1));
     requireSource("sessions", sources);
-    return { command: "session", id: positional, json: Boolean(values.json) };
+    return { command: "session", id: positional, json: Boolean(values.json), tools: Boolean(values.tools) };
   }
   if (second && first === "msg" && (!second.startsWith("-") || second === "--")) {
     const { values, positional } = readOptions("msg", argv.slice(1));

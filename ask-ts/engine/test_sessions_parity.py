@@ -38,6 +38,22 @@ class SessionParity(reference.SessionLookupTest):
     test_troubleshoot_preserves_sessions_when_required_metadata_fails = None
     test_field_expressions_never_reach_fts = None
 
+    def test_opt_in_tool_trail(self):
+        args = ("session", "--tools", "--json", "--", self.target)
+        self.assertEqual(json.loads(self.ask(*args).stdout)["tool_trail"], [])
+        with contextlib.closing(sqlite3.connect(self.home / "sessions.db")) as db, db:
+            db.execute("create table tool_trail(id, session_id, seq, ts, tool, summary)")
+            db.executemany("insert into tool_trail values(?,?,?,?,?,?)", [
+                ("two", self.target, 3, 10, "Read", "sample.txt"),
+                ("one", self.target, 1, 30, "Bash", "sample command"),
+                ("other", "another-session", 1, 30, "Ignored", "different session"),
+            ])
+        normal = json.loads(self.ask("session", "--json", "--", self.target).stdout)
+        with_tools = json.loads(self.ask(*args).stdout)
+        self.assertEqual([row["tool"] for row in with_tools.pop("tool_trail")], ["Bash", "Read"])
+        self.assertEqual(with_tools, normal)
+        self.assertIn("[1] Bash sample command", self.ask("session", "--tools", "--", self.target).stdout)
+
     def test_hrana_batched_search_paged_read_and_status(self):
         path = self.home / "sessions.db"
         with contextlib.closing(sqlite3.connect(path)) as database, database:

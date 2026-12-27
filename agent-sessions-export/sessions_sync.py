@@ -43,6 +43,7 @@ import time
 
 SESS = "session_id machine cli project cwd title started_at ended_at model model_provider parent_session_id usage meta".split()
 MSGS = "id content_hash session_id seq role model ts parent_id text extra heavy updated_at".split()
+TOOLS = 'id session_id seq ts tool summary stage_updated_at'.split()
 STAGED_SESSIONS = " and s.title is not 'Guardian review'"
 STAGED_MESSAGES = (" and (m.role is null or m.role not in ('control','tool','developer','system','synthetic'))"
                    " and length(m.text) > 0"
@@ -139,6 +140,14 @@ def _export(c, machine, since, out, *, session_snapshot=False, staged=False):
         b = wire("message", row); out.write(b); h.update(b); stats["messages"] += 1
         if row[-1] is not None and row[-1] > stats["max_updated_at"]:
             stats["max_updated_at"] = row[-1]
+    if staged and stage_has_tools(c):
+        stats["tools"] = 0
+        tools = ("select " + ",".join("t." + x for x in TOOLS)
+                 + " from tool_trail t join sessions s using(session_id) where s.machine = ?"
+                 + STAGED_SESSIONS + " and t.stage_updated_at > ? order by t.stage_updated_at,t.rowid")
+        for row in c.execute(tools, (machine, since)):
+            b = wire("tool", row); out.write(b); h.update(b); stats["tools"] += 1
+            stats["max_updated_at"] = max(stats["max_updated_at"], row[-1])
     stats["sha256"] = h.hexdigest()
     out.write((json.dumps(["end", stats]) + "\n").encode())
     out.flush()
@@ -372,6 +381,12 @@ def serve():
         raise SyncError("only 'export --since <ms>' and 'import' are allowed")
 
 
+def stage_has_tools(c):
+    return os.environ.get("SESSIONS_TOOL_TRAIL") == "1" and c.execute(
+        "SELECT 1 FROM sqlite_schema WHERE name='tool_trail' AND type='table'"
+    ).fetchone() is not None
+
+
 def stage_can_advance(stage, machine, since):
     with contextlib.closing(connect(stage)) as c:
         # CREATE/ALTER can be interrupted between statements. Only inspect
@@ -389,6 +404,12 @@ def stage_can_advance(stage, machine, since):
             "SELECT max(m.updated_at) FROM messages m JOIN sessions s USING(session_id) WHERE s.machine = ?"
             + STAGED_SESSIONS + STAGED_MESSAGES, (machine,),
         ).fetchone()
+        if stage_has_tools(c):
+            latest, = c.execute(
+                "SELECT max(t.stage_updated_at) FROM tool_trail t JOIN sessions s USING(session_id) "
+                "WHERE s.machine = ?" + STAGED_SESSIONS, (machine,),
+            ).fetchone()
+            newest = max(newest or -1, latest or -1)
         return newest is not None and next_cursor(newest, since) > since
 
 

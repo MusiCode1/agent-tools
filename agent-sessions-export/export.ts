@@ -19,6 +19,7 @@ import { repairStagedJson } from "./staged-json";
 import { readOpencode, opencodeDbPath, opencodeSignature } from "./opencode-store";
 import { indexClaudeJsonl, readJsonlMeta, readJsonlSession } from "./jsonl-meta";
 import { findAntigravity, readAntigravity } from "./antigravity-store";
+import { RETENTION_MS, toolInputs, toolTrailStart } from "./tool-trail";
 import { indexCodexSessions, readCodexSession, codexTitles } from "./codex-store";
 import { acquireWriterLock, SessionsDb, StageBatchReady, schemaProbeReport, type DbMsg, type DbSession } from "./db";
 import { dbTarget, serverTargetKey } from "./connection";
@@ -294,6 +295,8 @@ if (staging) {
 } else if (existsSync(statePath)) {
   try { state = JSON.parse(readFileSync(statePath, "utf8")); } catch { state = {}; }
 }
+const trailStart = toolTrailStart();
+const trailOldest = trailStart === undefined ? undefined : Math.max(trailStart, Date.now() - RETENTION_MS);
 const sdb = releaseWriterLock ? await SessionsDb.open(target, stageMiB, stageSince === undefined ? undefined : { since: stageSince, machine: cfg.machine }) : null;
 if (sdb && stageSince !== undefined) {
   try {
@@ -721,13 +724,14 @@ for (const [sid, jsonlPath] of jsonlIdx) {
     lean: m.lean === undefined ? undefined : redact(m.lean, redactStats),
     extra: redactDeep(m.extra, redactStats),
     heavy: undefined,
+    toolTrail: toolInputs(m, trailOldest),
   }));
   if (sdb) dbAdded += await captureSession(session, safe, sigKey, oldCount);
   finishStagedFile(sigKey, jsonlPath, sig);
   if (archiveCurrent) { alreadyDone++; continue; }
   if (staging) continue;
   const jsonBody = JSON.stringify(
-    { session, messages: safe.map(({ heavy, ...rest }) => rest) }, null, 2);
+    { session, messages: safe.map(({ heavy, toolTrail, ...rest }) => rest) }, null, 2);
   const md = [
     `# ${session.title ?? "(ללא כותרת)"}`, "",
     `*${agent} · ${project} · ${r.meta.started_at?.slice(0, 19) ?? "?"}*`, "",
@@ -829,13 +833,14 @@ for (const [sid, rolloutPath] of codexIdx) {
     lean: m.lean === undefined ? undefined : redact(m.lean, redactStats),
     extra: redactDeep(m.extra, redactStats),
     heavy: undefined,
+    toolTrail: toolInputs(m, trailOldest),
   }));
   if (sdb) dbAdded += await captureSession(session, safe, sigKey, oldCount);
   if (!r.waiting) finishStagedFile(sigKey, rolloutPath, sig);
   if (archiveCurrent) { alreadyDone++; continue; }
   if (staging) continue;
   const jsonBody = JSON.stringify(
-    { session, messages: safe.map(({ heavy, ...rest }) => rest) }, null, 2);
+    { session, messages: safe.map(({ heavy, toolTrail, ...rest }) => rest) }, null, 2);
   const md = [
     `# ${session.title ?? "(ללא כותרת)"}`, "",
     `*${agent} · ${project} · ${r.meta.started_at?.slice(0, 19) ?? "?"}*`, "",
@@ -911,12 +916,13 @@ for (const { id: sid, path: transcriptPath, info } of findAntigravity(HOME, anti
     lean: m.lean === undefined ? undefined : redact(m.lean, redactStats),
     extra: redactDeep(m.extra, redactStats),
     heavy: undefined,
+    toolTrail: toolInputs(m, trailOldest),
   }));
   if (sdb) dbAdded += await captureSession(session, safe, sigKey);
   if (archiveCurrent) { alreadyDone++; continue; }
   if (staging) continue;
   const jsonBody = JSON.stringify(
-    { session, messages: safe.map(({ heavy, ...rest }) => rest) }, null, 2);
+    { session, messages: safe.map(({ heavy, toolTrail, ...rest }) => rest) }, null, 2);
   const md = [
     `# ${session.title ?? "(ללא כותרת)"}`, "",
     `*${agent} · ${project} · ${r.meta.started_at?.slice(0, 19) ?? "?"}*`, "",

@@ -2718,17 +2718,17 @@ def index_lag(confdir):
     return hours if hours > 24 else None
 
 
-def show_session(sid_frag, jsonout):
+def show_session(sid_frag, jsonout, tools=False):
     """ask session <id> — קריאת סשן מלא. מקבל גם קיצור (8 תווים מפלט החיפוש),
     מה ש-sq --session אינו עושה: הוא דורש את המזהה המלא."""
     try:
         with _sessions_connection() as con:
-            return _show_session(con, sid_frag, jsonout)
+            return _show_session(con, sid_frag, jsonout, tools)
     except SessionsConnectionError as exc:
         die(str(exc))
 
 
-def _show_session(con, sid_frag, jsonout):
+def _show_session(con, sid_frag, jsonout, tools=False):
     selection = "select session_id, cli, project, cwd, started_at, title from sessions "
     rows = con.execute(selection + "where session_id = ?", (sid_frag,)).fetchall()
     if not rows:
@@ -2756,23 +2756,31 @@ def _show_session(con, sid_frag, jsonout):
             print(f"  {short_sid(r[0])}  {r[2]} · {r[1]} · {ttl}", file=sys.stderr)
         sys.exit(2)
     sid, cli, proj, cwd, started, title = rows[0]
-    messages_sql = "select role, model, ts, text from messages where session_id = ? order by seq, rowid"
-    if isinstance(con, _RemoteSessions):
-        msgs = []
+    def session_rows(sql):
+        if not isinstance(con, _RemoteSessions):
+            return con.execute(sql, (sid,)).fetchall()
+        rows = []
         page_size = 200
         while True:
-            page = con.execute(messages_sql + " limit ? offset ?", (sid, page_size, len(msgs))).fetchall()
-            msgs.extend(page)
+            page = con.execute(sql + " limit ? offset ?", (sid, page_size, len(rows))).fetchall()
+            rows.extend(page)
             if len(page) < page_size:
-                break
-    else:
-        msgs = con.execute(messages_sql, (sid,)).fetchall()
+                return rows
+
+    msgs = session_rows("select role, model, ts, text from messages where session_id = ? order by seq, rowid")
+    has_tools = tools and con.execute(
+        "select 1 from sqlite_schema where name = 'tool_trail' and type = 'table'"
+    ).fetchone()
+    trail = session_rows("select seq, ts, tool, summary from tool_trail where session_id = ? order by seq, ts, id") if has_tools else []
     if jsonout:
         meta_cursor = con.execute("select * from sessions where session_id = ?", (sid,))
         metadata = dict(zip((column[0] for column in meta_cursor.description), meta_cursor.fetchone()))
-        print(json.dumps({"session": {"id": sid, **metadata},
-                          "messages": [{"role": r, "model": m, "ts": t, "text": x}
-                                       for r, m, t, x in msgs]}, ensure_ascii=False))
+        result = {"session": {"id": sid, **metadata},
+                  "messages": [{"role": r, "model": m, "ts": t, "text": x} for r, m, t, x in msgs]}
+        if tools:
+            result["tool_trail"] = [
+                {"seq": seq, "ts": ts, "tool": name, "summary": summary} for seq, ts, name, summary in trail]
+        print(json.dumps(result, ensure_ascii=False))
         return
     print(f"# {' '.join((title or '(ללא כותרת)').split())}")
     print(f"{cli} · {proj} · {cwd or '?'} · {len(msgs)} הודעות")
@@ -2780,6 +2788,10 @@ def _show_session(con, sid_frag, jsonout):
     for role, model, ts, text in msgs:
         print(f"\n## {role}{f' ({model})' if model else ''} · {fmt_ts(ts)}")
         print(text)
+    if tools:
+        print("\n## קריאות כלים")
+        for seq, _, name, summary in trail:
+            print(f"[{seq}] {name} {summary}".rstrip())
 
 
 def fmt_ts(ms):
@@ -3342,14 +3354,15 @@ def main():
     # הארגומנט השני: דגל ⇒ חיפוש. `ask -- session` נשאר למקרה הנדיר
     # שבו מחפשים את הצירוף "session <משהו>" כטקסט.
     if (len(sys.argv) > 2 and sys.argv[1] == "session"
-            and (not sys.argv[2].startswith("-") or sys.argv[2] == "--"
-                 or (sys.argv[2] == "--json" and "--" in sys.argv[3:]))):
+            and (not sys.argv[2].startswith("-") or sys.argv[2] in ("--", "--tools")
+                 or (sys.argv[2] == "--json" and any(flag in sys.argv[3:] for flag in ("--", "--tools"))))):
         sp = argparse.ArgumentParser(prog="ask session", description="קריאת סשן מלא מהארכיון")
         sp.add_argument("id", help="מזהה סשן — מלא או קיצור מפלט החיפוש")
         sp.add_argument("--json", action="store_true")
+        sp.add_argument("--tools", action="store_true", help="הצגת קלטי כלים שנשמרו ב־30 הימים האחרונים")
         a = sp.parse_args(sys.argv[2:])
         require("sessions")
-        return show_session(a.id, a.json)
+        return show_session(a.id, a.json, a.tools)
     if len(sys.argv) > 2 and sys.argv[1] == "msg" and (not sys.argv[2].startswith("-") or sys.argv[2] == "--"):
         sp = argparse.ArgumentParser(prog="ask msg", description="🔒 הודעה מהאינדקס, עם ההודעות שסביבה בשיחה")
         sp.add_argument("ref", help="מזהה מפלט החיפוש (ask msg <ref>)")

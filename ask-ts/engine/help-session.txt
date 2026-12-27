@@ -1,4 +1,4 @@
-usage: ask session [-h] [--json] id
+usage: ask session [-h] [--json] [--tools] id
 
 קריאת סשן מלא מהארכיון
 
@@ -8,3 +8,4 @@ positional arguments:
 options:
   -h, --help  show this help message and exit
   --json
+  --tools     הצגת קלטי כלים שנשמרו ב־30 הימים האחרונים

@@ -140,6 +140,49 @@ class FileMode(unittest.TestCase):
             for table in ("messages_fts", "messages_words_fts"):
                 self.assertEqual(db.execute(f"SELECT count(*) FROM {table}_docsize").fetchone(), (3,))
 
+    def test_capture_tool_inputs_from_rollout_and_expire_only_trail(self):
+        from datetime import datetime, timezone
+
+        now = int(time.time() * 1000)
+        sid = "01a00000-0000-7000-8000-00000000001a"
+        rollout = self.home / f".codex/archived_sessions/rollout-2026-03-01T10-00-00-{sid}.jsonl"
+        rollout.parent.mkdir(parents=True)
+
+        def item(ms, **payload):
+            timestamp = datetime.fromtimestamp(ms / 1000, timezone.utc).isoformat()
+            return json.dumps({"timestamp": timestamp, "type": "response_item", "payload": payload}) + "\n"
+
+        rollout.write_text("".join((
+            item(now - 2000, type="message", role="user", content=[{"type": "input_text", "text": "Question"}]),
+            item(now - 2000, type="function_call", name="exec", arguments='{"cmd":"historical"}'),
+            item(now, type="function_call", name="exec", arguments=json.dumps({
+                "cmd": "check --password fixture-only " + "✓" * 250})),
+            item(now, type="custom_tool_call", name="inspect", input=json.dumps({
+                "image": "fixture-pixel", "sample": "ok"})),
+            item(now, type="function_call_output", output="tool output must be excluded"),
+            item(now, type="reasoning", summary="reasoning must be excluded"),
+            item(now, type="message", role="assistant", content=[{"type": "output_text", "text": "Answer"}]),
+        )))
+        env = self.env | {"SESSIONS_TOOL_TRAIL": "1", "SESSIONS_TOOL_TRAIL_SINCE": str(now - 1000)}
+        args = (BUN, "export.ts", "--apply", "--out=db")
+        self.cli(*args, env=env)
+        self.cli(*args, env=env)
+        with closing(sqlite3.connect(self.file_db)) as db, db:
+            messages = db.execute("SELECT id,seq,text FROM messages ORDER BY seq").fetchall()
+            self.assertEqual([row[1:] for row in messages], [(0, "Question"), (6, "Answer")])
+            rows = db.execute("SELECT seq,tool,summary FROM tool_trail ORDER BY seq").fetchall()
+            self.assertEqual([row[:2] for row in rows], [(2, "exec"), (3, "inspect")])
+            self.assertEqual(len(rows[0][2]), 200)
+            self.assertIn("[REDACTED", rows[0][2])
+            self.assertNotIn("fixture-only", rows[0][2])
+            self.assertEqual(rows[1][2], '{"sample":"ok"}')
+            for key, ts, owner in (("expired", now - 31 * 86400000, sid), ("orphan", None, "missing")):
+                db.execute("INSERT INTO tool_trail VALUES(?,?,0,?,'fixture','old')", (key, owner, ts))
+        self.cli(BUN, "prune-tool-trail.ts", "--local", env=env | {"SESSIONS_DB_URL": self.file_db.as_uri()})
+        with closing(sqlite3.connect(self.file_db)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM tool_trail").fetchone(), (2,))
+            self.assertEqual(db.execute("SELECT id,seq,text FROM messages ORDER BY seq").fetchall(), messages)
+
     def test_secondary_stage_seed_and_continue_without_legacy_db(self):
         cass = self.temp / "cass.sqlite"
         self.config.update(machine="source-secondary", cass_db=str(cass))
@@ -957,6 +1000,7 @@ def b64(data):
 
 @unittest.skipUnless(os.environ.get("SQLD_TEST_BIN"), "set SQLD_TEST_BIN to a pinned sqld executable")
 class HttpMode(FileMode):
+    test_capture_tool_inputs_from_rollout_and_expire_only_trail = None
     # The base test runs once under FileMode.
     test_file_legacy_heavy_and_restore = None
     test_filtered_update_preserves_ids_and_sequences_from_the_old_writer = None
@@ -1180,12 +1224,20 @@ class HttpMode(FileMode):
         stage.parent.mkdir(parents=True)
         (cfg / "config.json").write_text(json.dumps({
             "machine": "source-secondary", "db_path": str(source_home / "unused.sqlite"),
+            "project_roots": [str(self.temp)], "repos": {"local": str(self.repo)}, "default": "local",
         }))
+        stage.with_suffix(".sqlite3.signatures.json").write_text("{}")
         stamp = int(time.time() * 1000)
         large_blob = bytes(range(256)) * 9000
         with closing(sqlite3.connect(stage)) as con, con:
             con.executescript(SESSIONS_SQL)
-            con.execute("ALTER TABLE messages ADD COLUMN heavy BLOB")
+            con.executescript("""ALTER TABLE messages ADD COLUMN heavy BLOB;
+                CREATE TABLE tool_trail(id TEXT PRIMARY KEY, session_id TEXT NOT NULL, seq INTEGER NOT NULL,
+                    ts INTEGER, tool TEXT NOT NULL, summary TEXT NOT NULL, stage_updated_at INTEGER NOT NULL);
+                CREATE INDEX idx_tool_trail_stage ON tool_trail(stage_updated_at);
+            """)
+            con.execute("INSERT INTO tool_trail VALUES('tool-fixture','partial',2,?,'exec','fixture',?)",
+                        (stamp, stamp + 1))
             con.execute("INSERT INTO sessions(session_id,machine,cli,title) "
                         "VALUES('partial','source-secondary','codex','Committed metadata')")
             con.execute("INSERT INTO messages(id,content_hash,session_id,seq,role,text,updated_at,heavy) "
@@ -1208,11 +1260,22 @@ class HttpMode(FileMode):
         writer = self.route_by_host(self.writer) | {
             "AGENT_SESSIONS_WRITER_MACHINE": "central-host",
             "AGENT_SESSIONS_SYNC_CONFIG": str(sync_cfg),
+            "SESSIONS_TOOL_TRAIL": "1", "SESSIONS_TOOL_TRAIL_SINCE": str(stamp - 1000),
         }
         cli = (BUN, "pull.ts", "--peer", "source")
         self.cli(*cli, env=writer | {"FIXTURE_SOURCE_FAIL": "17"}, ok=False)
         success = json.loads(self.cli(*cli, env=writer).stdout)
-        self.assertEqual((success["since"], success["next"], success["message"]), (-1, stamp - 120_000, 1))
+        self.assertEqual((success["since"], success["next"], success["message"]), (-1, stamp + 1 - 120_000, 1))
+        self.assertEqual(success["tool"], 1)
+        self.cli(*cli, env=writer)
+        result = self.cli(BUN, "-e", """
+            import { dbTarget, openIndex } from './connection';
+            const db = openIndex(dbTarget());
+            const { rows } = await db.execute("SELECT id,seq,tool,summary FROM tool_trail ORDER BY id");
+            console.log(JSON.stringify(rows));
+            db.close();
+        """, env=self.route_by_host(self.writer))
+        self.assertEqual(json.loads(result.stdout), [{"id": "tool-fixture", "seq": 2, "tool": "exec", "summary": "fixture"}])
         out = self.temp / "stage-receiver"
         self.cli(BUN, "dump.ts", "--dir", str(out), env=self.route_by_host(self.backup))
         con = self.restored(out)

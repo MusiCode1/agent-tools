@@ -13,6 +13,7 @@ ask --knowledge 'filename:README.md widget' --json
 ask --knowledge --compact 'widget reset'
 
 ask session <short>              # קיצור מפלט החיפוש
+ask session --tools <id>       # תמציות קלט של כלים שנשמרו לטווח קצר
 ask session --json -- <full-id>  # מזהה מלא, גם אם הוא מתחיל במקף; כל שדות ה-DB
 ask msg <ref> [--around 8]       # 🔒 הודעה וההודעות שסביבה באותה שיחה
 
@@ -162,6 +163,7 @@ ask contacts --comms <שם|מספר> [--json]
 **‏8 · `ask session <short>` מקבל קיצור.** התאמת הקיצור נעשית בשם הסשן
 עצמו, בלי להתאים בטעות לתיקיית אב שמשותפת לסשנים אחרים. פלט
 `ask session --json` כולל את כל שדות רשומת ה־DB ואת ההודעות.
+`ask session --tools <id> --json` מוסיף את מערך `tool_trail` בסדר ההודעות.
 ⚠️ וה-DB מחזיק סשן גם לפי נתיב וגם לפי UUID — ‏611 "התנגשויות" ב-8 תווים,
 רובן אותו סשן פעמיים; `ask` מאחד ובוחר את הרשומה העשירה.
 

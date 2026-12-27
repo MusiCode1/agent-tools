@@ -21,6 +21,7 @@ import { CLOCK_KEY, REMOTE_TIMESTAMP, WRITE_BATCH_BYTES, WRITE_BATCH_ROWS, write
 import { createHash } from "node:crypto";
 import { messageId } from "./message-id";
 import { redact } from "./redact";
+import { ensureToolTrail, insertToolTrail, pruneToolTrail, toolTrailStart, type ToolInput } from "./tool-trail";
 import { keepMessage, keepSession } from "./message-filter";
 import { spawnSync } from "node:child_process";
 import { closeSync, lstatSync, mkdirSync, openSync, readlinkSync, realpathSync, statfsSync } from "node:fs";
@@ -57,6 +58,7 @@ export type DbMsg = {
   lean?: string;
   extra?: Record<string, unknown>;  // מטא שלם — נשמר גלוי
   heavy?: unknown[];                // מטען המקור של אירועי כלים וחשיבה
+  toolTrail?: ToolInput[];
   /** מזהה ההודעה נגזר ממיקומה בסשן, ולכן סוג רשומה שהקורא מתחיל לשמור באמצע הדרך
    *  היה מזיז את כל מה שאחריו ומכפיל סשנים שכבר נשמרו. רשומה כזו מקבלת את המיקום של
    *  ההודעה שלפניה, עם מונה משלה, ומוצגת מיד אחריה. */
@@ -344,7 +346,21 @@ export class StageBatchReady extends Error {}
 // by the full retention interval plus the receiver's two-minute overlap.
 const STAGE_INTERVAL_MS = 32 * 60_000;
 
+function* positioned(messages: DbMsg[]) {
+  let seq = -1, asides = 0;
+  for (const [index, message] of messages.entries()) {
+    if (message.aside) asides++;
+    else { seq++; asides = 0; }
+    yield { index, message, seq: Math.max(seq, 0), position: message.aside ? `${seq}+${asides}` : seq };
+  }
+}
+
+function captureSignature({ toolTrail, ...message }: DbMsg): string {
+  return JSON.stringify(message);
+}
+
 export class SessionsDb {
+  private readonly trailEnabled = toolTrailStart() !== undefined;
   private stagedBytes = 0;
   private stageSince: number | undefined;
   private stageRetryAt = 0;
@@ -358,7 +374,10 @@ export class SessionsDb {
     if (target.path !== undefined) mkdirSync(dirname(target.path), { recursive: true });
     const db = openIndex(target);
     try {
-      if (target.path === undefined) return new SessionsDb(db, true, await hasWordsFts(db));
+      if (target.path === undefined) {
+        if (toolTrailStart() !== undefined) await ensureToolTrail(db, false);
+        return new SessionsDb(db, true, await hasWordsFts(db));
+      }
 
       if (stageMiB !== undefined) {
         const mode = await db.execute("PRAGMA journal_mode=DELETE");
@@ -375,6 +394,7 @@ export class SessionsDb {
         const limit = await db.execute(`PRAGMA max_page_count=${pages}`);
         if (Number(limit.rows[0].max_page_count) !== pages) throw new Error("cannot cap staging pages");
         await db.execute("PRAGMA temp_store=MEMORY");
+        if (toolTrailStart() !== undefined) await ensureToolTrail(db, true);
         if (acknowledgement) {
           const columns = async (table: string) => new Set(
             (await db.execute(`PRAGMA table_info(${table})`)).rows.map(row => row.name),
@@ -412,6 +432,10 @@ export class SessionsDb {
         }
       }
       await db.executeMultiple(INDEXES);
+      if (toolTrailStart() !== undefined) {
+        if (stageMiB === undefined) await ensureToolTrail(db, false);
+        else await pruneToolTrail(db);
+      }
       return new SessionsDb(db, false, stageMiB === undefined && await hasWordsFts(db), stageMiB !== undefined,
         stageMiB === undefined ? undefined : { path: target.path, bytes: stageMiB * 1024 * 1024 });
     } catch (error) {
@@ -428,10 +452,14 @@ export class SessionsDb {
     // continue on this one to keep its max_page_count and temp_store.
     await this.db.execute("BEGIN IMMEDIATE");
     try {
+      const { rows: trail } = await this.db.execute(
+        "SELECT 1 FROM sqlite_schema WHERE name = 'tool_trail' AND type = 'table'",
+      );
       const { rows: [state] } = await this.db.execute({
         sql: `SELECT (SELECT value FROM export_state WHERE key = ?) AS floor,
                      ${REMOTE_TIMESTAMP} AS clock,
-                     MAX(updated_at) AS newest FROM messages`,
+                     max(coalesce(MAX(updated_at),-1), ${trail.length
+                      ? "coalesce((SELECT MAX(stage_updated_at) FROM tool_trail),-1)" : "-1"}) AS newest FROM messages`,
         args: [floorKey],
       });
       const floor = Number(state.floor ?? -1);
@@ -553,7 +581,7 @@ export class SessionsDb {
   async upsertSession(s: DbSession, msgs: DbMsg[], captureSource?: string, verifiedHistory = 0): Promise<number> {
     if (!keepSession(s.title)) return 0;
     if (probe && probeStats) {
-      try { probe.schemaProbe(s, msgs, probeStats); } catch { /* גילוי בלבד */ }
+      try { probe.schemaProbe(s, msgs.map(({ toolTrail, ...message }) => message), probeStats); } catch { /* גילוי בלבד */ }
     }
     const sid = String(s.external_id ?? `${s.machine}:${s.agent}:${s.title ?? ""}`);
     const session = {
@@ -572,7 +600,7 @@ export class SessionsDb {
       ? "staging:prefix:v1:" + sha(JSON.stringify([captureSource ?? null, s.machine, s.agent, sid]))
       : undefined;
     const prefix = progressKey ? createHash("sha256") : undefined;
-    const addToPrefix = (message: DbMsg) => prefix?.update(JSON.stringify(message)).update("\n");
+    const addToPrefix = (message: DbMsg) => prefix?.update(captureSignature(message)).update("\n");
     let completed = 0;
     if (progressKey && prefix) {
       const { rows } = await this.db.execute({
@@ -590,7 +618,7 @@ export class SessionsDb {
     }
     const progress = completed ? prefix : progressKey ? createHash("sha256") : undefined;
     while (completed < verifiedHistory) {
-      progress?.update(JSON.stringify(msgs[completed])).update("\n");
+      progress?.update(captureSignature(msgs[completed])).update("\n");
       completed++;
     }
     let checkpoints: string[] = [];
@@ -777,13 +805,9 @@ export class SessionsDb {
       (id, content_hash, session_id, seq, role, model, ts, parent_id, text, extra, updated_at${receiptColumn})
       ${insertSource} RETURNING id`;
 
-    let seq = -1, asides = 0;
-    for (const [index, m] of msgs.entries()) {
-      if (m.aside) asides++;
-      else { seq++; asides = 0; }
+    for (const { index, message: m, seq, position } of positioned(msgs)) {
       if (index < completed) continue;
-      progress?.update(JSON.stringify(m)).update("\n");
-      const position = m.aside ? `${seq}+${asides}` : seq;
+      progress?.update(captureSignature(m)).update("\n");
       if (!keepMessage(m.role, m.lean ?? m.content)) continue;
       const text = indexedText(m);
       const ch = sha(text);
@@ -815,7 +839,7 @@ export class SessionsDb {
       inserts.push(statements.length);
       statements.push({ sql: insertSql, args: {
         ...args,
-        $ch: ch, $session: sid, $seq: Math.max(seq, 0), $role: m.role, $ts: tsMs(m.created_at), $text: text,
+        $ch: ch, $session: sid, $seq: seq, $role: m.role, $ts: tsMs(m.created_at), $text: text,
       } });
       if (progress) checkpoints.push(`${index + 1}:${progress.copy().digest("hex")}`);
       if (!this.staging && INDEXED_ROLES.has(m.role)) {
@@ -823,6 +847,22 @@ export class SessionsDb {
       }
     }
     if (statements.length) await flush();
+    if (this.trailEnabled) {
+      let trail: InStatement[] = [];
+      for (const { message, seq, position } of positioned(msgs)) {
+        const ts = tsMs(message.created_at);
+        if (ts === null || !message.toolTrail) continue;
+        for (const [index, input] of message.toolTrail.entries()) {
+          const id = sha(JSON.stringify([s.machine, s.agent, sid, position, index, input.tool])).slice(0, 32);
+          trail.push(insertToolTrail(id, sid, seq, ts, input, this.staging));
+          if (trail.length >= WRITE_BATCH_ROWS) {
+            await writeBatch(this.db, trail, this.staging);
+            trail = [];
+          }
+        }
+      }
+      if (trail.length) await writeBatch(this.db, trail, this.staging);
+    }
     this.enrichedTotal += enriched;
     return added;
   }

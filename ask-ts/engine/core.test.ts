@@ -7,7 +7,7 @@ describe("CLI arguments", () => {
   test("keeps literal command words and constrains source selection", () => {
     expect(parseArgs(["--", "session"], null)).toMatchObject({ term: "session", used: ["knowledge", "sessions"] });
     expect(parseArgs(["session", "--json", "--", "-fixture"], ["sessions"]))
-      .toEqual({ command: "session", json: true, id: "-fixture" });
+      .toEqual({ command: "session", json: true, id: "-fixture", tools: false });
     expect(parseArgs(["--src", "sessions,knowledge,sessions", "kind:runbook widget"], null))
       .toMatchObject({ used: ["knowledge"], excluded: ["sessions"] });
     expect(parseArgs(["widget"], ["knowledge", "comms"])).toMatchObject({ used: ["knowledge"] });

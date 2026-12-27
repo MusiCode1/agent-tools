@@ -8,7 +8,7 @@ import { failure, renderWithBudget, type SourceResult, type WarningDetail } from
 type SearchSource = (args: SearchArgs, context: number, signal?: AbortSignal) => Promise<SourceResult>;
 export interface Backends {
   sessions?: SearchSource;
-  session?: (id: string, json: boolean, signal?: AbortSignal) => Promise<string>;
+  session?: (id: string, json: boolean, tools: boolean, signal?: AbortSignal) => Promise<string>;
   knowledge?: SearchSource;
   diary?: SearchSource;
   delayedSessions?: () => string[];
@@ -79,7 +79,7 @@ export class Engine {
     if (command.command === "session") {
       const session = this.backends.session;
       if (!session) throw new Error("session reader unavailable");
-      return { code: 0, stdout: await session(command.id, command.json, signal), stderr: "" };
+      return { code: 0, stdout: await session(command.id, command.json, command.tools, signal), stderr: "" };
     }
     if (command.reading_comms) return { code: 0, stdout: await showRecent(command, signal), stderr: "" };
 

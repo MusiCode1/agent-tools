@@ -12,9 +12,12 @@ import { dbTarget, openIndex } from "./connection";
 import { INDEXED_ROLES, acquireWriterLock, hasWordsFts, indexMessage } from "./db";
 import { REMOTE_TIMESTAMP, WRITE_BATCH_BYTES, WRITE_BATCH_ROWS, writeBatch } from "./write-batch";
 
+import { ensureToolTrail, insertToolTrail, RETENTION_MS, TOOL_TRAIL_COLUMNS, toolTrailStart } from "./tool-trail";
+import { redact } from "./redact";
 import { keepMessage, keepSession } from "./message-filter";
 
 const MARGIN_MS = 120_000;
+const WIRE_TOOL_COLUMNS = [...TOOL_TRAIL_COLUMNS, "updated_at"];
 const INDEX_MESSAGE_COLUMNS = MESSAGE_COLUMNS.filter(c => c !== "heavy");
 type WireRow = Record<string, InValue>;
 type Peer = { name: string; direction: string; machine: string; ssh: string[] };
@@ -136,6 +139,9 @@ function sourceMessage(row: WireRow, wordsFts: boolean, old?: Row): InStatement[
 
 export async function importSource(index: Client, peer: Peer, since: number) {
   const wordsFts = await hasWordsFts(index);
+  const trailStart = toolTrailStart();
+  const oldest = trailStart === undefined ? undefined : Math.max(trailStart, Date.now() - RETENTION_MS);
+  if (oldest !== undefined) await ensureToolTrail(index, false);
   // The source command and wire format are the same as the legacy pull.
   const proc = Bun.spawn([...peer.ssh, `export --since ${since}`], {
     stdin: "ignore", stdout: "pipe", stderr: "inherit",
@@ -144,10 +150,10 @@ export async function importSource(index: Client, peer: Peer, since: number) {
   try {
     const hash = createHash("sha256");
     const seenSessions = new Map<string, boolean>();
-    const counts = { session: 0, message: 0 };
+    const counts = { session: 0, message: 0, tool: 0 };
     let maxTime = since;
     let footer: Record<string, unknown> | undefined;
-    let sessions: WireRow[] = [], messages: WireRow[] = [];
+    let sessions: WireRow[] = [], messages: WireRow[] = [], tools: InStatement[] = [];
     let batchBytes = 0;
     async function flush() {
       if (sessions.length) {
@@ -161,8 +167,10 @@ export async function importSource(index: Client, peer: Peer, since: number) {
         const statements = messages.flatMap(row => sourceMessage(row, wordsFts, old.get(id(row.id))));
         if (statements.length) await writeBatch(index, statements, true);
       }
+      if (tools.length) await index.batch(tools, "write");
       sessions = [];
       messages = [];
+      tools = [];
       batchBytes = 0;
     }
 
@@ -172,38 +180,54 @@ export async function importSource(index: Client, peer: Peer, since: number) {
       if (kind === "end") {
         if (!payload || payload.machine !== peer.machine || payload.since !== since
             || payload.sessions !== counts.session || payload.messages !== counts.message
+            || (payload.tools ?? 0) !== counts.tool
             || payload.max_updated_at !== maxTime || payload.sha256 !== hash.digest("hex")) {
           throw new Error("invalid source footer, counts, or checksum");
         }
         footer = payload;
         continue;
       }
-      if (kind !== "session" && kind !== "message") throw new Error("unknown source record");
+      if (kind !== "session" && kind !== "message" && kind !== "tool") throw new Error("unknown source record");
       hash.update(line + "\n");
       counts[kind]++;
-      const row = readRow(kind === "session" ? SESSION_COLUMNS : MESSAGE_COLUMNS, payload);
-      if (batchBytes + Buffer.byteLength(line) > WRITE_BATCH_BYTES || sessions.length + messages.length >= WRITE_BATCH_ROWS) {
+      const row = readRow(kind === "session" ? SESSION_COLUMNS : kind === "message" ? MESSAGE_COLUMNS : WIRE_TOOL_COLUMNS, payload);
+      if (batchBytes + Buffer.byteLength(line) > WRITE_BATCH_BYTES || sessions.length + messages.length + tools.length >= WRITE_BATCH_ROWS) {
         await flush();
       }
       batchBytes += Buffer.byteLength(line);
       if (kind === "session") {
         if (text(row.machine) !== peer.machine) throw new Error("source stream contains another machine");
         const sessionId = id(row.session_id);
-        if (seenSessions.has(sessionId) || counts.message) throw new Error("duplicate or late session in source stream");
+        if (seenSessions.has(sessionId) || counts.message || counts.tool) throw new Error("duplicate or late session in source stream");
         const keep = keepSession(text(row.title));
         seenSessions.set(sessionId, keep);
         if (keep) sessions.push(row);
       } else {
-        id(row.id);
+        const rowId = id(row.id);
         if ((since >= 0 && (typeof row.updated_at !== "number" || row.updated_at <= since))
             || (typeof row.updated_at === "number" && row.updated_at < 0)) {
           throw new Error("message timestamp outside source cursor range");
         }
-        const keep = seenSessions.get(id(row.session_id));
+        const sessionId = id(row.session_id);
+        const keep = seenSessions.get(sessionId);
         if (keep === undefined) throw new Error("message without an owning source session");
         maxTime = Math.max(maxTime, Number(row.updated_at ?? since));
-        const body = text(row.text);
-        if (keep && typeof body === "string" && keepMessage(text(row.role), body)) messages.push(row);
+        if (kind === "tool") {
+          const tool = text(row.tool), summary = text(row.summary);
+          if (typeof row.seq !== "number" || row.seq < 0 || typeof row.ts !== "number"
+              || typeof tool !== "string" || !tool || [...tool].length > 100
+              || typeof summary !== "string" || [...summary].length > 200) {
+            throw new Error("invalid tool trail record in source stream");
+          }
+          if (keep && oldest !== undefined && row.ts >= oldest) {
+            tools.push(insertToolTrail(rowId, sessionId, row.seq, row.ts,
+              { tool: [...redact(tool)].slice(0, 100).join(""), summary: [...redact(summary)].slice(0, 200).join("") }));
+          }
+        } else {
+          if (counts.tool) throw new Error("message after tool trail in source stream");
+          const body = text(row.text);
+          if (keep && typeof body === "string" && keepMessage(text(row.role), body)) messages.push(row);
+        }
       }
     }
     const rc = await proc.exited;
