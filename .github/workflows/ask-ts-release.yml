@@ -107,7 +107,7 @@ jobs:
           bun build --compile --aot --trim ask-ts/engine/fixture-cli.ts --outfile /tmp/ask-verify/fixture-cli
 
           python3 ask-ts/recoll-worker/test_recoll_worker.py /tmp/ask-verify/ask-recoll-worker
-          ASK_RECOLL_WORKER=/tmp/ask-verify/ask-recoll-worker bun test ask-ts/engine/core.test.ts ask-ts/engine/recoll-pool.test.ts
+          ASK_RECOLL_WORKER=/tmp/ask-verify/ask-recoll-worker bun test ask-ts/engine/core.test.ts ask-ts/engine/recoll-pool.test.ts ask-ts/engine/selection.test.ts
           ASK_TS_BIN=/tmp/ask-verify/fixture-cli python3 -m unittest discover -s ask-ts/engine -p 'test_comms_parity.py' -v
           ASK_TS_BIN=/tmp/ask-verify/fixture-cli python3 -m unittest discover -s ask-ts/engine -p 'test_sessions_parity.py' -v
           ASK_TS_BIN=/tmp/ask-verify/fixture-cli ASK_RECOLL_WORKER=/tmp/ask-verify/ask-recoll-worker \

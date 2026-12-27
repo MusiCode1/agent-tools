@@ -4,6 +4,17 @@ import { resolve } from "node:path";
 import { createInstrumenter } from "istanbul-lib-instrument";
 
 const mutations = [
+  { file: "engine/knowledge-query.ts", before: 'if (intent === "howto") return candidates.slice().sort',
+    after: 'if (false) return candidates.slice().sort', test: "engine/selection.test.ts", title: "howto chooses an active" },
+  { file: "engine/knowledge-query.ts", before: 'if (group === "history" && !options.allow_history) return false;',
+    after: "", test: "engine/selection.test.ts", title: "selection excludes history" },
+  { file: "engine/knowledge-query.ts", before: 'if (options.status || required.size && health.metadata === "error")',
+    after: "if (options.status)", test: "engine/selection.test.ts", title: "missing required metadata" },
+  { file: "engine/engine.ts", before: "used.length === healthy.length && !incomplete",
+    after: "used.length === healthy.length", test: "engine/selection.test.ts", title: "partial results keep healthy hits" },
+  { file: "server/search.ts", before: 'parts.sessions.stale = statusWarning(result, "sessions", "UPDATE_DELAYED")',
+    after: 'parts.sessions.stale = statusWarning(result, "knowledge", "UPDATE_DELAYED")',
+    test: "engine/selection.test.ts", title: "technical search keeps the available part" },
   { file: "server/sessions.ts", before: "const visible = readable(raw, Boolean(mixed));",
     after: 'const visible = raw ?? "";', test: "engine/core.test.ts", title: "session search rejects hidden matches" },
   { file: "engine/engine.ts", before: "signal?.throwIfAborted();\n    let result: SourceResult;",
@@ -15,7 +26,7 @@ const mutations = [
 ];
 
 export function contracts(cwd = ".", extra = []) {
-  const tests = ["engine/core.test.ts", "engine/recoll-pool.test.ts"];
+  const tests = ["engine/core.test.ts", "engine/recoll-pool.test.ts", "engine/selection.test.ts"];
   const p = spawnSync("bun", ["test", ...extra, ...tests], {cwd, stdio: "inherit"});
   if (p.status !== 0) throw p.error ?? Error("ASK behavior tests failed");
 }
