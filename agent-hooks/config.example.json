@@ -1,0 +1,38 @@
+{
+  "enabled": {
+    "claude": {
+      "pre-bash": ["drive-coding-state", "temp-rules", "rule-trigger"],
+      "post-tool": ["rule-trigger"],
+      "post-failure": ["rule-trigger"],
+      "temp-rules": ["temp-rules"]
+    },
+    "codex": {
+      "pre-bash": ["temp-rules", "rule-trigger"],
+      "post-tool": ["rule-trigger"],
+      "temp-rules": ["temp-rules"]
+    },
+    "cursor": {
+      "pre-bash": ["temp-rules", "rule-trigger"],
+      "post-tool": ["rule-trigger"],
+      "post-failure": ["rule-trigger"],
+      "temp-rules": ["temp-rules"]
+    }
+  },
+  "maxContextChars": 9500,
+  "hooks": {
+    "rule-trigger": {
+      "registry": "~/path/to/rule-triggers.json"
+    },
+    "drive-coding-state": {
+      "python": "python3",
+      "script": "~/path/to/drive-coding-hooks/agent_state_gate.py",
+      "timeoutMs": 4500
+    },
+    "temp-rules": {
+      "python": "python3",
+      "script": "~/path/to/temp-rules/gate.py",
+      "config": "~/.config/temp-rules/config.json",
+      "timeoutMs": 12000
+    }
+  }
+}

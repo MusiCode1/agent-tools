@@ -17,6 +17,7 @@
 | [`ask-ts/`](ask-ts/README.md) | מימוש נייטיבי ללא Python של `ask` ו־`ask-web` (`scriptc` + `Bun 1.5 AOT` + עובד Recoll ב־C++), כולל תמונת GHCR ו־Releases ל־Linux |
 | `comms-index/` | אינדקס מקומי להודעות אישיות (ווטסאפ, SMS מארכיון על הטלפון) עבור `ask --comms` — מפורש בלבד |
 | [`chat-listen/`](chat-listen/README.md) | רישום שיחה של T3 Code להודעות של שיחת ווטסאפ: הודעה חדשה מעירה את הסוכן, והוא יכול לענות |
+| [`agent-hooks/`](agent-hooks/README.md) | מריץ הוקים נייטיבי ומודולרי ב־TypeScript + `scriptc` עבור Claude Code, Codex ו־Cursor (מאחד `kill-by-name`, `rule-trigger`, `drive-coding-state` ו־`temp-rules` בבינארי אחד) |
 | `drive-coding-hooks/` | הוקים לסוכן שמפעיל סוכנים אחרים דרך drive-coding — בדיקת מצב ההרשאות של צאצא לפני שליחת פרומפט |
 | `reply-language-gate/` | הוק Stop ל-Claude Code לבדיקת שפת התשובה, עם חריגים לפי סשן |
 | [`temp-rules/`](temp-rules/README.md) | הנחיות זמניות לכל הסוכנים, עם מועד סיום: פקודה אחת מפיצה דרך GitHub, והוק מוסר אותן לשיחות חדשות ופתוחות |

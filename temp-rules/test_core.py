@@ -272,6 +272,30 @@ class HooksTest(unittest.TestCase):
         self.assertEqual(core.positions(after, "gate"), [
             "pre_tool_use:1:0", "pre_tool_use:2:0", "session_start:0:0", "user_prompt_submit:0:0", "subagent_start:0:0"])
 
+    def test_aliases_prevent_duplicate_and_track_positions(self):
+        before = {
+            "hooks": {
+                "SessionStart": [{"hooks": [{"type": "command", "command": "agent-hooks temp-rules --vendor codex || printf '{}'"}]}],
+                "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "agent-hooks temp-rules --vendor codex || printf '{}'"}]}],
+                "SubagentStart": [{"hooks": [{"type": "command", "command": "agent-hooks temp-rules --vendor codex || printf '{}'"}]}],
+                "PreToolUse": [
+                    {"matcher": "Bash", "hooks": [{"type": "command", "command": "agent-hooks pre-bash --vendor codex || printf '{}'"}]},
+                    {"matcher": core.DISPATCH, "hooks": [{"type": "command", "command": "agent-hooks temp-rules --vendor codex || printf '{}'"}]},
+                ],
+            }
+        }
+        aliases = (
+            "agent-hooks pre-bash --vendor codex || printf '{}'",
+            "agent-hooks temp-rules --vendor codex || printf '{}'",
+        )
+        after, missing = core.add_hooks(before, "gate", aliases=aliases)
+        self.assertEqual(missing, [])
+        self.assertEqual(after, before)
+        self.assertEqual(core.positions(before, "gate", aliases=aliases), [
+            "session_start:0:0", "user_prompt_submit:0:0", "subagent_start:0:0",
+            "pre_tool_use:0:0", "pre_tool_use:1:0",
+        ])
+
     def test_pure(self):
         source = Path(core.__file__).read_text(encoding="utf-8")
         for word in ("import os", "import sys", "subprocess", "open(", "datetime.now", "Path"):

@@ -29,6 +29,20 @@ def hook_command(config):
     return f"python3 \"{config.here['tool']}/gate.py\" || printf '{{}}'"
 
 
+def hook_aliases(client):
+    """Equivalent unified agent-hooks commands that also deliver temp-rules."""
+    home_bin = str(Path.home() / ".local/bin/agent-hooks")
+    vendor_flags = (" --vendor codex", "") if client == "codex" else ("", " --vendor claude")
+    aliases = []
+    for bin_ref in (home_bin, "$HOME/.local/bin/agent-hooks", "agent-hooks"):
+        for route in ("pre-bash", "temp-rules", "--hook temp-rules"):
+            for flag in vendor_flags:
+                for suffix in (" || printf '{}'", ""):
+                    aliases.append(f'"{bin_ref}" {route}{flag}{suffix}')
+                    aliases.append(f"{bin_ref} {route}{flag}{suffix}")
+    return tuple(aliases)
+
+
 def client_settings(client):
     path = Path.home() / CLIENTS[client]
     try:
@@ -52,9 +66,10 @@ def find_gaps(config):
     gaps, command = {}, hook_command(config)
     for client in config.here["clients"]:
         path, settings = client_settings(client)
-        if core.add_hooks(settings, command)[1]:
+        aliases = hook_aliases(client)
+        if core.add_hooks(settings, command, aliases=aliases)[1]:
             gaps[client] = "אין הוק"
-        elif client == "codex" and not approved(path, core.positions(settings, command)):
+        elif client == "codex" and not approved(path, core.positions(settings, command, aliases=aliases)):
             gaps[client] = "ההוק לא אושר במסך /hooks"
     return gaps
 
@@ -89,7 +104,7 @@ def install(config, client):
     if not gate.is_file():
         raise local.LocalError(f"אין {gate}, ולכן ההוק לא חווט")
     path, settings = client_settings(client)
-    settings, missing = core.add_hooks(settings, hook_command(config), OPTIONS[client])
+    settings, missing = core.add_hooks(settings, hook_command(config), OPTIONS[client], aliases=hook_aliases(client))
     if not missing:
         print(f"ההוק כבר מחווט ב־{path}")
         return 0

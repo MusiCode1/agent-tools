@@ -327,16 +327,17 @@ def context(notices, timezone, during_tool=False):
 
 # --- hook entries --------------------------------------------------------------
 
-def add_hooks(settings, command, options=()):
+def add_hooks(settings, command, options=(), aliases=()):
     """Return settings with the missing hook entries, and which entries were missing.
 
     New entries go last: Codex remembers its approval of a hook by the position of its entry.
     """
     settings = json.loads(json.dumps(settings))
+    accepted = {command, *aliases}
     events, missing = settings.setdefault("hooks", {}), []
     for event, matcher in HOOKS:
         groups = events.setdefault(event, [])
-        if any(group.get("matcher") == matcher and any(hook.get("command") == command for hook in group.get("hooks", []))
+        if any(group.get("matcher") == matcher and any(hook.get("command") in accepted for hook in group.get("hooks", []))
                for group in groups):
             continue
         group = {"hooks": [{"type": "command", "command": command, "timeout": 15, **dict(options)}]}
@@ -345,11 +346,12 @@ def add_hooks(settings, command, options=()):
     return settings, missing
 
 
-def positions(settings, command):
+def positions(settings, command, aliases=()):
     """Where the entries of a command are, in the words of Codex: event:group:hook."""
+    accepted = {command, *aliases}
     return [
         f"{re.sub('(?<!^)(?=[A-Z])', '_', event).lower()}:{group_at}:{hook_at}"
         for event, groups in settings.get("hooks", {}).items()
         for group_at, group in enumerate(groups)
-        for hook_at, hook in enumerate(group.get("hooks", [])) if hook.get("command") == command
+        for hook_at, hook in enumerate(group.get("hooks", [])) if hook.get("command") in accepted
     ]
