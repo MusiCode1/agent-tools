@@ -2,12 +2,11 @@ usage: ask [-h] [--knowledge] [--sessions] [--howto | --troubleshoot |
            --facts | --decisions | --docs | --code | --history] [--runbooks]
            [--kind K] [--space {wiki,library,agents}] [--entity ID]
            [--lifecycle {current,history}] [--original] [--document-media]
-           [--document-since YYYY-MM-DD] [--all-matches]
-           [--max-output BYTES] [--comms] [--diary] [--src A,B] [--channel C]
-           [--chat X] [--from X] [--until YYYY-MM-DD] [--live] [-n N]
-           [--context W] [--project X] [--cli Y] [--role R]
-           [--since YYYY-MM-DD] [--no-word] [--stem] [--json | --compact]
-           [--status]
+           [--document-since YYYY-MM-DD] [--all-matches] [--max-output BYTES]
+           [--comms] [--diary] [--src A,B] [--channel C] [--chat X] [--from X]
+           [--until YYYY-MM-DD] [--live] [-n N] [--context W] [--project X]
+           [--cli Y] [--role R] [--since YYYY-MM-DD] [--no-word] [--stem]
+           [--json | --compact] [--status]
            [term]
 
 חיפוש בידע מאונדקס ובסשנים קודמים.

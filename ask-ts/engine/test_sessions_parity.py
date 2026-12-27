@@ -15,8 +15,9 @@ from test_comms_parity import native, reference
 def canonical(output):
     """Use placeholders for the wall clock in otherwise byte-for-byte comparisons."""
     import re
-    return re.sub(r'(search_checked_at": "|search_checked_at":"|נבדק ב־)\d{4}-\d\d-\d\dT[^"\s]+',
-                  r"\1FIXTURE_CLOCK", output)
+    output = re.sub(r'(search_checked_at": "|search_checked_at":"|נבדק ב־)\d{4}-\d\d-\d\dT[^"\s]+',
+                    r"\1FIXTURE_CLOCK", output)
+    return re.sub(r'("(?:attempt|check|success)_age_seconds":)\d+', r"\1FIXTURE_AGE", output)
 
 
 class SessionParity(reference.SessionLookupTest):
