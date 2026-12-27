@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Regression checks for session IDs, JSON metadata, word filtering and the comms source."""
+from contextlib import closing
 import importlib.machinery
 import importlib.util
 import json
@@ -73,7 +74,7 @@ class SessionLookupTest(unittest.TestCase):
         config.write_text(json.dumps({'db_path':str(db)}))
         self.target = '--home-user--/common-d3bf0b65/2026-11-05_d3bf0b65_target'
         sibling = '--home-user--/common-d3bf0b65/2026-11-05_a88383c9_sibling'
-        with sqlite3.connect(db) as con:
+        with closing(sqlite3.connect(db)) as con, con:
             con.execute('create table sessions (session_id text, machine text, cli text, project text, cwd text, title text, started_at integer, ended_at integer, model text, model_provider text, parent_session_id text, usage text, meta text)')
             con.execute('create table messages (session_id text, role text, model text, ts integer, text text, seq integer)')
             for sid, project in ((self.target, 'fixture-project'), (sibling, 'foreign-project')):
@@ -136,7 +137,7 @@ class SessionLookupTest(unittest.TestCase):
         report, rows = status()
         self.assertEqual(report["search_status"], "ok")
         self.assertTrue(all(row["update_status"] == "unknown" for row in rows.values()))
-        with sqlite3.connect(self.home / "sessions.db") as con:
+        with closing(sqlite3.connect(self.home / "sessions.db")) as con, con:
             con.execute("create table export_state(key text primary key, value text)")
             con.executemany("insert into export_state values (?,?)", [
                 ("sync:pulled:missing", "1780000000000"), ("sync:completed:missing", recent)])
@@ -236,7 +237,7 @@ class SessionLookupTest(unittest.TestCase):
         self.assertEqual(self.ask('"filename:README.md"', "--sessions").returncode, 0)
 
     def test_sessions_keep_message_hits_and_group_requested_text(self):
-        with sqlite3.connect(self.home / "sessions.db") as con:
+        with closing(sqlite3.connect(self.home / "sessions.db")) as con, con:
             con.executemany("insert into messages values (?, ?, 'test', ?, ?, ?)", [
                 (self.target, "user", 2, "<t3_code_instructions>widget hidden</t3_code_instructions>", 2),
                 (self.target, "user", 3, "<t3_code_instructions>hidden</t3_code_instructions>"
@@ -295,7 +296,7 @@ class SessionLookupTest(unittest.TestCase):
                          ['foreign-project','fixture-project'])
 
     def test_search_term_with_hyphen_and_path(self):
-        with sqlite3.connect(self.home / 'sessions.db') as con:
+        with closing(sqlite3.connect(self.home / 'sessions.db')) as con, con:
             con.execute('insert into messages values (?,?,?,?,?,?)',
                         (self.target,'user','test-model',3,'run agents-kb-tools from portal/scripts',2))
             con.execute("insert into messages_fts(messages_fts) values('rebuild')")
@@ -305,7 +306,7 @@ class SessionLookupTest(unittest.TestCase):
             self.assertEqual(json.loads(result.stdout)['results'][0]['total'],1)
 
     def test_phrase_and_hebrew_prefix_survive_word_filter(self):
-        with sqlite3.connect(self.home / 'sessions.db') as con:
+        with closing(sqlite3.connect(self.home / 'sessions.db')) as con, con:
             for seq, text in ((3, 'run git worktree prune now'), (4, 'אני מאחר לפגישה של הצוות')):
                 con.execute('insert into messages values (?,?,?,?,?,?)', (self.target,'user','test-model',seq,text,seq))
             con.execute("insert into messages_fts(messages_fts) values('rebuild')")
@@ -315,7 +316,7 @@ class SessionLookupTest(unittest.TestCase):
             self.assertEqual(len(json.loads(result.stdout)['results'][0]['hits']),1,term)
 
     def test_gershayim_in_session_search(self):
-        with sqlite3.connect(self.home / 'sessions.db') as con:
+        with closing(sqlite3.connect(self.home / 'sessions.db')) as con, con:
             for seq, text in ((5, 'הסכום כולל מע"מ'), (6, 'בלי מע״מ'), (7, 'הסכום הסופי')):
                 con.execute('insert into messages values (?,?,?,?,?,?)', (self.target,'user','test-model',seq,text,seq))
             con.execute("insert into messages_fts(messages_fts) values('rebuild')")
@@ -621,7 +622,7 @@ class CommsReadTest(unittest.TestCase):
         store = self.home / 'wa-store'
         store.mkdir()
         wa = store / 'wacli.db'
-        with sqlite3.connect(wa) as con:
+        with closing(sqlite3.connect(wa)) as con, con:
             con.execute('create table messages(chat_jid, msg_id, media_key)')
             con.execute('insert into messages values (?, ?, zeroblob(32))', (self.GROUP, 'live-only'))
         self.config.write_text(json.dumps({'db_path': str(self.db),

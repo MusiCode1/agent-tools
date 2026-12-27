@@ -2,9 +2,9 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
 import { resolve } from "node:path";
+import { scope } from "./policy.mjs";
 
 const git = (...args) => execFileSync("git",args,{encoding:"utf8"}).trimEnd();
-const scope = ["ask-ts", ".github/workflows/ask-ts-release.yml"];
 const empty = () => git("hash-object","-t","tree","/dev/null");
 function check(base, tree, staged) {
   const changes = git("diff","--name-only","--no-renames","-z",base,tree,"--",...scope)
@@ -14,7 +14,7 @@ function check(base, tree, staged) {
   mkdirSync(output,{recursive:true});
   const dir = mkdtempSync(output + "/snapshot-");
   try {
-    const archive = execFileSync("git",["archive","--format=tar",tree,"--",...scope],{maxBuffer:64*1024*1024});
+    const archive = execFileSync("git",["archive","--format=tar",tree,"--","ask-ts"],{maxBuffer:64*1024*1024});
     execFileSync("tar",["-xf","-","-C",dir],{input:archive});
     const cwd = dir + "/ask-ts";
     const modules = resolve("ask-ts/node_modules");

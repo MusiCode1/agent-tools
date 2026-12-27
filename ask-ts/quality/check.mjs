@@ -2,14 +2,13 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { files } from "./files.mjs";
 import { graph } from "./graph.mjs";
-import { guarded, isSource, difference } from "./policy.mjs";
+import { guarded, isSource, difference, scope } from "./policy.mjs";
 import { scan, lint, types } from "./scan.mjs";
 import { contracts, checkMutations, branchCoverage } from "./contracts.mjs";
 
 const mode = process.argv[2] ?? "--check";
 if (!["--staged","--check","--ci","--review"].includes(mode)) throw Error("Unknown check " + mode);
 const git = (...args) => execFileSync("git", args, {cwd:"..", encoding:"utf8"}).trimEnd();
-const scope = ["ask-ts", ".github/workflows/ask-ts-release.yml"];
 const sha = () => git("rev-parse","HEAD");
 function clean() {
   if (git("status","--porcelain","--untracked-files=all","--",...scope)) {

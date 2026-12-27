@@ -1,11 +1,15 @@
 // One runtime graph, two entry points. Tests may consume the product, never the reverse.
+// The native parity suites import this reference test module and execute its CLI.
+const reference = ["ask/test_ask.py", "ask/ask"];
+export const scope = ["ask-ts", ".github/workflows/ask-ts-release.yml", ...reference];
 export const roots = ["client/ask-client.ts", "server/main.ts"];
 export const fixtures = ["engine/fixture-cli.ts", "server/fixtures/contract-entry.ts"];
 export const isTest = file => /\.(test|spec)\.[cm]?[jt]sx?$/.test(file);
 const isTool = file => file.startsWith("quality/") || file === "eslint.config.mjs";
 export const isSource = file => /\.[cm]?[jt]sx?$/.test(file);
 export const production = file => !isTool(file) && !isTest(file) && !fixtures.includes(file);
-export const guarded = file => file.startsWith("../.github/workflows/") || isTool(file) || isTest(file) || fixtures.includes(file)
+export const guarded = file => reference.some(path => file === "../" + path)
+  || file.startsWith("../.github/workflows/") || isTool(file) || isTest(file) || fixtures.includes(file)
   || /(^|\/)(test_.*\.py|Makefile|Dockerfile|package(-lock)?\.json|tsconfig.*\.json|build\.sh|\.gitignore)$/.test(file);
 
 export function difference(expected, actual) {

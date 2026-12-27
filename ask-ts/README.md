@@ -68,8 +68,8 @@ The installer sets the repository-local Git hooks path for all linked worktrees.
 It refuses another hooks directory or active hooks. Each worktree needs matching
 dependencies before committing or pushing ASK changes. To remove this installation
 only, check that `git config --local core.hooksPath` is `ask-ts/quality/hooks` and
-run `git config --local --unset core.hooksPath`. Other projects in this repository
-do not trigger ASK checks.
+run `git config --local --unset core.hooksPath`. The checks also track the Python
+reference CLI and its shared test fixtures, which the parity suites use.
 
 - TypeScript and ESLint use the checked-in editor configurations. Run
   `npm run typecheck` and `npm run lint` for direct diagnostics.

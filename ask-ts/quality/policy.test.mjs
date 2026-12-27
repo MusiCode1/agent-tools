@@ -20,6 +20,6 @@ test("new modules default to production, even after a move", () => {
     assert.deepEqual(forbiddenEdges([bad, {from:to, to:bad.from}]), [bad]);
     assert.ok(guarded(to));
   }
-  for (const path of ["server/test_server.py","Dockerfile","recoll-worker/Makefile","tsconfig.json","quality/baseline.json","quality/hooks/pre-push","client/build.sh",
+  for (const path of ["../ask/test_ask.py","../ask/ask","server/test_server.py","Dockerfile","recoll-worker/Makefile","tsconfig.json","quality/baseline.json","quality/hooks/pre-push","client/build.sh",
     "eslint.config.mjs","../.github/workflows/ask-ts-release.yml"]) assert.ok(guarded(path),path);
 });
