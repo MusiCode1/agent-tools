@@ -131,26 +131,26 @@ function delegateToPython(input: HookInput, runtime: HookRuntime, fallbackToolDi
   const timeoutMs = cfg?.timeoutMs !== undefined && cfg.timeoutMs > 0 ? cfg.timeoutMs : 12000;
   const res = runCommand(pythonBin, [script], input.rawStdin, timeoutMs, false);
   if (res.error || res.timedOut || res.stdout.trim().length === 0) {
-    return { kind: "allow" };
+    return { kind: "allow", fallback: true, detail: res.timedOut ? "tr:timeout" : "tr:py-err" };
   }
   try {
     const parsed = asRecord(JSON.parse(res.stdout.trim()) as unknown);
-    if (parsed === null) return { kind: "allow" };
+    if (parsed === null) return { kind: "allow", fallback: true, detail: "tr:py" };
     const hso = asRecord(parsed.hookSpecificOutput);
     if (hso !== null) {
       const ctx = asString(hso.additionalContext);
       if (ctx.length > 0) {
-        return { kind: "context", context: ctx, priority: 10 };
+        return { kind: "context", context: ctx, priority: 10, fallback: true, detail: "tr:py-ctx" };
       }
     }
     const cursorCtx = asString(parsed.additional_context);
     if (cursorCtx.length > 0) {
-      return { kind: "context", context: cursorCtx, priority: 10 };
+      return { kind: "context", context: cursorCtx, priority: 10, fallback: true, detail: "tr:py-ctx" };
     }
   } catch {
     // fail-open
   }
-  return { kind: "allow" };
+  return { kind: "allow", fallback: true, detail: "tr:py" };
 }
 
 export function runTempRules(input: HookInput, runtime: HookRuntime): HookOutcome {
@@ -235,7 +235,7 @@ export function runTempRules(input: HookInput, runtime: HookRuntime): HookOutcom
     oid;
 
   if (readEmptyCacheKey() === cacheKey) {
-    return { kind: "allow" };
+    return { kind: "allow", detail: "tr:cache" };
   }
 
   const dirState = checkDirectivesDirEmpty(cloneDir, oid, storeDir);
@@ -245,7 +245,7 @@ export function runTempRules(input: HookInput, runtime: HookRuntime): HookOutcom
     if (oidAfter === oid) {
       writeEmptyCacheAtomic(cacheKey);
     }
-    return { kind: "allow" };
+    return { kind: "allow", detail: "tr:git-empty" };
   }
 
   return delegateToPython(input, runtime, toolDir);

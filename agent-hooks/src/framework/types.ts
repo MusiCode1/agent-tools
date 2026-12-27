@@ -32,6 +32,8 @@ export interface HookOutcome {
   stderr?: string;
   denyReason?: string;
   priority?: number;
+  fallback?: boolean;
+  detail?: string;
 }
 
 export interface RuleTriggerHookConfig {
@@ -68,6 +70,7 @@ export interface EnabledConfig {
 export interface AgentHooksConfig {
   enabled?: EnabledConfig;
   maxContextChars?: number;
+  metricsLog?: string;
   hooks?: HooksConfigSection;
 }
 

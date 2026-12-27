@@ -93,6 +93,9 @@ function parseConfig(raw: unknown): AgentHooksConfig {
   if (typeof obj.maxContextChars === "number") {
     out.maxContextChars = obj.maxContextChars;
   }
+  if (typeof obj.metricsLog === "string") {
+    out.metricsLog = obj.metricsLog;
+  }
   const enabledObj = asObj(obj.enabled);
   if (enabledObj !== null) {
     const enabled: EnabledConfig = {};

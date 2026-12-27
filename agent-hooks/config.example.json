@@ -19,6 +19,7 @@
     }
   },
   "maxContextChars": 9500,
+  "metricsLog": "~/.cache/agent-hooks-metrics.jsonl",
   "hooks": {
     "rule-trigger": {
       "registry": "~/path/to/rule-triggers.json"

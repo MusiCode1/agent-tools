@@ -14,6 +14,7 @@ Replaces multiple per-command `python3` hook invocations with a single static na
   - `drive-coding-state`: conservative TS fast-path for `Bash`/`Shell` commands, delegating to Python only on RPC prompt matches.
   - `temp-rules`: empty-directory SHA-cached TS fast-path (loose ref + OID re-verification + atomic cache write), delegating to Python whenever a conversation state file or any directive file exists.
 - **Per-machine configuration** lives outside the repo at `~/.config/agent-hooks/config.json` (override with `AGENT_HOOKS_CONFIG`). See [`config.example.json`](config.example.json). New hooks remain disabled on every machine until explicitly listed in `enabled`.
+- **Optional metrics telemetry:** set `"metricsLog": "~/.cache/agent-hooks-metrics.jsonl"` in `config.json` (and create the file if you also want standalone `--hook kill-by-name` to log to it). Only zero-PII counters/enums/durations (`ts`, `route`, `vendor`, `event`, `outcome`, `fallbacks`, `ms`, `details`, `errors`) are recorded — never command text or payloads. Remove `metricsLog` and the file to turn it off.
 
 ## Adding a New Hook (3 steps)
 

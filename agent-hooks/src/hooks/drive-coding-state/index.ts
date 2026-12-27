@@ -21,10 +21,10 @@ export function runDriveCodingState(input: HookInput, runtime: HookRuntime): Hoo
   // Fast-path: 99.99% of Bash/Shell commands do not prompt a drive-coding child over RPC.
   if (!isDcTool && isBashLikeTool(input.toolName)) {
     if (!mightTargetDriveCodingRpc(input.command)) {
-      return { kind: "allow" };
+      return { kind: "allow", detail: "dc:fast" };
     }
   } else if (!isDcTool) {
-    return { kind: "allow" };
+    return { kind: "allow", detail: "dc:skip" };
   }
 
   const cfg = runtime.config.hooks?.["drive-coding-state"];
@@ -37,17 +37,19 @@ export function runDriveCodingState(input: HookInput, runtime: HookRuntime): Hoo
   const timeoutMs = cfg?.timeoutMs !== undefined && cfg.timeoutMs > 0 ? cfg.timeoutMs : 4500;
   const res = runCommand(pythonBin, [script], input.rawStdin, timeoutMs, false);
   if (res.error || res.timedOut || res.stdout.trim().length === 0) {
-    return { kind: "allow" };
+    return { kind: "allow", fallback: true, detail: res.timedOut ? "dc:timeout" : "dc:py-err" };
   }
 
   try {
     const parsed = asRecord(JSON.parse(res.stdout.trim()) as unknown);
-    if (parsed === null) return { kind: "allow" };
+    if (parsed === null) return { kind: "allow", fallback: true, detail: "dc:py" };
 
     if (asString(parsed.permission) === "deny") {
       return {
         kind: "deny",
         denyReason: asString(parsed.agent_message) || asString(parsed.user_message),
+        fallback: true,
+        detail: "dc:py-deny",
       };
     }
 
@@ -57,20 +59,22 @@ export function runDriveCodingState(input: HookInput, runtime: HookRuntime): Hoo
         return {
           kind: "deny",
           denyReason: asString(hso.permissionDecisionReason),
+          fallback: true,
+          detail: "dc:py-deny",
         };
       }
       const ctx = asString(hso.additionalContext);
       if (ctx.length > 0) {
-        return { kind: "context", context: ctx, priority: 30 };
+        return { kind: "context", context: ctx, priority: 30, fallback: true, detail: "dc:py-warn" };
       }
     }
 
     const cursorCtx = asString(parsed.additional_context);
     if (cursorCtx.length > 0) {
-      return { kind: "context", context: cursorCtx, priority: 30 };
+      return { kind: "context", context: cursorCtx, priority: 30, fallback: true, detail: "dc:py-warn" };
     }
   } catch {
     // fail-open
   }
-  return { kind: "allow" };
+  return { kind: "allow", fallback: true, detail: "dc:py" };
 }
