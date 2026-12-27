@@ -121,6 +121,35 @@ class CommsSync(unittest.TestCase):
         self.assertIn("comms: סנכרון עם הטלפון נכשל (unpaired) · סנכרון מוצלח אחרון אין", data["warnings"])
         self.assertIn("comms: rcs/fixture-rcs לא סונכרן עם הטלפון אף פעם (unpaired)", data["warnings"])
 
+    def test_a_stale_phone_sync_points_to_sync_in_reading_and_in_search(self):
+        self.config.write_text(json.dumps({"db_path": str(self.db), "rcs": {"account": "fixture-rcs", "db": "/none"}}))
+        started = time.time() - 23 * 60          # the last pass sync-watch ran, 23 minutes ago
+        with sqlite3.connect(self.db) as con:
+            reference.comms_index.state_set(con, "rcs", "fixture-rcs",
+                                            **reference.comms_index.sync_state(started, started + 5, True, ""))
+        hint = "הסנכרון האחרון עם הטלפון היה לפני 23 דקות. SMS ו־RCS שהגיעו אחריו עוד לא באינדקס: להוסיף --sync"
+        text = self.ask("--comms", "--chat", "Example RCS Group")
+        self.assertEqual(text.returncode, 0, text.stderr)
+        lines = text.stdout.splitlines()
+        self.assertTrue(lines[0].startswith("🔒 עדכון אינדקס אחרון · rcs/fixture-rcs · "), lines)
+        self.assertEqual(lines[1], "⚠️ " + hint)
+        self.assertEqual(json.loads(self.ask("--comms", "--chat", "Example RCS Group", "--json").stdout)["sync_hint"], hint)
+        self.assertIn("⚠️  comms: " + hint, self.ask("example", "--comms").stdout.splitlines())
+        search = json.loads(self.ask("example", "--comms", "--json").stdout)
+        self.assertIn("comms: " + hint, search["warnings"])
+        self.assertIn({"source": "comms", "code": "SYNC_HINT", "message": hint}, search["warning_details"])
+        sms = self.ask("--comms", "--chat", "Example Team SMS", "--channel", "sms").stdout.splitlines()
+        self.assertIn("⚠️ הסנכרון האחרון עם הטלפון היה לפני 23 דקות. SMS חדש נכנס קודם לערוץ rcs: "
+                      "להוסיף rcs ל־--channel ואת --sync", sms)
+        whatsapp = json.loads(self.ask("example", "--comms", "--channel", "wa", "--json").stdout)
+        self.assertNotIn("SYNC_HINT", [detail["code"] for detail in whatsapp.get("warning_details", [])])
+        self.watch(error="unpaired")             # the pass fails, so the last success stays 23 minutes old
+        failed = json.loads(self.ask("--comms", "--chat", "Example RCS Group", "--sync", "--json").stdout)
+        self.assertEqual(failed["sync"]["status"], "failed")
+        self.assertNotIn("sync_hint", failed)
+        failed = json.loads(self.ask("example", "--comms", "--sync", "--json").stdout)
+        self.assertNotIn("SYNC_HINT", [detail["code"] for detail in failed.get("warning_details", [])])
+
     def test_without_sync_watch_and_with_a_channel_that_hides_fresh_sms(self):
         self.config.write_text(json.dumps({"db_path": str(self.db), "rcs": {"account": "fixture-rcs", "db": "/none"}}))
         data = json.loads(self.ask("--comms", "--chat", "Example RCS Group", "--sync", "--json").stdout)

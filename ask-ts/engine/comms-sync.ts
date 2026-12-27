@@ -55,6 +55,41 @@ export async function awaitSync(io: SyncPorts, signal?: AbortSignal, budgetMs = 
   }
 }
 
+/** אילו הודעות טריות התוצאה יכולה להכיל: rcs, ‏sms בלי rcs, או אף אחת מהן (ווטסאפ בלבד). */
+export type HintScope = "rcs" | "sms" | null;
+
+/** רמז ל־--sync בתוצאה בלי --sync. ‏ageMs מאז תחילת הסנכרון המוצלח האחרון עם הטלפון. */
+export interface SyncHint { ageMs: number; scope: "rcs" | "sms"; error: string }
+
+export const SYNC_HINT_AFTER_MS = 120_000;
+
+/**
+ * הערוצים שהתוצאה מכסה, ורשימה ריקה היא כולם. ‏SMS חדש נכנס קודם לערוץ rcs, דרך Google Messages,
+ * ולכן תוצאה של sms בלבד מקבלת רמז משלה.
+ */
+export function hintScope(channels: readonly string[]): HintScope {
+  if (!channels.length || channels.includes("rcs")) return "rcs";
+  return channels.includes("sms") ? "sms" : null;
+}
+
+/**
+ * הרמז, או null. בלי sync-watch, או כשלא היה סנכרון מוצלח, אין רמז: ‏lagWarnings מתריע על כך.
+ */
+export function syncHint(state: SyncState, scope: HintScope, nowMs: number): SyncHint | null {
+  if (!scope || state.tryMs === null || state.okMs === null) return null;
+  const ageMs = nowMs - state.okMs;
+  return ageMs >= SYNC_HINT_AFTER_MS ? { ageMs, scope, error: state.error } : null;
+}
+
+export function syncHintText(hint: SyncHint): string {
+  const minutes = Math.floor(hint.ageMs / 60_000), hours = Math.floor(minutes / 60);
+  const age = minutes < 60 ? `${minutes} דקות` : hours === 1 ? "שעה" : `${hours} שעות`;
+  const failed = hint.error ? ` (הניסיון האחרון נכשל: ${hint.error})` : "";
+  const next = hint.scope === "rcs" ? "SMS ו־RCS שהגיעו אחריו עוד לא באינדקס: להוסיף --sync"
+    : "SMS חדש נכנס קודם לערוץ rcs: להוסיף rcs ל־--channel ואת --sync";
+  return `הסנכרון האחרון עם הטלפון היה לפני ${age}${failed}. ${next}`;
+}
+
 /**
  * אזהרות עדכניות לכל חשבון, מה־state שהאינדקס רושם. ‏now בשניות. ב־rcs שיש לו sync-watch
  * הקובע הוא הסנכרון עם הטלפון: הייבוא רץ כל כמה דקות גם כש־gmcli לא הביא דבר.

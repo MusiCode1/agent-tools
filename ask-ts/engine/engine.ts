@@ -2,7 +2,7 @@ import { knowledgeUpdateStatus } from "./knowledge-status";
 import { timestamp } from "./status";
 import type { Source } from "../server/config";
 import { CliExit, parseArgs, type CliReply, type Command, type SearchArgs } from "./args";
-import { CommsConfigError, commsLags, searchComms, showChats, showContacts, showMsg, showRecent, syncComms, syncText } from "./comms";
+import { CommsConfigError, commsLags, commsSyncHint, searchComms, showChats, showContacts, showMsg, showRecent, syncComms, syncText } from "./comms";
 import { failure, renderWithBudget, type SourceResult, type WarningDetail } from "./render";
 
 type SearchSource = (args: SearchArgs, context: number, signal?: AbortSignal) => Promise<SourceResult>;
@@ -135,6 +135,8 @@ export class Engine {
       if (sync && sync.status !== "ok") warnings.push("comms: " + syncText(sync));
       if (healthy.includes("comms")) {
         try {
+          const hint = sync ? null : commsSyncHint(command);
+          if (hint) warn("comms", "SYNC_HINT", hint);
           warnings.push(...commsLags().map((warning) => "comms: " + warning));
         } catch {
           warnings.push("comms: אין מידע על עדכניות");
