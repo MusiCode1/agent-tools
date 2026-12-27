@@ -2,6 +2,7 @@
 import base64
 from contextlib import closing
 import gzip
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -13,7 +14,6 @@ import time
 import unittest
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
-import zlib
 
 ROOT = Path(__file__).resolve().parent
 BUN = os.environ.get("BUN", "bun")
@@ -27,7 +27,9 @@ CREATE TABLE export_state (key TEXT PRIMARY KEY, value TEXT);
 CREATE INDEX idx_msg_upd ON messages(updated_at);
 CREATE VIRTUAL TABLE messages_fts USING fts5(text, content='messages', content_rowid='rowid', tokenize='trigram');
 """
-HEAVY_SQL = "CREATE TABLE message_heavy (message_id TEXT PRIMARY KEY, heavy BLOB NOT NULL);"
+WORDS_SQL = """CREATE VIRTUAL TABLE messages_words_fts USING fts5(
+ text, content='messages', content_rowid='rowid', tokenize='unicode61'
+);"""
 SESSION = {"external_id": "fixture", "machine": "local", "agent": "codex", "project": "fixture",
            "title": "Original", "started_at": "2026-03-01T10:00:00Z"}
 MESSAGES = [
@@ -90,11 +92,53 @@ class FileMode(unittest.TestCase):
         con = self.restored(self.temp / "dump")
         self.assertEqual(con.execute("SELECT title FROM sessions").fetchone()[0], "Original")
         self.assertEqual(con.execute("SELECT heavy FROM messages WHERE id='old'").fetchone()[0], b"\x00\xff")
-        self.assertEqual(json.loads(zlib.decompress(con.execute(
-            "SELECT heavy FROM messages WHERE role='assistant'").fetchone()[0])), [{"answer": "fixture"}])
+        self.assertIsNone(con.execute("SELECT heavy FROM messages WHERE role='assistant'").fetchone()[0])
         self.assertEqual(json.loads(self.cli(BUN, "sq.ts", "hello", "--json", env=env).stdout)["total"], 2)
         self.assertEqual(json.loads(self.cli(BUN, "sq.ts", "hiddenneedle", "--json", env=env).stdout)["total"], 0)
 
+
+    def test_filtered_update_preserves_ids_and_sequences_from_the_old_writer(self):
+        old = [
+            ("control", "old header", False), ("user", "question", False),
+            ("assistant", "[thinking: hidden]", True), ("assistant", "aside answer", True),
+            ("assistant", "[Tool: read]", False), ("tool", "tool output", False),
+            ("agent", "existing answer", False), ("user", "[image omitted]", False),
+        ]
+        rows = []
+        seq, asides = -1, 0
+        # Freeze the old writer's identity calculation and include its noisy rows.
+        for role, body, aside in old:
+            if aside:
+                asides += 1
+                position = f"{seq}+{asides}"
+            else:
+                seq, asides = seq + 1, 0
+                position = seq
+            digest = sha256(body.encode()).hexdigest()
+            key = sha256(f"local\0codex\0fixture\0{position}\0{digest}".encode()).hexdigest()[:32]
+            rows.append((key, digest, "fixture", max(seq, 0), role, body))
+        with closing(sqlite3.connect(self.file_db)) as db, db:
+            db.executescript(SESSIONS_SQL + WORDS_SQL)
+            db.execute("ALTER TABLE messages ADD COLUMN heavy BLOB")
+            db.executemany("INSERT INTO messages(id,content_hash,session_id,seq,role,text,heavy) "
+                           "VALUES(?,?,?,?,?,?,X'0102')", rows)
+            # Apply the same migration boundary as the production cutover.
+            keep = {rows[i][0] for i in [1, 3, 6]}
+            db.executemany("DELETE FROM messages WHERE id = ?", ((r[0],) for r in rows if r[0] not in keep))
+            for table in ("messages_fts", "messages_words_fts"):
+                db.execute(f"INSERT INTO {table}(rowid,text) SELECT rowid,text FROM messages "
+                           "WHERE role IN ('user','assistant')")
+        current = [dict(role=role, content=body, aside=aside, heavy=[{"legacy": True}])
+                   for role, body, aside in old]
+        current.append(dict(role="assistant", content="one new answer", heavy=[{"discarded": True}]))
+        self.rebuild(SESSION, current)
+        self.rebuild(SESSION, current)
+        with closing(sqlite3.connect(self.file_db)) as db:
+            found = db.execute("SELECT id,seq,role,text,heavy FROM messages ORDER BY seq,rowid").fetchall()
+            self.assertEqual(found[:3], [(r[0], r[3], r[4], r[5], b"\x01\x02") for r in rows if r[0] in keep])
+            self.assertEqual([r[1:] for r in found[3:]], [(6, "assistant", "one new answer", None)])
+            for table in ("messages_fts", "messages_words_fts"):
+                self.assertEqual(db.execute(f"SELECT count(*) FROM {table}_docsize").fetchone(), (3,))
 
     def test_secondary_stage_seed_and_continue_without_legacy_db(self):
         cass = self.temp / "cass.sqlite"
@@ -209,20 +253,17 @@ class FileMode(unittest.TestCase):
         with closing(sqlite3.connect(self.file_db)) as con:
             rows = con.execute("SELECT role, text, heavy FROM messages WHERE session_id='from-cli' ORDER BY seq").fetchall()
             self.assertEqual([r[:2] for r in rows], [
-                ("user", "build it [REDACTED:openai]"), ("assistant", "on it\n[Tool: view_file]"),
-                ("control", "[EPHEMERAL_MESSAGE]"), ("tool", "[tool_result: VIEW_FILE 9]")])
-            heavy = [zlib.decompress(r[2]).decode() for r in rows]
-            for expected, blob in zip(("clock", "full argument", "ephemeral", "file body"), heavy):
-                self.assertIn(expected, blob)
-            self.assertNotIn(secret, "".join(heavy))
+                ("user", "build it [REDACTED:openai]"), ("assistant", "on it\n[Tool: view_file]")])
+            self.assertTrue(all(r[2] is None for r in rows))
             self.assertEqual(con.execute(
                 "SELECT cli, title, cwd, parent_session_id, model FROM sessions WHERE session_id='from-cli'").fetchone(),
                 ("antigravity", "Titled", "/srv/א", "parent", "m1"))
             self.assertEqual(con.execute("SELECT cli, title FROM sessions WHERE session_id='from-t3'").fetchone(),
                              ("antigravity", "plain request"))
-            self.assertEqual([r[:2] for r in con.execute(
-                "SELECT role, text FROM messages WHERE session_id=? ORDER BY seq", (codex_id,))][:2],
-                [("user", "only spoken"), ("control", "[realtime_item: transcript_segment]")])
+            self.assertEqual(con.execute(
+                "SELECT role, text FROM messages WHERE session_id=? ORDER BY seq", (codex_id,)).fetchall(),
+                [("user", "only spoken"),
+                 ("user", "<realtime_delegation>assistant: already saved? Already saved</realtime_delegation>")])
 
         # A step appended to a live conversation must add one row and leave the others alone.
         live = agy / logs.format("from-cli", "transcript_full.jsonl")
@@ -309,10 +350,9 @@ class FileMode(unittest.TestCase):
             + item(type="never_seen", value=1) + item(type="additional_tools", tools=[])
             + item(type="message", role="user", content=[{"type": "input_image", "image_url": "x"}])
             + item(type="message", role="user", content=[]) + last)
-        self.assertIn("4 חדשות", self.cli(*export).stdout)
+        self.assertIn("2 חדשות", self.cli(*export).stdout)
         self.assertEqual(sorted(rows(agent)), sorted([
-            ("user", "first"), ("assistant", "between agents"), ("control", "header"),
-            ("control", "[response_item: never_seen]"), ("user", "[input_image]"), ("assistant", "last")]))
+            ("user", "first"), ("assistant", "between agents"), ("user", "[input_image]"), ("assistant", "last")]))
         with closing(sqlite3.connect(self.file_db)) as con:
             self.assertEqual(con.execute("SELECT seq FROM messages WHERE text='last'").fetchall(), [(1,)])
 
@@ -427,7 +467,7 @@ class FileMode(unittest.TestCase):
         self.assertEqual(len(json.loads(Path(str(stage) + ".signatures.json").read_text())
                              [f"codex:{rollout}"].split(":")), 5)
 
-    def test_stage_streams_repaired_heavy_with_sensitive_sibling_hidden(self):
+    def test_stage_discards_tool_output_with_legacy_payload(self):
         import io
         import sessions_sync as sync
 
@@ -450,11 +490,7 @@ class FileMode(unittest.TestCase):
                             env=self.env | {"BUN": BUN, "SSH_ORIGINAL_COMMAND": "export --since -1"})
         sync.import_stream(receiver, io.BytesIO(response.stdout.encode()), "receiver")
         with closing(sqlite3.connect(receiver)) as con:
-            (heavy,) = con.execute("SELECT heavy FROM messages WHERE session_id=?", (sid,)).fetchone()
-        payload = json.loads(zlib.decompress(heavy))[0]["payload"]
-        self.assertEqual(payload["password"], "[REDACTED]")
-        self.assertTrue(payload["output"].endswith('" tail'))
-        self.assertNotIn("fixture-12345", payload["output"])
+            self.assertEqual(con.execute("SELECT count(*) FROM messages WHERE session_id=?", (sid,)).fetchone(), (0,))
 
     def test_full_stage_delivers_committed_prefix_then_reports_protected_capacity(self):
         cass = self.temp / "cass.sqlite"
@@ -647,7 +683,7 @@ await db.close();
         with closing(sqlite3.connect(stage)) as con, con:
             con.execute("INSERT INTO sessions(session_id,machine,cli,title) VALUES('aged','local','codex','Aged')")
             con.executemany("INSERT INTO messages(id,content_hash,session_id,seq,role,text,updated_at) "
-                            "VALUES(?,'h','aged',0,'tool',?,?)", aged)
+                            "VALUES(?,'h','aged',0,'user',?,?)", aged)
         with closing(sqlite3.connect(cass)) as con, con:
             con.executescript("""
                 CREATE TABLE agents(id, name);
@@ -750,7 +786,7 @@ await db.close();
             ).fetchone()
             self.assertEqual(model, "original")
             self.assertEqual(json.loads(extra)["nested"], {"old": True, "added": True})
-            self.assertEqual(json.loads(zlib.decompress(heavy)), [{"payload": "original"}])
+            self.assertIsNone(heavy)
 
     def test_stage_retries_new_payload_after_eviction_of_replay_evidence(self):
         stage = self.temp / "evict.sqlite"
@@ -782,7 +818,7 @@ await db.close();
             self.assertLess(con.execute("SELECT count(*) FROM stage_delivered").fetchone()[0], 500)
         self.assertLessEqual(stage.stat().st_size, 1024**2)
 
-    def test_stage_replayed_prefix_and_late_heavy_enrichment(self):
+    def test_stage_replayed_prefix_and_late_metadata_enrichment(self):
         stage = self.temp / "stage.sqlite"
         cursor = int(time.time() * 1000)
         code = f"""
@@ -823,7 +859,7 @@ await db.close();
                 "SELECT heavy,updated_at,extra FROM messages WHERE id = ?", (original,)).fetchone()
             self.assertEqual(json.loads(extra)["added"], "late metadata")
             self.assertGreater(timestamp, cursor)
-            self.assertEqual(json.loads(zlib.decompress(heavy)), [{"payload": "late"}])
+            self.assertIsNone(heavy)
             self.assertEqual(con.execute("SELECT count(*) FROM messages").fetchone(), (3,))
 
     def test_secondary_stage_drains_only_acknowledged_pre_capture_rows(self):
@@ -859,7 +895,7 @@ await db.close();
                             [("historic",), ("recent",)])
             con.executemany(
                 "INSERT INTO messages(id,content_hash,session_id,seq,role,text,updated_at,heavy) "
-                "VALUES(?, 'hash', ?, 0, 'tool', '', ?, zeroblob(65536))",
+                "VALUES(?, 'hash', ?, 0, 'user', 'staged dialogue', ?, zeroblob(65536))",
                 ((key, "historic" if key in {"old", "edge"} else "recent", value) for key, value in rows))
         # A stale request first gets the previously committed rows, even
         # when this request would allow a reclaim. Exercise reclaim separately
@@ -923,6 +959,7 @@ def b64(data):
 class HttpMode(FileMode):
     # The base test runs once under FileMode.
     test_file_legacy_heavy_and_restore = None
+    test_filtered_update_preserves_ids_and_sequences_from_the_old_writer = None
     test_stage_paces_fast_pulls_and_delivers_entire_backlog = None
     test_stage_counts_previous_capture_with_mixed_batches = None
     test_stage_admits_three_wide_records_across_replay_intervals = None
@@ -930,7 +967,7 @@ class HttpMode(FileMode):
     test_stage_reclaims_acknowledged_space_across_more_than_its_budget = None
     test_stage_mutable_prefix_keeps_room_after_merging_old_payload_metadata = None
     test_stage_retries_new_payload_after_eviction_of_replay_evidence = None
-    test_stage_replayed_prefix_and_late_heavy_enrichment = None
+    test_stage_replayed_prefix_and_late_metadata_enrichment = None
     test_secondary_stage_seed_and_continue_without_legacy_db = None
     test_secondary_stage_drains_only_acknowledged_pre_capture_rows = None
 
@@ -947,9 +984,9 @@ class HttpMode(FileMode):
         subprocess.run(["openssl", "genpkey", "-algorithm", "ED25519", "-out", self.key], check=True)
         subprocess.run(["openssl", "pkey", "-in", self.key, "-pubout", "-out", pub], check=True)
         for permission, namespaces, name in (
-            ("rw", ["sessions", "sessions_heavy"], "writer"),
+            ("rw", ["sessions"], "writer"),
             ("ro", ["sessions"], "reader"),
-            ("ro", ["sessions", "sessions_heavy"], "backup"),
+            ("ro", ["sessions"], "backup"),
         ):
             unsigned = b".".join([
                 b64(b'{"alg":"EdDSA","typ":"JWT"}'),
@@ -969,7 +1006,7 @@ class HttpMode(FileMode):
             "--auth-jwt-key-file", str(pub), "--enable-namespaces", "--disable-default-namespace",
         ], stdout=log, stderr=log)
         self.addCleanup(self.stop_server)
-        for namespace in ("sessions", "sessions_heavy"):
+        for namespace in ("sessions",):
             req = Request(f"http://127.0.0.1:{self.admin}/v1/namespaces/{namespace}/create", data=b"{}",
                           headers={"Content-Type": "application/json"})
             for _ in range(50):
@@ -986,19 +1023,13 @@ class HttpMode(FileMode):
                 self.fail(log.read())
         self.writer = self.env | {
             "SESSIONS_DB_URL": f"http://sessions.localhost:{self.api}",
-            "SESSIONS_DB_HEAVY_URL": f"http://sessions_heavy.localhost:{self.api}",
             "SESSIONS_DB_AUTH_TOKEN_FILE": str(self.temp / "writer.token"),
-            "SESSIONS_DB_HEAVY_AUTH_TOKEN_FILE": str(self.temp / "writer.token"),
         }
         self.reader = self.writer | {"SESSIONS_DB_AUTH_TOKEN_FILE": str(self.temp / "reader.token")}
-        del self.reader["SESSIONS_DB_HEAVY_URL"]
-        del self.reader["SESSIONS_DB_HEAVY_AUTH_TOKEN_FILE"]
         self.backup = self.writer | {
             "SESSIONS_DB_AUTH_TOKEN_FILE": str(self.temp / "backup.token"),
-            "SESSIONS_DB_HEAVY_AUTH_TOKEN_FILE": str(self.temp / "backup.token"),
         }
-        self.sql("sessions", SESSIONS_SQL)
-        self.sql("sessions_heavy", HEAVY_SQL)
+        self.sql("sessions", SESSIONS_SQL + WORDS_SQL)
 
     def stop_server(self):
         self.server.terminate()
@@ -1018,23 +1049,22 @@ class HttpMode(FileMode):
             result = json.load(response)["results"][0]
         self.assertEqual(result["type"], "ok", result)
 
-    def check_ask(self, env, *args):
-        return json.loads(self.cli("python3", str(ROOT.parent / "ask/ask"), *args, "--json", env=env).stdout)
+    def check_ask(self, env, *args, ok=True):
+        return json.loads(self.cli("python3", str(ROOT.parent / "ask/ask"), *args, "--json", env=env, ok=ok).stdout)
 
     def route_by_host(self, env):
         url = f"http://127.0.0.1:{self.api}"
         routed = env | {"SESSIONS_DB_URL": url, "SESSIONS_DB_HOST": "sessions.sessions-db.internal"}
-        if "SESSIONS_DB_HEAVY_URL" in env:
-            routed.update(SESSIONS_DB_HEAVY_URL=url, SESSIONS_DB_HEAVY_HOST="sessions_heavy.sessions-db.internal")
         return routed
 
     def test_http_reads_dump_and_partial_write(self):
         self.rebuild(SESSION, [{**m, "heavy": None} for m in MESSAGES], self.writer)
         self.rebuild(SESSION, [{**m, "heavy": None} for m in MESSAGES])
-        # Failure after heavy commits, before an index update can publish the receipt.
+        enriched = [MESSAGES[0], {**MESSAGES[1], "model": "fixture-model"}, MESSAGES[2]]
+        # A failed metadata update must leave the backup watermark unchanged.
         self.sql("sessions", """CREATE TRIGGER fail_update BEFORE UPDATE ON messages
                                BEGIN SELECT RAISE(ABORT, 'synthetic index failure'); END;""")
-        failed = self.rebuild(SESSION, MESSAGES, self.writer, ok=False)
+        failed = self.rebuild(SESSION, enriched, self.writer, ok=False)
         self.assertIn("synthetic index failure", failed.stderr)
         self.sql("sessions", "DROP TRIGGER fail_update;")
 
@@ -1043,16 +1073,16 @@ class HttpMode(FileMode):
         dump = (BUN, "dump.ts", "--dir", str(out), "--state", str(state))
         self.cli(*dump, env=self.backup)
         previous = int(state.read_text())
-        self.rebuild(SESSION, MESSAGES, self.writer)
-        self.rebuild(SESSION, [{**m, "heavy": None} for m in MESSAGES], self.writer)
+        self.rebuild(SESSION, enriched, self.writer)
+        self.rebuild(SESSION, enriched)
         self.cli(*dump, env=self.backup)
         self.assertGreater(int(state.read_text()), previous)
         self.assertIn("0 הודעות", self.cli(*dump, env=self.backup).stdout)
         self.assertEqual(len(list(out.glob("*.sql.gz"))), 2)
         con = self.restored(out)
-        self.assertEqual(con.execute("SELECT count(*) FROM messages").fetchone()[0], 3)
-        self.assertEqual(json.loads(zlib.decompress(con.execute(
-            "SELECT heavy FROM messages WHERE role='assistant'").fetchone()[0])), [{"answer": "fixture"}])
+        self.assertEqual(con.execute("SELECT count(*) FROM messages").fetchone()[0], 2)
+        self.assertEqual(con.execute("SELECT model, heavy FROM messages WHERE role='assistant'").fetchone(),
+                         ("fixture-model", None))
         for term, args, expected in (
             ("hello", ("--project", "fix", "--cli", "codex", "--role", "user", "--since", "2026-02-28"), 1),
             ("cli-tool", (), 1), ("סשנים", ("--no-word",), 1), ("hiddenneedle", (), 0),
@@ -1068,8 +1098,8 @@ class HttpMode(FileMode):
         self.assertEqual(json.loads(self.cli(BUN, "sq.ts", "hello", "--json", env=self.reader).stdout)["total"], 2)
         self.assertIn("error", self.check_ask(self.writer | {
             "SESSIONS_DB_AUTH_TOKEN_FILE": str(self.temp / "reader.token"),
-            "SESSIONS_DB_URL": self.writer["SESSIONS_DB_HEAVY_URL"],
-        }, "hello", "--sessions")["results"][0])
+            "SESSIONS_DB_URL": f"http://unknown.localhost:{self.api}",
+        }, "hello", "--sessions", ok=False)["results"][0])
 
     def test_normal_export_retry_viewer_and_paged_session(self):
         writer = self.route_by_host(self.writer)
@@ -1097,9 +1127,6 @@ class HttpMode(FileMode):
                                BEGIN SELECT RAISE(ABORT, 'synthetic insert failure'); END;""")
         self.assertIn("configured writer machine", self.cli(
             *export, env=writer | {"AGENT_SESSIONS_WRITER_MACHINE": "elsewhere"}, ok=False).stderr)
-        invalid_route = writer | {"SESSIONS_DB_HEAVY_HOST": "sessions.another.internal"}
-        result = self.cli(*export, env=invalid_route, ok=False)
-        self.assertIn("must address a separate namespace", result.stderr)
         self.cli(*export, env=writer, ok=False)
         self.assertEqual(list(self.cfg.glob("export-state*.json")), [])
         self.sql("sessions", "DROP TRIGGER fail_insert;")
@@ -1115,7 +1142,7 @@ class HttpMode(FileMode):
         self.assertEqual(actual["messages"][-1]["text"], "sample row 204")
         self.assertEqual(self.check_ask(reader, "sample", "--sessions")["results"][0]["total"], 205)
         for bad_route in ("", "sessions_heavy.sessions-db.internal"):
-            result = self.check_ask(reader | {"SESSIONS_DB_HOST": bad_route}, "sample", "--sessions")
+            result = self.check_ask(reader | {"SESSIONS_DB_HOST": bad_route}, "sample", "--sessions", ok=False)
             self.assertIn("error", result["results"][0])
         sq = json.loads(self.cli(BUN, "sq.ts", "--session", "cass-session", "--json", env=reader).stdout)
         self.assertEqual(sq["messages"], actual["messages"])
@@ -1145,7 +1172,7 @@ class HttpMode(FileMode):
                 viewer.terminate()
                 viewer.wait(timeout=5)
 
-    def test_central_pull_retries_a_committed_stage_with_large_heavy(self):
+    def test_central_pull_retries_a_committed_stage_without_forwarding_heavy(self):
         source_home = self.temp / "source-home"
         cfg = source_home / ".config/agent-sessions"
         stage = source_home / ".local/state/agent-sessions/source-stage.sqlite3"
@@ -1162,7 +1189,7 @@ class HttpMode(FileMode):
             con.execute("INSERT INTO sessions(session_id,machine,cli,title) "
                         "VALUES('partial','source-secondary','codex','Committed metadata')")
             con.execute("INSERT INTO messages(id,content_hash,session_id,seq,role,text,updated_at,heavy) "
-                        "VALUES('partial-heavy','hash','partial',1,'tool','synthetic',?,?)", (stamp, large_blob))
+                        "VALUES('partial-legacy','hash','partial',1,'assistant','staged answer',?,?)", (stamp, large_blob))
         ssh = self.temp / "stage-source.py"
         ssh.write_text(
             "import os, subprocess, sys\n"
@@ -1190,7 +1217,7 @@ class HttpMode(FileMode):
         self.cli(BUN, "dump.ts", "--dir", str(out), env=self.route_by_host(self.backup))
         con = self.restored(out)
         self.assertEqual(con.execute("SELECT id, seq, heavy FROM messages").fetchall(),
-                         [("partial-heavy", 1, large_blob)])
+                         [("partial-legacy", 1, None)])
         self.assertEqual(con.execute("SELECT title FROM sessions").fetchall(), [("Committed metadata",)])
 
     def test_primary_pull_legacy_stream_and_retry(self):
@@ -1209,8 +1236,17 @@ class HttpMode(FileMode):
                         "VALUES('remote-message','hash','remote',0,'user','legacyneedle',?,?)",
                         (stamp, b"\x00\xff"))
             con.execute("INSERT INTO messages(id,content_hash,session_id,seq,role,text,updated_at) "
-                        "VALUES('old-text','hash2','remote',1,'tool',CAST(X'61FF00' AS TEXT),?)", (stamp,))
+                        "VALUES('old-text','hash2','remote',1,'user',CAST(X'61FF00' AS TEXT),?)", (stamp,))
             con.execute("UPDATE messages SET heavy=? WHERE id='old-text'", (large_blob,))
+            con.execute("INSERT INTO sessions(session_id,machine,cli,title) "
+                        "VALUES('review','source-primary','codex','Guardian review')")
+            con.executemany("INSERT INTO messages(id,content_hash,session_id,seq,role,text,updated_at,heavy) "
+                            "VALUES(?,'hash',?,2,?,?,?,X'42')", [
+                ("control-entry", "remote", "control", "control entry", stamp),
+                ("tool-entry", "remote", "tool", "tool entry", stamp),
+                ("marker-entry", "remote", "assistant", "[Tool: grep]", stamp),
+                ("review-entry", "review", "user", "review entry", stamp),
+            ])
         ssh = self.temp / "source.py"
         ssh.write_text(
             "import os, shlex, subprocess, sys\n"
@@ -1231,25 +1267,25 @@ class HttpMode(FileMode):
         peer["direction"] = "pull"
         sync_cfg.write_text(json.dumps({"peers": [peer]}))
         result = json.loads(self.cli(*cli, env=writer).stdout)
-        self.assertEqual((result["since"], result["next"], result["message"]), (-1, stamp - 120_000, 2))
+        self.assertEqual((result["since"], result["next"], result["message"]), (-1, stamp - 120_000, 6))
         self.assertEqual(json.loads(self.cli(*cli, env=writer).stdout)["since"], stamp - 120_000)
         out = self.temp / "backup"
         self.cli(BUN, "dump.ts", "--dir", str(out), env=backup)
         con = self.restored(out)
-        self.assertEqual(con.execute("SELECT heavy FROM messages WHERE id='remote-message'").fetchone()[0], b"\x00\xff")
+        self.assertEqual(con.execute("SELECT id,heavy FROM messages ORDER BY id").fetchall(),
+                         [("old-text", None), ("remote-message", None)])
         self.assertEqual(con.execute("SELECT hex(text) FROM messages WHERE id='old-text'").fetchone()[0], "61FF00")
-        restored_blob = con.execute("SELECT heavy FROM messages WHERE id='old-text'").fetchone()[0]
-        self.assertTrue(restored_blob == large_blob, "multi-request BLOB must round-trip byte for byte")
+        self.assertIsNone(con.execute("SELECT 1 FROM sessions WHERE session_id='review'").fetchone())
         self.assertEqual(self.check_ask(self.reader, "legacyneedle", "--sessions")["results"][0]["total"], 1)
 
         # Shared receiver, independent peer cursor, and an export-only endpoint.
-        violate_stamp = stamp + 1_000_000
+        secondary_stamp = stamp + 1_000_000
         with closing(sqlite3.connect(source_db)) as source, source:
             source.execute("INSERT INTO sessions(session_id,machine,cli,title) "
                            "VALUES('vi-session','source-secondary','codex','First title')")
             source.execute("INSERT INTO messages(id,content_hash,session_id,seq,role,text,updated_at,heavy) "
-                           "VALUES('vi-message','hash3','vi-session',0,'user','violate needle',?,?)",
-                           (violate_stamp, b"private-blob"))
+                           "VALUES('vi-message','hash3','vi-session',0,'user','secondary needle',?,?)",
+                           (secondary_stamp, b"private-blob"))
         source_cfg.write_text(json.dumps({"machine": "source-secondary", "db_path": str(source_db)}))
         ssh.write_text(
             "import os, subprocess, sys\n"
@@ -1270,10 +1306,10 @@ class HttpMode(FileMode):
             "python3", "sessions_sync.py", "run", "--peer", "peer-primary", env=writer, ok=False).stderr)
         result = json.loads(self.cli(*cli, env=writer).stdout)
         self.assertEqual((result["since"], result["next"], result["message"]),
-                         (-1, violate_stamp - 120_000, 1))
+                         (-1, secondary_stamp - 120_000, 1))
         with closing(sqlite3.connect(source_db)) as source, source:
             source.execute("UPDATE sessions SET title='Metadata only' WHERE session_id='vi-session'")
-        self.sql("sessions", "UPDATE export_state SET value = '" + str(violate_stamp) +
+        self.sql("sessions", "UPDATE export_state SET value = '" + str(secondary_stamp) +
                  "' WHERE key = 'sync:pulled:source-secondary'")
         result = json.loads(self.cli(*cli, env=writer).stdout)
         self.assertEqual((result["session"], result["message"]), (1, 0))
@@ -1284,7 +1320,7 @@ class HttpMode(FileMode):
         self.assertIn("session identity collision: remote", self.cli(*cli, env=writer, ok=False).stderr)
         with closing(sqlite3.connect(source_db)) as source, source:
             source.execute("UPDATE sessions SET machine='source-primary' WHERE session_id='remote'")
-        self.assertEqual(json.loads(self.cli(*cli, env=writer).stdout)["since"], violate_stamp)
+        self.assertEqual(json.loads(self.cli(*cli, env=writer).stdout)["since"], secondary_stamp)
 
 
 

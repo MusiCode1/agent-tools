@@ -720,14 +720,12 @@ for (const [sid, jsonlPath] of jsonlIdx) {
     // lean הוא מה שנכתב לעמודה text במסד (db.ts) ול-JSON של הארכיון
     lean: m.lean === undefined ? undefined : redact(m.lean, redactStats),
     extra: redactDeep(m.extra, redactStats),
-    heavy: redactDeep(m.heavy, redactStats),
+    heavy: undefined,
   }));
   if (sdb) dbAdded += await captureSession(session, safe, sigKey, oldCount);
   finishStagedFile(sigKey, jsonlPath, sig);
   if (archiveCurrent) { alreadyDone++; continue; }
   if (staging) continue;
-  // heavy נשמר דחוס ב-DB בלבד. ב-JSON של הארכיון הוא לא-דחוס ⇒ היה מנפח את
-  // ריפו-הדאטה בגיט. extra (המטא) כן נכנס — הוא קטן ובעל-ערך.
   const jsonBody = JSON.stringify(
     { session, messages: safe.map(({ heavy, ...rest }) => rest) }, null, 2);
   const md = [
@@ -830,7 +828,7 @@ for (const [sid, rolloutPath] of codexIdx) {
     // lean הוא מה שנכתב לעמודה text במסד (db.ts) ול-JSON של הארכיון
     lean: m.lean === undefined ? undefined : redact(m.lean, redactStats),
     extra: redactDeep(m.extra, redactStats),
-    heavy: redactDeep(m.heavy, redactStats),
+    heavy: undefined,
   }));
   if (sdb) dbAdded += await captureSession(session, safe, sigKey, oldCount);
   if (!r.waiting) finishStagedFile(sigKey, rolloutPath, sig);
@@ -912,7 +910,7 @@ for (const { id: sid, path: transcriptPath, info } of findAntigravity(HOME, anti
     content: redact(m.content, redactStats),
     lean: m.lean === undefined ? undefined : redact(m.lean, redactStats),
     extra: redactDeep(m.extra, redactStats),
-    heavy: redactDeep(m.heavy, redactStats),
+    heavy: undefined,
   }));
   if (sdb) dbAdded += await captureSession(session, safe, sigKey);
   if (archiveCurrent) { alreadyDone++; continue; }

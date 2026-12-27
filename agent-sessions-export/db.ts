@@ -13,16 +13,15 @@
  *   - content_hash מזהה כפילות בין מקורות (אותה הודעה משני CLIs).
  *   - FTS5 tokenize=trigram — פותר תחיליות עברית (ב/ה/ו/ל/מ/ש): נמדד
  *     ש-'שעות' מוצא 'בשעות', מה ש-unicode61 מפספס.
- *   - מאנדקסים רק user+assistant. פלט-כלי הוא 34% מהטקסט ורעש-חיפוש;
- *     הוא נשמר בטבלה אך לא נכנס ל-FTS.
+ *   - שומרים דיאלוג ומאנדקסים הודעות user+assistant.
  */
 import type { Client, InStatement, InValue, ResultSet } from "@libsql/client";
-import { dbTarget, openHeavy, openIndex, type DbTarget } from "./connection";
-import { CLOCK_KEY, REMOTE_TIMESTAMP, WRITE_BATCH_BYTES, WRITE_BATCH_ROWS, writeBatch, type HeavyRecord } from "./write-batch";
+import { dbTarget, openIndex, type DbTarget } from "./connection";
+import { CLOCK_KEY, REMOTE_TIMESTAMP, WRITE_BATCH_BYTES, WRITE_BATCH_ROWS, writeBatch } from "./write-batch";
 import { createHash } from "node:crypto";
 import { messageId } from "./message-id";
 import { redact } from "./redact";
-import { deflateSync } from "node:zlib";
+import { keepMessage, keepSession } from "./message-filter";
 import { spawnSync } from "node:child_process";
 import { closeSync, lstatSync, mkdirSync, openSync, readlinkSync, realpathSync, statfsSync } from "node:fs";
 import { basename, dirname, isAbsolute, join } from "node:path";
@@ -57,7 +56,7 @@ export type DbMsg = {
    *  תוכן-כלים, לא-דחוס. הארכיון מקבל את content המלא. */
   lean?: string;
   extra?: Record<string, unknown>;  // מטא שלם — נשמר גלוי
-  heavy?: unknown[];                // I/O מלא של כלים — נדחס
+  heavy?: unknown[];                // מטען המקור של אירועי כלים וחשיבה
   /** מזהה ההודעה נגזר ממיקומה בסשן, ולכן סוג רשומה שהקורא מתחיל לשמור באמצע הדרך
    *  היה מזיז את כל מה שאחריו ומכפיל סשנים שכבר נשמרו. רשומה כזו מקבלת את המיקום של
    *  ההודעה שלפניה, עם מונה משלה, ומוצגת מיד אחריה. */
@@ -79,6 +78,35 @@ export type DbSession = {
 };
 
 export const INDEXED_ROLES = new Set(["user", "assistant"]);
+
+export async function hasWordsFts(db: Client): Promise<boolean> {
+  const { rows } = await db.execute(
+    "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'messages_words_fts'",
+  );
+  return rows.length > 0;
+}
+
+/** Append after the message INSERT in the same write batch. */
+export function indexMessage(id: string, wordsFts: boolean, insertMayBeIgnored: boolean): InStatement[] {
+  const inserted = insertMayBeIgnored ? " AND changes() > 0" : "";
+  const trigram = "INSERT INTO messages_fts(rowid, text) SELECT rowid, text FROM messages WHERE id = ?";
+  if (!wordsFts) return [{ sql: trigram + inserted, args: [id] }];
+
+  // Only the first index statement may consult the message INSERT's changes().
+  // For INSERT OR IGNORE, use FTS5's default columnsize tables as point lookups
+  // for actual index membership. An external-content table scan reads messages.
+  const needsTrigram = insertMayBeIgnored
+    ? ` AND EXISTS (SELECT 1 FROM messages_words_fts_docsize WHERE id = messages.rowid)
+        AND NOT EXISTS (SELECT 1 FROM messages_fts_docsize WHERE id = messages.rowid)`
+    : "";
+  return [{
+    sql: "INSERT INTO messages_words_fts(rowid, text) SELECT rowid, text FROM messages WHERE id = ?" + inserted,
+    args: [id],
+  }, {
+    sql: trigram + needsTrigram,
+    args: [id],
+  }];
+}
 
 export const SCHEMA = `
 CREATE TABLE IF NOT EXISTS export_state (key TEXT PRIMARY KEY, value TEXT);
@@ -111,7 +139,7 @@ CREATE TABLE IF NOT EXISTS messages (
   parent_id    TEXT,      -- עץ-השיחה: parentUuid (Claude) / thread-parent (codex)
   text         TEXT NOT NULL,   -- חילוץ לחיפוש (פלט-כלי מקוצר)
   extra        TEXT,      -- JSON גלוי — כל המטא, ניתן ל-json_extract
-  heavy        BLOB,      -- JSON דחוס (zlib) — I/O מלא של כלים + thinking
+  heavy        BLOB,      -- עמודה היסטורית עבור קוראי פורמט הייצוא
   updated_at   INTEGER    -- חותמת-שינוי לדלתא: נקבעת גם בהוספה וגם בהעשרה
 );
 -- external-content FTS: לא משכפל טקסט; מאוכלס ידנית רק ל-user+assistant.
@@ -176,7 +204,7 @@ export function indexedText(m: { lean?: string; content?: string | null }): stri
  *  נותנים שדות-טוקנים top-level. מחזיר null אם אין נתוני-usage. */
 /** כל שדה שאינו נצרך לעמודה → JSON גלוי ב-`sessions.meta`.
  *  🛑 גלוי ולא דחוס, בכוונה: `extra`/`meta` נועדו ל-`json_extract`, ודחוס
- *  הוא אטום. דחיסה חיה ב-`heavy` בלבד (e684386). */
+ *  הוא אטום. */
 function sessionMeta(s: DbSession): string | null {
   const rest: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(s)) {
@@ -279,11 +307,9 @@ const FILL_SESSION = `INSERT INTO sessions
          usage             = CASE WHEN usage IS NULL THEN excluded.usage ELSE usage END,
          meta              = CASE WHEN meta IS NULL THEN excluded.meta ELSE meta END`;
 
-function stageReceipt(id: unknown, role: unknown, model: unknown, parent: unknown, ts: unknown, extra: unknown,
-                      heavy: ArrayBuffer | Uint8Array | null): Buffer {
-  const digest = createHash("sha256").update(JSON.stringify([id, role, model, parent, ts, extra, heavy !== null]));
-  if (heavy !== null) digest.update(heavy instanceof ArrayBuffer ? new Uint8Array(heavy) : heavy);
-  return digest.digest();
+function stageReceipt(id: unknown, role: unknown, model: unknown, parent: unknown, ts: unknown, extra: unknown): Buffer {
+  // The final field preserves compatibility with earlier receipts for lean rows.
+  return createHash("sha256").update(JSON.stringify([id, role, model, parent, ts, extra, false])).digest();
 }
 
 function mergeStageExtra(old: string | null, incoming: string | null): string | null {
@@ -322,7 +348,8 @@ export class SessionsDb {
   private stagedBytes = 0;
   private stageSince: number | undefined;
   private stageRetryAt = 0;
-  private constructor(private db: Client, private heavy?: Client, private staging = false, private stageBudget?: { path: string; bytes: number }) {}
+  private constructor(private db: Client, private remote: boolean, private wordsFts: boolean,
+    private staging = false, private stageBudget?: { path: string; bytes: number }) {}
   enrichedTotal = 0;
   fillOnly = false;
 
@@ -331,7 +358,7 @@ export class SessionsDb {
     if (target.path !== undefined) mkdirSync(dirname(target.path), { recursive: true });
     const db = openIndex(target);
     try {
-      if (target.path === undefined) return new SessionsDb(db, openHeavy(target));
+      if (target.path === undefined) return new SessionsDb(db, true, await hasWordsFts(db));
 
       if (stageMiB !== undefined) {
         const mode = await db.execute("PRAGMA journal_mode=DELETE");
@@ -360,7 +387,7 @@ export class SessionsDb {
             ["id", "session_id", "updated_at", "role", "model", "parent_id", "ts", "text", "extra", "heavy"]
               .every(name => messages.has(name));
           if (canDrain && (!messages.has("source_fingerprint") || !messages.has("previous_fingerprint"))) {
-            const upgrading = new SessionsDb(db, undefined, true, { path: target.path, bytes: budget });
+            const upgrading = new SessionsDb(db, false, false, true, { path: target.path, bytes: budget });
             await upgrading.drainStage(acknowledgement.since, acknowledgement.machine);
           }
         }
@@ -385,7 +412,7 @@ export class SessionsDb {
         }
       }
       await db.executeMultiple(INDEXES);
-      return new SessionsDb(db, undefined, stageMiB !== undefined,
+      return new SessionsDb(db, false, stageMiB === undefined && await hasWordsFts(db), stageMiB !== undefined,
         stageMiB === undefined ? undefined : { path: target.path, bytes: stageMiB * 1024 * 1024 });
     } catch (error) {
       db.close();
@@ -461,8 +488,7 @@ export class SessionsDb {
     // Prefer records whose replay could consume the space needed by a new row.
     const limit = Math.floor((this.stageBudget?.bytes ?? 0) / 2048);
     const { rows: candidates } = await this.db.execute({
-      sql: `SELECT rowid, length(CAST(text AS BLOB)) + coalesce(length(CAST(extra AS BLOB)),0)
-                    + coalesce(length(heavy),0) AS bytes
+      sql: `SELECT rowid, length(CAST(text AS BLOB)) + coalesce(length(CAST(extra AS BLOB)),0) AS bytes
             FROM messages WHERE updated_at <= ?
             AND session_id IN (SELECT session_id FROM sessions WHERE machine = ?)
             ORDER BY bytes DESC, rowid LIMIT ?`,
@@ -476,7 +502,7 @@ export class SessionsDb {
     for (let start = 0; start < candidates.length; start += 32) {
       const group = candidates.slice(start, start + 32);
       const { rows } = await this.db.execute({
-        sql: `SELECT rowid, id, role, model, parent_id, ts, extra, heavy, ${fingerprints.join(", ")} FROM messages
+        sql: `SELECT rowid, id, role, model, parent_id, ts, extra, ${fingerprints.join(", ")} FROM messages
               WHERE rowid IN (${group.map(() => "?").join(",")})`,
         args: group.map(row => row.rowid),
       });
@@ -484,8 +510,7 @@ export class SessionsDb {
       for (const candidate of group) {
         const row = byRowid.get(Number(candidate.rowid))!;
         const bytes = Number(candidate.bytes);
-        const digest = stageReceipt(row.id, row.role, row.model, row.parent_id, row.ts, row.extra,
-                                    row.heavy as ArrayBuffer | null);
+        const digest = stageReceipt(row.id, row.role, row.model, row.parent_id, row.ts, row.extra);
         receipts.push({ digest, bytes });
         for (const value of [row.source_fingerprint, row.previous_fingerprint]) {
           if (value instanceof ArrayBuffer) {
@@ -526,6 +551,7 @@ export class SessionsDb {
   }
 
   async upsertSession(s: DbSession, msgs: DbMsg[], captureSource?: string, verifiedHistory = 0): Promise<number> {
+    if (!keepSession(s.title)) return 0;
     if (probe && probeStats) {
       try { probe.schemaProbe(s, msgs, probeStats); } catch { /* גילוי בלבד */ }
     }
@@ -573,7 +599,6 @@ export class SessionsDb {
       "SELECT 1 FROM sqlite_schema WHERE name = 'stage_delivered' AND type = 'table'",
     )).rows.length > 0;
     let statements: InStatement[] = [session];
-    let blobs: HeavyRecord[] = [];
     let updates: number[] = [];
     let inserts: number[] = [];
     let bytes = 0;
@@ -601,9 +626,9 @@ export class SessionsDb {
             sql: "INSERT OR REPLACE INTO export_state(key, value) VALUES (?, ?)",
             args: [progressKey, value],
           };
-          return (await writeBatch(this.db, this.heavy, [...batch, checkpoint], blobs, true)).slice(0, -1);
+          return (await writeBatch(this.db, [...batch, checkpoint], true)).slice(0, -1);
         }
-        return await writeBatch(this.db, this.heavy, batch, blobs, this.staging);
+        return await writeBatch(this.db, batch, this.remote || this.staging);
       } catch (error) {
         if (!this.stageBudget || !(error instanceof Error) || !("code" in error) || error.code !== "SQLITE_FULL") {
           throw error;
@@ -630,7 +655,7 @@ export class SessionsDb {
             const cutoff = Math.min(this.stageSince, Number(space.latest ?? -1)) - 30 * 60_000;
             const { rows: [reclaimable] } = await this.db.execute({
               sql: `SELECT COUNT(*) AS rows, COALESCE(SUM(length(CAST(m.text AS BLOB)) +
-                      COALESCE(length(CAST(m.extra AS BLOB)),0) + COALESCE(length(m.heavy),0)),0) AS bytes
+                      COALESCE(length(CAST(m.extra AS BLOB)),0)),0) AS bytes
                     FROM messages m JOIN sessions s USING(session_id)
                     WHERE s.machine = ? AND m.updated_at <= ?`,
               args: [s.machine, cutoff],
@@ -654,7 +679,7 @@ export class SessionsDb {
       if (stageUpdates.length) {
         const { rows } = await this.db.execute({
           sql: `SELECT rowid, id, content_hash, session_id, seq, role, model, ts, parent_id,
-                       CAST(text AS BLOB) AS text, extra, heavy, updated_at, source_fingerprint,
+                       CAST(text AS BLOB) AS text, extra, updated_at, source_fingerprint,
                        previous_fingerprint FROM messages
                 WHERE id IN (${stageUpdates.map(() => "?").join(",")})`,
           args: stageUpdates.map(({ args }) => args.$id),
@@ -668,15 +693,14 @@ export class SessionsDb {
             || (old.role === "assistant" && role === "agent");
           if (old.role !== role && !alias) throw new Error("stage message role differs for an existing identity");
           const extra = mergeStageExtra(old.extra as string | null, args.$extra as string | null);
-          const heavy = old.heavy ?? args.$heavy;
           const model = old.model ?? args.$model;
           const parent = old.parent_id ?? args.$parent;
           const ts = old.ts ?? args.$ts;
           const changed = model !== old.model || parent !== old.parent_id || ts !== old.ts
-            || heavy !== old.heavy || extra !== old.extra;
+            || extra !== old.extra;
           const incoming = args.$receipt as Buffer;
           const seen = old.source_fingerprint instanceof ArrayBuffer ? Buffer.from(old.source_fingerprint)
-            : stageReceipt(old.id, old.role, old.model, old.parent_id, old.ts, old.extra, old.heavy as ArrayBuffer | null);
+            : stageReceipt(old.id, old.role, old.model, old.parent_id, old.ts, old.extra);
           const previous = old.previous_fingerprint instanceof ArrayBuffer ? Buffer.from(old.previous_fingerprint) : null;
           if (!changed && incoming.equals(seen)) continue;
           // Reuse the old overflow pages in the same transaction. SQLite UPDATE
@@ -687,10 +711,10 @@ export class SessionsDb {
           };
           statements[inserts[offset]] = {
             sql: `INSERT INTO messages (rowid,id,content_hash,session_id,seq,role,model,ts,parent_id,
-                                        text,extra,heavy,updated_at,source_fingerprint,previous_fingerprint)
-                  VALUES (?,?,?,?,?,?,?,?,?,CAST(? AS TEXT),?,?,${changed ? stamp : "?"},?,?)`,
+                                        text,extra,updated_at,source_fingerprint,previous_fingerprint)
+                  VALUES (?,?,?,?,?,?,?,?,?,CAST(? AS TEXT),?,${changed ? stamp : "?"},?,?)`,
             args: [old.rowid, old.id, old.content_hash, old.session_id, old.seq, old.role, model, ts, parent,
-              old.text, extra, heavy, ...(changed ? [] : [old.updated_at]), incoming,
+              old.text, extra, ...(changed ? [] : [old.updated_at]), incoming,
               incoming.equals(seen) ? previous : seen],
           };
         }
@@ -723,16 +747,10 @@ export class SessionsDb {
       const results = await write(statements, 0, updates.length, 0);
       const updated = new Set(updates.flatMap(i => results[i].rows.map(row => row.id)));
       const inserted = new Set(inserts.flatMap(i => results[i].rows.map(row => row.id)));
-      if (this.heavy && blobs.length) {
-        for (const row of results[statements.length].rows) {
-          if (!inserted.has(row.id)) updated.add(row.id);
-        }
-      }
       if (this.staging && (inserted.size || updated.size)) this.stagedBytes += bytes / 2;
       added += inserted.size;
       enriched += updated.size;
       statements = [];
-      blobs = [];
       updates = [];
       inserts = [];
       checkpoints = [];
@@ -740,23 +758,23 @@ export class SessionsDb {
       bytes = 0;
       rowCosts = [];
     };
-    const stamp = this.heavy || this.staging ? REMOTE_TIMESTAMP : "$now";
-    const heavyColumn = this.heavy ? "" : this.staging ? ", heavy, source_fingerprint" : ", heavy";
-    const heavyValue = this.heavy ? "" : this.staging ? ", $heavy, $receipt" : ", $heavy";
+    const usesWriteClock = this.remote || this.staging;
+    const stamp = usesWriteClock ? REMOTE_TIMESTAMP : "$now";
+    const receiptColumn = this.staging ? ", source_fingerprint" : "";
+    const receiptValue = this.staging ? ", $receipt" : "";
     // Existing messages keep their text and FTS rowid. Reindex only when the
     // immediately preceding INSERT added a row, inside the same transaction.
     const updateSql = `UPDATE messages SET model = COALESCE($model, model),
       parent_id = COALESCE($parent, parent_id), extra = COALESCE($extra, extra),
-      ${this.heavy ? "" : "heavy = COALESCE($heavy, heavy),"} updated_at = ${stamp}
+      updated_at = ${stamp}
       WHERE id = $id AND ((model IS NULL AND $model IS NOT NULL)
-        OR (parent_id IS NULL AND $parent IS NOT NULL) OR (extra IS NULL AND $extra IS NOT NULL)
-        ${this.heavy ? "" : "OR (heavy IS NULL AND $heavy IS NOT NULL)"}) RETURNING id`;
-    const values = `$id,$ch,$session,$seq,$role,$model,$ts,$parent,$text,$extra,${stamp}${heavyValue}`;
+        OR (parent_id IS NULL AND $parent IS NOT NULL) OR (extra IS NULL AND $extra IS NOT NULL)) RETURNING id`;
+    const values = `$id,$ch,$session,$seq,$role,$model,$ts,$parent,$text,$extra,${stamp}${receiptValue}`;
     const insertSource = hasReceipts
       ? `SELECT ${values} WHERE NOT EXISTS (SELECT 1 FROM stage_delivered WHERE fingerprint = $receipt)`
       : `VALUES (${values})`;
     const insertSql = `INSERT OR IGNORE INTO messages
-      (id, content_hash, session_id, seq, role, model, ts, parent_id, text, extra, updated_at${heavyColumn})
+      (id, content_hash, session_id, seq, role, model, ts, parent_id, text, extra, updated_at${receiptColumn})
       ${insertSource} RETURNING id`;
 
     let seq = -1, asides = 0;
@@ -766,8 +784,8 @@ export class SessionsDb {
       if (index < completed) continue;
       progress?.update(JSON.stringify(m)).update("\n");
       const position = m.aside ? `${seq}+${asides}` : seq;
+      if (!keepMessage(m.role, m.lean ?? m.content)) continue;
       const text = indexedText(m);
-      if (!text && !m.heavy?.length) continue;
       const ch = sha(text);
       const id = messageId(s.machine, s.agent, sid, position, ch);
       const extra: Record<string, unknown> = { ...(m.extra ?? {}) };
@@ -775,8 +793,7 @@ export class SessionsDb {
       if (m.created_at) extra.created_at_raw = m.created_at;
       const parent = (extra.parentUuid ?? extra.parent_thread_id ?? null) as string | null;
       const extraJson = Object.keys(extra).length ? JSON.stringify(extra) : null;
-      const blob = m.heavy?.length ? deflateSync(Buffer.from(JSON.stringify(m.heavy), "utf8")) : null;
-      const rowBytes = Buffer.byteLength(text) * 2 + Buffer.byteLength(extraJson ?? "") * 2 + (blob?.length ?? 0) * 2;
+      const rowBytes = Buffer.byteLength(text) * 2 + Buffer.byteLength(extraJson ?? "") * 2;
       const batchLimit = Math.min(WRITE_BATCH_BYTES, replayBatchLimit * 2,
         this.stageSince === undefined ? Infinity : this.stageBudget!.bytes * 2 / 3);
       if (inserts.length >= WRITE_BATCH_ROWS || (inserts.length && bytes + rowBytes > batchLimit)) {
@@ -785,17 +802,12 @@ export class SessionsDb {
       bytes += rowBytes;
       rowCosts.push(rowBytes / 2);
       const args: Record<string, InValue> = { $id: id, $model: m.model ?? null, $parent: parent, $extra: extraJson };
-      if (!this.heavy) {
-        args.$heavy = blob;
-        if (!this.staging) args.$now = Date.now();
-      } else if (blob) {
-        blobs.push({ id, blob });
-      }
+      if (!usesWriteClock) args.$now = Date.now();
       if (this.staging) {
         args.$ts = tsMs(m.created_at);
         // Keep the observed form as well as the stored merge result. After
         // acknowledgement either can prove an unchanged replay.
-        args.$receipt = stageReceipt(id, m.role, m.model ?? null, parent, args.$ts, extraJson, blob);
+        args.$receipt = stageReceipt(id, m.role, m.model ?? null, parent, args.$ts, extraJson);
         stageUpdates.push({ args, role: m.role });
       }
       updates.push(statements.length);
@@ -807,10 +819,7 @@ export class SessionsDb {
       } });
       if (progress) checkpoints.push(`${index + 1}:${progress.copy().digest("hex")}`);
       if (!this.staging && INDEXED_ROLES.has(m.role)) {
-        statements.push({
-          sql: "INSERT INTO messages_fts(rowid, text) SELECT rowid, text FROM messages WHERE id = ? AND changes() > 0",
-          args: [id],
-        });
+        statements.push(...indexMessage(id, this.wordsFts, true));
       }
     }
     if (statements.length) await flush();
@@ -820,10 +829,9 @@ export class SessionsDb {
 
   async close() {
     try {
-      if (!this.heavy && !this.staging) await this.db.execute("PRAGMA wal_checkpoint(TRUNCATE)");
+      if (!this.remote && !this.staging) await this.db.execute("PRAGMA wal_checkpoint(TRUNCATE)");
     } catch { /* ignore */ }
     finally {
-      this.heavy?.close();
       this.db.close();
     }
   }

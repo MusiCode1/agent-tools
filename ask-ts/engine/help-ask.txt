@@ -2,7 +2,7 @@ usage: ask [-h] [--knowledge] [--sessions] [--howto | --troubleshoot |
            --facts | --decisions | --docs | --code | --history] [--runbooks]
            [--kind K] [--space {wiki,library,agents}] [--entity ID]
            [--lifecycle {current,history}] [--original] [--document-media]
-           [--document-since YYYY-MM-DD] [--include-tools] [--all-matches]
+           [--document-since YYYY-MM-DD] [--all-matches]
            [--max-output BYTES] [--comms] [--diary] [--src A,B] [--channel C]
            [--chat X] [--from X] [--until YYYY-MM-DD] [--live] [-n N]
            [--context W] [--project X] [--cli Y] [--role R]
@@ -20,7 +20,7 @@ options:
   --knowledge           ויקי, נהלים וקוד (~/.recoll)
   --sessions            חיפוש שיחות קודמות, מקובצות לפי סשן
   --howto               נוהל נוכחי לסוכנים, ואחריו מדריכים ודפי ישות
-  --troubleshoot        תסמין, נוהל וראיות מתוך סשנים
+  --troubleshoot        תסמין, נוהל וראיות מתוך שיחות
   --facts               עובדות ודפי ישות נוכחיים
   --decisions           הכרעות והצעות
   --docs                שם, כותרת ותוכן של מסמכים
@@ -37,7 +37,6 @@ options:
   --document-media      סוגי המדיה של מקור המסמכים באתר
   --document-since YYYY-MM-DD
                         מסמכים מתאריך זה והלאה
-  --include-tools       כולל פלט כלים בסשנים
   --all-matches         הצגת הודעות תואמות בנפרד בפלט הטקסט
   --max-output, --max-output-bytes BYTES
                         תקרת בתים ב־UTF-8 לפלט חיפוש (320000)
@@ -69,7 +68,7 @@ options:
 
 מסננים לפי מקור
   knowledge  --runbooks --kind --space --entity --lifecycle, או תחביר שדות של Recoll
-  sessions   --project --cli --role --since --all-matches --include-tools
+  sessions   --project --cli --role --since --all-matches
   comms      --channel --chat --from --since --until --live
   diary      תחביר שדות של Recoll
 

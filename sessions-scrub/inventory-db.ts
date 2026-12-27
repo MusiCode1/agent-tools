@@ -5,7 +5,7 @@
  */
 import type { Client } from "@libsql/client";
 import { inflateSync } from "node:zlib";
-import { dbTarget, openHeavy, openReadIndex } from "../agent-sessions-export/connection";
+import { dbTarget, openLegacyHeavy, openReadIndex } from "../agent-sessions-export/connection";
 import { detectSecrets } from "../agent-sessions-export/redact";
 import { decodeWtf8 } from "./core";
 import type { Collector } from "./inventory";
@@ -33,7 +33,7 @@ const asText = (v: unknown) => v == null ? null : typeof v === "string" ? v
 export async function collectFromDb(c: Collector, o: { db?: string; heavy: boolean }) {
   const target = dbTarget(o.db);
   const index = await openReadIndex(target);
-  const heavy = o.heavy && target.path === undefined && process.env.SESSIONS_DB_HEAVY_URL ? openHeavy(target as never) : undefined;
+  const heavy = o.heavy ? openLegacyHeavy(target) : undefined;
   const sessions = new Map<string, { machine?: string; project?: string }>();
   for (const r of (await q(index, "SELECT session_id, machine, project FROM sessions", [])).rows)
     sessions.set(String(r.session_id), { machine: r.machine == null ? undefined : String(r.machine), project: r.project == null ? undefined : String(r.project) });

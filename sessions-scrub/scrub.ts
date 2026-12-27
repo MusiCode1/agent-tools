@@ -16,7 +16,7 @@ import { spawnSync } from "node:child_process";
 import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { dbTarget, openHeavy, openIndex, openReadIndex, type DbTarget } from "../agent-sessions-export/connection";
+import { dbTarget, openLegacyHeavy, openIndex, openReadIndex, type DbTarget } from "../agent-sessions-export/connection";
 import { INDEXED_ROLES, acquireWriterLock } from "../agent-sessions-export/db";
 import { REMOTE_TIMESTAMP, WRITE_BATCH_BYTES, writeBatch } from "../agent-sessions-export/write-batch";
 import { redact, redactJsonText, type Finding } from "../agent-sessions-export/redact";
@@ -46,12 +46,10 @@ chmodSync(STATE_DIR, 0o700);
 const stamp = new Date().toISOString().replace(/[:.]/g, "-");
 
 const target: DbTarget = dbTarget(option("--db"));
-const isServer = target.path === undefined;
 const dbLabel = target.path ?? target.url;
 const release = write && target.path ? acquireWriterLock(target.path) : () => {};
 const index: Client = write ? openIndex(target) : await openReadIndex(target);
-const heavyClient: Client | undefined = isServer && !flag("--no-heavy") && process.env.SESSIONS_DB_HEAVY_URL
-  ? openHeavy(target as Exclude<DbTarget, { path: string }>) : undefined;
+const heavyClient: Client | undefined = !flag("--no-heavy") ? openLegacyHeavy(target) : undefined;
 if (target.path && write) await index.execute("PRAGMA secure_delete=ON");
 
 // ── קריאה במנות, עם הקטנה כשהתשובה גדולה מדי ─────────────────────────────
@@ -220,7 +218,11 @@ function loadIdMoves(): Map<string, { new: string; dup: boolean }> {
 
 // ── שלב 0: תנאים לכתיבה ───────────────────────────────────────────────────
 const hasHeavyColumn = (await index.execute("SELECT * FROM messages LIMIT 0")).columns.includes("heavy");
-const hasDocsize = (await index.execute("SELECT name FROM sqlite_master WHERE name = 'messages_fts_docsize'")).rows.length > 0;
+const ftsTables = ["messages_fts", "messages_words_fts"] as const;
+const { rows: ftsSchemas } = await index.execute(
+  "SELECT name FROM sqlite_schema WHERE name IN ('messages_fts_docsize', 'messages_words_fts_docsize')",
+);
+const availableFts = ftsTables.filter(table => ftsSchemas.some(row => row.name === table + "_docsize"));
 if (write) {
   const pending = await index.execute("SELECT count(*) AS n FROM export_state WHERE key LIKE 'sessions:pending_heavy:%'");
   if (Number(pending.rows[0]?.n ?? 0) > 0) {
@@ -247,10 +249,20 @@ const cols = `rowid AS rid, id, content_hash, session_id, seq, role, ts,
 
 async function applyMessage(row: MessageRow, plan: MessagePlan): Promise<void> {
   const statements: InStatement[] = [];
-  const indexed = INDEXED_ROLES.has(row.role) && hasDocsize && plan.text !== undefined
-    ? (await index.execute({ sql: "SELECT 1 FROM messages_fts_docsize WHERE id = ?", args: [row.rid] })).rows.length > 0
-    : false;
-  if (plan.text !== undefined && INDEXED_ROLES.has(row.role) && !indexed) report.fts_skipped_not_indexed++;
+  const indexed: Array<typeof ftsTables[number]> = [];
+  if (plan.text !== undefined) {
+    for (const table of availableFts) {
+      if ((await index.execute({
+        sql: `SELECT 1 FROM ${table}_docsize WHERE id = ?`, args: [row.rid],
+      })).rows.length) indexed.push(table);
+    }
+    if (INDEXED_ROLES.has(row.role) && !indexed.includes("messages_fts")) report.fts_skipped_not_indexed++;
+  }
+  const unindex = () => {
+    for (const table of indexed) statements.push({
+      sql: `INSERT INTO ${table}(${table}, rowid, text) VALUES('delete', ?, ?)`, args: [row.rid, row.text],
+    });
+  };
 
   let targetId = plan.newId ?? row.id;
   if (plan.newId && plan.newId !== row.id) {
@@ -258,9 +270,9 @@ async function applyMessage(row: MessageRow, plan: MessagePlan): Promise<void> {
     if (clash.rows.length) {
       // ייצוא חוזר עם הכללים החדשים כבר הכניס את הגרסה הנקייה: מוחקים את הישנה
       journal({ old: row.id, new: plan.newId, dup: true });
-      if (indexed) statements.push({ sql: "INSERT INTO messages_fts(messages_fts, rowid, text) VALUES('delete', ?, ?)", args: [row.rid, row.text] });
+      unindex();
       statements.push({ sql: "DELETE FROM messages WHERE rowid = ? AND id = ?", args: [row.rid, row.id] });
-      await writeBatch(index, undefined, statements, [], true);
+      await writeBatch(index, statements, true);
       report.duplicates_removed++;
       return;
     }
@@ -270,15 +282,17 @@ async function applyMessage(row: MessageRow, plan: MessagePlan): Promise<void> {
     targetId = row.id;
   }
 
-  if (indexed) statements.push({ sql: "INSERT INTO messages_fts(messages_fts, rowid, text) VALUES('delete', ?, ?)", args: [row.rid, row.text] });
+  unindex();
   const sets = ["id = ?", `updated_at = ${REMOTE_TIMESTAMP}`];
   const args: InValue[] = [targetId];
   if (plan.text !== undefined) { sets.push("text = ?", "content_hash = ?"); args.push(plan.text, plan.contentHash!); }
   if (plan.extra !== undefined) { sets.push("extra = ?"); args.push(plan.extra); }
   if (plan.heavy !== undefined && hasHeavyColumn) { sets.push("heavy = ?"); args.push(plan.heavy); }
   statements.push({ sql: `UPDATE messages SET ${sets.join(", ")} WHERE rowid = ? AND id = ?`, args: [...args, row.rid, row.id] });
-  if (indexed) statements.push({ sql: "INSERT INTO messages_fts(rowid, text) VALUES(?, ?)", args: [row.rid, plan.text!] });
-  await writeBatch(index, undefined, statements, [], true);
+  for (const table of indexed) statements.push({
+    sql: `INSERT INTO ${table}(rowid, text) VALUES(?, ?)`, args: [row.rid, plan.text!],
+  });
+  await writeBatch(index, statements, true);
 }
 
 await pages<number>(async (after, limit) => {
@@ -407,7 +421,9 @@ if (gitleaksOn) {
   gitleaksFlush();
   report.gitleaks = { by_rule: gitleaksByRule, sessions: gitleaksSessions.size };
 }
-if (write && flag("--optimize-fts")) await index.execute("INSERT INTO messages_fts(messages_fts) VALUES('optimize')");
+if (write && flag("--optimize-fts")) {
+  for (const table of availableFts) await index.execute(`INSERT INTO ${table}(${table}) VALUES('optimize')`);
+}
 if (write && target.path) {
   await index.execute("PRAGMA wal_checkpoint(TRUNCATE)");
   if (flag("--vacuum")) await index.execute("VACUUM");

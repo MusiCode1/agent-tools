@@ -27,7 +27,7 @@ function compareScore(a: Score, b: Score): number {
 
 function sessionGroups(hits: Match[], limit: number, regs: RegExp[], phrase: string, intent: string | null): Group[] {
   const grouped = new Map<string, { index: number; score: Score; count: number }>();
-  const roles = intent === "troubleshoot" ? ["assistant", "tool"] : ["user", "assistant"];
+  const roles = intent === "troubleshoot" ? ["assistant"] : ["user", "assistant"];
   for (const [index, hit] of hits.entries()) {
     const [full, count] = lexicalMatch(regs, phrase, [hit.text]);
     const score: Score = [Number(full), count, Number(roles.includes(hit.role))];
@@ -54,7 +54,7 @@ export async function searchSessions(args: SearchArgs, ctx: number, signal?: Abo
     where.push(column + " = ?");
     params.push(value);
   }
-  if (!args.role && !args.include_tools && args.intent !== "troubleshoot") where.push("m.role in ('user', 'assistant')");
+  if (!args.role) where.push("m.role in ('user', 'assistant')");
   if (args.project) {
     where.push("(s.project like ? or s.cwd like ?)");
     params.push(`%${args.project}%`, `%${args.project}%`);

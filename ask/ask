@@ -2010,7 +2010,7 @@ def session_groups(hits, limit, regs, phrase, intent):
     grouped = {}
     for i, hit in enumerate(hits):
         score = (*lexical_match(regs, phrase, (hit["text"],)),
-                 hit["role"] in (("assistant", "tool") if intent == "troubleshoot" else ("user", "assistant")))
+                 hit["role"] in (("assistant",) if intent == "troubleshoot" else ("user", "assistant")))
         group = grouped.setdefault(hit["session"], [i, score, 0])
         group[2] += 1
         if score > group[1]:
@@ -2027,7 +2027,7 @@ def _search_sessions(con, term, limit, ctx, filters, whole_word):
         if filters.get(key):
             where.append(f"{col} = ?")
             params.append(filters[key])
-    if not filters.get("role") and not filters.get("include_tools") and filters.get("intent") != "troubleshoot":
+    if not filters.get("role"):
         where.append("m.role in ('user', 'assistant')")
     if filters.get("project"):
         where.append("(s.project like ? or s.cwd like ?)")
@@ -3212,7 +3212,7 @@ def render_with_budget(parser, args, results, used, ctx, warnings, details, stat
 
 INTENT_HELP = {
     "howto": "נוהל נוכחי לסוכנים, ואחריו מדריכים ודפי ישות",
-    "troubleshoot": "תסמין, נוהל וראיות מתוך סשנים",
+    "troubleshoot": "תסמין, נוהל וראיות מתוך שיחות",
     "facts": "עובדות ודפי ישות נוכחיים",
     "decisions": "הכרעות והצעות",
     "docs": "שם, כותרת ותוכן של מסמכים",
@@ -3223,12 +3223,12 @@ FILTER_SOURCES = {
     "project": ("sessions",), "cli": ("sessions",), "role": ("sessions",),
     "since": ("sessions", "comms"), "channel": ("comms",), "chat": ("comms",),
     "sender": ("comms",), "until": ("comms",), "live": ("comms",),
-    "include_tools": ("sessions",), "all_matches": ("sessions",),
+    "all_matches": ("sessions",),
     "kind": ("knowledge",), "space": ("knowledge",), "entity": ("knowledge",),
     "lifecycle": ("knowledge",), "runbooks": ("knowledge",),
     "document_media": ("knowledge",), "document_since": ("knowledge",),
 }
-FILTER_FLAG = {"sender": "--from", "include_tools": "--include-tools", "all_matches": "--all-matches"}
+FILTER_FLAG = {"sender": "--from", "all_matches": "--all-matches"}
 
 
 def filter_flag(name):
@@ -3373,7 +3373,7 @@ def main():
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""מסננים לפי מקור
   knowledge  --runbooks --kind --space --entity --lifecycle, או תחביר שדות של Recoll
-  sessions   --project --cli --role --since --all-matches --include-tools
+  sessions   --project --cli --role --since --all-matches
   comms      --channel --chat --from --since --until --live
   diary      תחביר שדות של Recoll
 
@@ -3395,7 +3395,6 @@ def main():
     p.add_argument("--document-media", action="store_true", help="סוגי המדיה של מקור המסמכים באתר")
     p.add_argument("--document-since", metavar="YYYY-MM-DD", help="מסמכים מתאריך זה והלאה")
     p.add_argument("--document-proof-prefix", action="append", default=[], help=argparse.SUPPRESS)
-    p.add_argument("--include-tools", action="store_true", help="כולל פלט כלים בסשנים")
     p.add_argument("--all-matches", action="store_true", help="הצגת הודעות תואמות בנפרד בפלט הטקסט")
     p.add_argument("--max-output", "--max-output-bytes", type=int, default=320000, metavar="BYTES",
                    help="תקרת בתים ב־UTF-8 לפלט חיפוש (320000)")

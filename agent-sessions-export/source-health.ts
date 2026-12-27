@@ -17,15 +17,17 @@ import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statS
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { findAntigravity, readAntigravity } from "./antigravity-store";
-import { indexCodexSessions, readCodexSession } from "./codex-store";
+import { codexTitles, indexCodexSessions, readCodexSession } from "./codex-store";
 import { dbTarget, openReadIndex } from "./connection";
 import { findStores, readStore } from "./cursor-store";
 import { indexClaudeJsonl, readJsonlSession } from "./jsonl-meta";
 import { opencodeDbPath, readOpencode } from "./opencode-store";
 
-type Msg = { content: string; lean?: string; heavy?: unknown[] };
+import { keepMessage, keepSession } from "./message-filter";
+
+type Msg = { role: string; content: string; lean?: string };
 /** שיחה אחת כפי שהיא על הדיסק. `read` מחזיר null כשהקורא לא מזהה שיחה. */
-type Found = { id: string; path: string; changed: number; read: () => { id: string; messages: Msg[] } | null; hasTalk: () => boolean };
+type Found = { title?: string; id: string; path: string; changed: number; read: () => { id: string; messages: Msg[] } | null; hasTalk: () => boolean };
 type ProblemKind = "unopened" | "failed" | "empty" | "missing" | "behind";
 export type Problem = { source: string; kind: ProblemKind; id: string; path: string; detail?: string };
 export type SourceCount = { onDisk: number; inDb: number; noTalk: number; tooNew: number; problems: number; newest?: string };
@@ -62,7 +64,7 @@ function files(root: string, match: (name: string) => boolean): string[] {
 
 const mtime = (p: string) => { try { return statSync(p).mtimeMs; } catch { return 0; } };
 const contains = (p: string, re: RegExp) => { try { return re.test(readFileSync(p, "utf8")); } catch { return true; } };
-const stored = (messages: Msg[]) => messages.filter((m) => (m.lean ?? m.content) || m.heavy?.length).length;
+const stored = (messages: Msg[]) => messages.filter(m => keepMessage(m.role, m.lean ?? m.content)).length;
 
 /** קובצי JSONL: הספירה היא של כל הקבצים תחת השורש, והאינדקס של הקורא נבדק מולה. */
 function jsonl(roots: string[], index: Map<string, string>, talk: RegExp, read: (p: string) => { messages: Msg[] } | null): { found: Found[]; unopened: string[] } {
@@ -103,6 +105,8 @@ export function scan(home: string, antigravitySince = 0): { source: string; foun
     // אותה שיחה יכולה להימצא גם ב-sessions וגם בארכיון; הקורא פותח עותק אחד בכוונה.
     { source: "codex", ...jsonl(codex, indexCodexSessions(home), /"role":\s*"(user|assistant)"/, readCodexSession) },
   ];
+  const titles = codexTitles(home);
+  for (const f of out[1]!.found) f.title = titles.get(f.id);
   const codexIds = out[1]!.found.map((f) => f.id);
   out[1]!.unopened = out[1]!.unopened.filter((p) => !codexIds.some((id) => basename(p).includes(id)));
 
@@ -118,8 +122,8 @@ export function scan(home: string, antigravitySince = 0): { source: string; foun
   });
   out.push({
     source: "antigravity", unopened: [],
-    found: findAntigravity(home, antigravitySince).map(({ id, path }) => ({
-      id, path, changed: mtime(path), hasTalk: () => contains(path, /"USER_EXPLICIT"/),
+    found: findAntigravity(home, antigravitySince).map(({ id, path, title }) => ({
+      id, path, title, changed: mtime(path), hasTalk: () => contains(path, /"USER_EXPLICIT"/),
       read: () => { const r = readAntigravity(path); return r && { id, messages: r.messages }; },
     })),
   });
@@ -153,6 +157,7 @@ export async function check(home: string, lookup: Lookup | null, now = Date.now(
     const expect = new Map<string, { n: number; f: Found }>();
     let newest = 0;
     for (const f of found) {
+      if (!keepSession(f.title)) { c.noTalk++; continue; }
       newest = Math.max(newest, f.changed);
       let there = lookup?.has(f.id) ?? false;
       const recent = now - f.changed < RECENT;
@@ -164,8 +169,10 @@ export async function check(home: string, lookup: Lookup | null, now = Date.now(
         there ||= Boolean(r && lookup?.has(r.id));
         const n = r ? stored(r.messages) : 0;
         if (there) { c.inDb++; if (n) expect.set(r!.id, { n, f }); }
-        if (!n) { if (f.hasTalk()) { if (!there) add("empty", f.id, f.path); } else if (!there) c.noTalk++; }
-        else if (!there && lookup) add("missing", r!.id, f.path);
+        if (!n) {
+          if (!there && !r?.messages.length && f.hasTalk()) add("empty", f.id, f.path);
+          else if (!there) c.noTalk++;
+        } else if (!there && lookup) add("missing", r!.id, f.path);
       } catch (e) { add("failed", f.id, f.path, e instanceof Error ? e.message : String(e)); }
     }
     if (lookup && expect.size) {

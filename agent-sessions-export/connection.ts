@@ -78,10 +78,10 @@ export function openIndex(target: DbTarget): Client {
   return target.path === undefined ? openServer(target, "SESSIONS_DB") : createClient({ url: target.url });
 }
 
-export function openHeavy(index: ServerTarget): Client {
+export function openLegacyHeavy(index: DbTarget): Client | undefined {
   const name = "SESSIONS_DB_HEAVY_URL";
   const value = process.env[name];
-  if (!value) throw new Error(`${name} is required for server-side heavy access`);
+  if (!value || index.path !== undefined) return undefined;
   const heavy = serverTarget("SESSIONS_DB_HEAVY", value);
   const indexUrl = new URL(index.url);
   const heavyUrl = new URL(heavy.url);

@@ -43,6 +43,11 @@ import time
 
 SESS = "session_id machine cli project cwd title started_at ended_at model model_provider parent_session_id usage meta".split()
 MSGS = "id content_hash session_id seq role model ts parent_id text extra heavy updated_at".split()
+STAGED_SESSIONS = " and s.title is not 'Guardian review'"
+STAGED_MESSAGES = (" and (m.role is null or m.role not in ('control','tool','developer','system','synthetic'))"
+                   " and length(m.text) > 0"
+                   + "".join(f" and instr(m.text, '{prefix}') <> 1" for prefix in
+                             ("[Tool:", "[tool_result:", "[thinking:", "[redacted_thinking:", "[reasoning:", "[image")))
 TEXT = set("session_id machine cli project cwd title model model_provider parent_session_id usage meta "
            "id content_hash role parent_id text extra".split())
 INDEXED = (b"user", b"assistant")
@@ -119,13 +124,16 @@ def _export(c, machine, since, out, *, session_snapshot=False, staged=False):
     # `m.updated_at > ?` (not coalesce) so the incremental path uses idx_msg_upd; rows with a NULL
     # updated_at predate the column and travel only in a full export (since < 0).
     all_sessions = since < 0 or session_snapshot
-    sessions = ("select " + ",".join("s." + x for x in SESS) + " from sessions s where s.machine = ?"
+    session_filter = STAGED_SESSIONS if staged else ""
+    message_filter = STAGED_MESSAGES if staged else ""
+    sessions = ("select " + ",".join("s." + x for x in SESS) + " from sessions s where s.machine = ?" + session_filter
                 + ("" if all_sessions else " and s.session_id in (select distinct m.session_id from messages m"
                                        " indexed by idx_msg_upd where m.updated_at > ?)"))
     for row in c.execute(sessions, (machine,) if all_sessions else (machine, since)):
         b = wire("session", row); out.write(b); h.update(b); stats["sessions"] += 1
-    messages = ("select " + ",".join("m." + x for x in MSGS) + " from messages m join sessions s"
-                " on s.session_id = m.session_id where s.machine = ?"
+    messages = ("select " + ",".join("NULL" if staged and x == "heavy" else "m." + x for x in MSGS)
+                + " from messages m join sessions s on s.session_id = m.session_id where s.machine = ?"
+                + session_filter + message_filter
                 + ("" if since < 0 else " and m.updated_at > ?"))
     for row in c.execute(messages, (machine,) if since < 0 else (machine, since)):
         b = wire("message", row); out.write(b); h.update(b); stats["messages"] += 1
@@ -187,6 +195,9 @@ def _import(c, db, stream, own_machine, evidence_dir, reserve):
     h = hashlib.sha256(); seen = {"session": 0, "message": 0}; footer = None
     conflicts = []
     c.execute("begin immediate")
+    fts_tables = ("messages_fts",)
+    if c.execute("select 1 from sqlite_schema where type='table' and name='messages_words_fts'").fetchone():
+        fts_tables += ("messages_words_fts",)
     for line in stream:
         kind, payload = json.loads(line)
         if kind == "end":
@@ -207,7 +218,8 @@ def _import(c, db, stream, own_machine, evidence_dir, reserve):
             else:
                 st["messages_new"] += 1
                 if row[4] in INDEXED:
-                    c.execute("insert into messages_fts(rowid,text) values (?,cast(? as text))", (cur.lastrowid, row[8]))
+                    for fts in fts_tables:
+                        c.execute(f"insert into {fts}(rowid,text) values (?,cast(? as text))", (cur.lastrowid, row[8]))
                     st["fts_added"] += 1
         else:
             if kind == "session":
@@ -374,8 +386,8 @@ def stage_can_advance(stage, machine, since):
         if floor and since < int(floor[0]):
             raise SyncError(f"staging cursor {since} is below replay floor {int(floor[0])}; recover from backup")
         newest, = c.execute(
-            "SELECT max(m.updated_at) FROM messages m JOIN sessions s USING(session_id) WHERE s.machine = ?",
-            (machine,),
+            "SELECT max(m.updated_at) FROM messages m JOIN sessions s USING(session_id) WHERE s.machine = ?"
+            + STAGED_SESSIONS + STAGED_MESSAGES, (machine,),
         ).fetchone()
         return newest is not None and next_cursor(newest, since) > since
 

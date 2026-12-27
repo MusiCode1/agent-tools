@@ -253,9 +253,10 @@ class SessionLookupTest(unittest.TestCase):
         self.assertEqual([row["session"] for row in found["groups"]], [self.target])
         self.assertEqual(found["groups"][0]["matched_messages"], 2)
         self.assertEqual(found["hits"][found["groups"][0]["hit_index"]]["session"], self.target)
-        shown = self.ask("widget", "--sessions", "--include-tools", "--all-matches")
-        self.assertIn("widget trace", shown.stdout)
-        self.assertEqual(shown.stdout.count("ask session "), 3)
+        shown = self.ask("widget", "--sessions", "--troubleshoot", "--all-matches")
+        self.assertNotIn("widget trace", shown.stdout)
+        self.assertEqual(shown.stdout.count("ask session "), 2)
+        self.assertEqual(self.ask("widget", "--sessions", "--include-tools").returncode, 2)
         self.assertEqual(self.ask("widget", "--sessions").stdout.count("ask session "), 1)
 
     def test_short_id_ignores_parent_directory_matches(self):

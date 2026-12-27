@@ -8,9 +8,11 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { Readable } from "node:stream";
 import { MESSAGE_COLUMNS, SESSION_COLUMNS, isTextColumn, sqlBytes, sqlParameter } from "./columns";
-import { dbTarget, openHeavy, openIndex } from "./connection";
-import { INDEXED_ROLES, acquireWriterLock } from "./db";
-import { REMOTE_TIMESTAMP, WRITE_BATCH_BYTES, WRITE_BATCH_ROWS, writeBatch, type HeavyRecord } from "./write-batch";
+import { dbTarget, openIndex } from "./connection";
+import { INDEXED_ROLES, acquireWriterLock, hasWordsFts, indexMessage } from "./db";
+import { REMOTE_TIMESTAMP, WRITE_BATCH_BYTES, WRITE_BATCH_ROWS, writeBatch } from "./write-batch";
+
+import { keepMessage, keepSession } from "./message-filter";
 
 const MARGIN_MS = 120_000;
 const INDEX_MESSAGE_COLUMNS = MESSAGE_COLUMNS.filter(c => c !== "heavy");
@@ -40,9 +42,9 @@ function readRow(columns: string[], payload: unknown): WireRow {
   if (!Array.isArray(payload) || payload.length !== columns.length) throw new Error("invalid wire row");
   return Object.fromEntries(columns.map((column, i) => {
     const value = payload[i];
-    if (value === null) return [column, value];
-    if (!isTextColumn(column) && column !== "heavy" && Number.isSafeInteger(value)) return [column, value];
-    if (value && typeof value.bytes === "string" && (isTextColumn(column) || column === "heavy")) {
+    if (column === "heavy" || value === null) return [column, null];
+    if (!isTextColumn(column) && Number.isSafeInteger(value)) return [column, value];
+    if (value && typeof value.bytes === "string" && isTextColumn(column)) {
       const decoded = Buffer.from(value.bytes, "base64");
       if (decoded.toString("base64") === value.bytes) return [column, decoded];
     }
@@ -100,7 +102,7 @@ function mergeExtra(old: InValue, incoming: InValue): InValue {
   return old;
 }
 
-function sourceMessage(row: WireRow, old?: Row): InStatement[] {
+function sourceMessage(row: WireRow, wordsFts: boolean, old?: Row): InStatement[] {
   const messageId = id(row.id);
   if (!old) {
     const statements: InStatement[] = [{
@@ -109,10 +111,7 @@ function sourceMessage(row: WireRow, old?: Row): InStatement[] {
       args: INDEX_MESSAGE_COLUMNS.slice(0, -1).map(col => row[col]),
     }];
     if (INDEXED_ROLES.has(String(text(row.role)))) {
-      statements.push({
-        sql: "INSERT INTO messages_fts(rowid, text) SELECT rowid, text FROM messages WHERE id = ?",
-        args: [messageId],
-      });
+      statements.push(...indexMessage(messageId, wordsFts, false));
     }
     return statements;
   }
@@ -135,7 +134,8 @@ function sourceMessage(row: WireRow, old?: Row): InStatement[] {
   return [];
 }
 
-async function importSource(index: Client, heavy: Client, peer: Peer, since: number) {
+export async function importSource(index: Client, peer: Peer, since: number) {
+  const wordsFts = await hasWordsFts(index);
   // The source command and wire format are the same as the legacy pull.
   const proc = Bun.spawn([...peer.ssh, `export --since ${since}`], {
     stdin: "ignore", stdout: "pipe", stderr: "inherit",
@@ -143,7 +143,7 @@ async function importSource(index: Client, heavy: Client, peer: Peer, since: num
   const reader = createInterface({ input: Readable.from(proc.stdout), crlfDelay: Infinity });
   try {
     const hash = createHash("sha256");
-    const seenSessions = new Set<string>();
+    const seenSessions = new Map<string, boolean>();
     const counts = { session: 0, message: 0 };
     let maxTime = since;
     let footer: Record<string, unknown> | undefined;
@@ -158,13 +158,8 @@ async function importSource(index: Client, heavy: Client, peer: Peer, since: num
       if (messages.length) {
         const old = await existingRows(index, "messages", INDEX_MESSAGE_COLUMNS, "id",
           messages.map(row => id(row.id)));
-        const statements = messages.flatMap(row => sourceMessage(row, old.get(id(row.id))));
-        const blobs: HeavyRecord[] = [];
-        for (const row of messages) {
-          const blob = bytes(row.heavy);
-          if (blob) blobs.push({ id: id(row.id), blob });
-        }
-        if (statements.length || blobs.length) await writeBatch(index, heavy, statements, blobs);
+        const statements = messages.flatMap(row => sourceMessage(row, wordsFts, old.get(id(row.id))));
+        if (statements.length) await writeBatch(index, statements, true);
       }
       sessions = [];
       messages = [];
@@ -195,17 +190,20 @@ async function importSource(index: Client, heavy: Client, peer: Peer, since: num
         if (text(row.machine) !== peer.machine) throw new Error("source stream contains another machine");
         const sessionId = id(row.session_id);
         if (seenSessions.has(sessionId) || counts.message) throw new Error("duplicate or late session in source stream");
-        seenSessions.add(sessionId);
-        sessions.push(row);
+        const keep = keepSession(text(row.title));
+        seenSessions.set(sessionId, keep);
+        if (keep) sessions.push(row);
       } else {
         id(row.id);
         if ((since >= 0 && (typeof row.updated_at !== "number" || row.updated_at <= since))
             || (typeof row.updated_at === "number" && row.updated_at < 0)) {
           throw new Error("message timestamp outside source cursor range");
         }
-        if (!seenSessions.has(id(row.session_id))) throw new Error("message without an owning source session");
+        const keep = seenSessions.get(id(row.session_id));
+        if (keep === undefined) throw new Error("message without an owning source session");
         maxTime = Math.max(maxTime, Number(row.updated_at ?? since));
-        messages.push(row);
+        const body = text(row.text);
+        if (keep && typeof body === "string" && keepMessage(text(row.role), body)) messages.push(row);
       }
     }
     const rc = await proc.exited;
@@ -247,21 +245,18 @@ async function main() {
   try {
     const index = openIndex(target);
     try {
-      const heavy = openHeavy(target);
-      try {
-        const current = await index.execute({ sql: "SELECT value FROM export_state WHERE key = ?", args: [key] });
-        const since = Number(current.rows[0]?.value ?? -1);
-        if (!Number.isSafeInteger(since) || since < -1) throw new Error("invalid source cursor");
-        const stats = await importSource(index, heavy, peer, since);
-        const next = Math.max(since, stats.maxTime - MARGIN_MS);
-        await index.execute({
-          sql: `INSERT INTO export_state(key, value) VALUES (?, ?)
-                ON CONFLICT(key) DO UPDATE SET value = excluded.value
-                WHERE CAST(excluded.value AS INTEGER) > CAST(export_state.value AS INTEGER)`,
-          args: [key, String(next)],
-        });
-        console.log(JSON.stringify({ machine, ...stats, since, next }));
-      } finally { heavy.close(); }
+      const current = await index.execute({ sql: "SELECT value FROM export_state WHERE key = ?", args: [key] });
+      const since = Number(current.rows[0]?.value ?? -1);
+      if (!Number.isSafeInteger(since) || since < -1) throw new Error("invalid source cursor");
+      const stats = await importSource(index, peer, since);
+      const next = Math.max(since, stats.maxTime - MARGIN_MS);
+      await index.execute({
+        sql: `INSERT INTO export_state(key, value) VALUES (?, ?)
+              ON CONFLICT(key) DO UPDATE SET value = excluded.value
+              WHERE CAST(excluded.value AS INTEGER) > CAST(export_state.value AS INTEGER)`,
+        args: [key, String(next)],
+      });
+      console.log(JSON.stringify({ machine, ...stats, since, next }));
     } finally { index.close(); }
   } finally { release(); }
 }

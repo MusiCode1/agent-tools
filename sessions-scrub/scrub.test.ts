@@ -2,7 +2,7 @@ import { afterAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { inflateSync } from "node:zlib";
+import { deflateSync, inflateSync } from "node:zlib";
 import { dbTarget, openIndex } from "../agent-sessions-export/connection";
 import { INDEXED_ROLES, SessionsDb, type DbSession } from "../agent-sessions-export/db";
 import { messageId, sha } from "../agent-sessions-export/message-id";
@@ -64,10 +64,20 @@ describe("sessions-scrub on a local database", () => {
     // משחזרים את מה שמייצא ישן היה כותב: הטקסט הגולמי, ומזהה שנגזר ממנו
     const idx = openIndex(dbTarget(dbPath));
     const raw = rawMessages();
-    const positions = ["0", "1", "1+1", "2"];
+    const tool = raw[2];
+    await idx.execute({
+      sql: "INSERT INTO messages(id,content_hash,session_id,seq,role,text) VALUES(?,?,?,1,'tool',?)",
+      args: [messageId(session.machine, session.agent, "sess-1", "1+1", sha(tool.content)), sha(tool.content), "sess-1", tool.content],
+    });
+    await idx.execute({
+      sql: "UPDATE messages SET heavy=? WHERE role='assistant' AND seq=1",
+      args: [deflateSync(Buffer.from(JSON.stringify(raw[1].heavy)))],
+    });
+    const ordered = [raw[0], raw[1], raw[3], tool];
+    const positions = ["0", "1", "2", "1+1"];
     const rows = (await idx.execute("SELECT rowid, id, session_id, role, text FROM messages ORDER BY rowid")).rows;
     for (const [i, r] of rows.entries()) {
-      const text = raw[i].content ?? "";
+      const text = ordered[i].content;
       if (text === r.text) continue;
       const id = messageId(session.machine, session.agent, String(r.session_id), positions[i], sha(text));
       const fts = INDEXED_ROLES.has(String(r.role));
@@ -75,6 +85,8 @@ describe("sessions-scrub on a local database", () => {
       await idx.execute({ sql: "UPDATE messages SET text = ?, content_hash = ?, id = ? WHERE rowid = ?", args: [text, sha(text), id, r.rowid] });
       if (fts) await idx.execute({ sql: "INSERT INTO messages_fts(rowid, text) VALUES(?, ?)", args: [r.rowid, text] });
     }
+    await idx.execute("CREATE VIRTUAL TABLE messages_words_fts USING fts5(text, content='messages', content_rowid='rowid')");
+    await idx.execute("INSERT INTO messages_words_fts(rowid,text) SELECT rowid,text FROM messages WHERE role IN ('user','assistant')");
     idx.close();
     expect(await allBytes()).toContain(tokenValue);
     expect(await allBytes()).toContain("Sup3rSecretPw");
@@ -106,6 +118,8 @@ describe("sessions-scrub on a local database", () => {
     expect(bytes).not.toContain("Sup3rSecretPw");
     const db = openIndex(dbTarget(dbPath));
     await db.execute("INSERT INTO messages_fts(messages_fts) VALUES('integrity-check')");
+    await db.execute("INSERT INTO messages_words_fts(messages_words_fts) VALUES('integrity-check')");
+    expect((await db.execute("SELECT count(*) AS n FROM messages_words_fts WHERE messages_words_fts MATCH 'please'")).rows[0].n).toBe(1);
     const hit = await db.execute({ sql: "SELECT count(*) AS n FROM messages_fts WHERE messages_fts MATCH ?", args: [`"${tokenValue.slice(6, 20)}"`] });
     expect(Number(hit.rows[0].n)).toBe(0);
     const clean = await db.execute({ sql: "SELECT count(*) AS n FROM messages_fts WHERE messages_fts MATCH ?", args: ['"please run"'] });

@@ -98,7 +98,7 @@ class SessionsSyncTest(unittest.TestCase):
         imported = ss.import_stream(self.b, output, "beta")
         self.assertEqual(imported["source"]["max_updated_at"], ss.MARGIN_MS + 10)
         self.assertEqual(self.conn(self.b).execute(
-            "SELECT heavy FROM messages WHERE id = 'fresh'").fetchone(), (b"heavy",))
+            "SELECT heavy FROM messages WHERE id = 'fresh'").fetchone(), (None,))
 
     def test_interrupted_first_source_schema_is_left_to_bounded_writer(self):
         stage = self.d / ".local/state/agent-sessions/source-stage.sqlite3"

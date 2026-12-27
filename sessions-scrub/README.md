@@ -16,7 +16,7 @@ bun scrub.ts apply [--db PATH] --apply [--writers-stopped] [--optimize-fts] [--v
 ```
 
 - **בחירת המסד** זהה לייצוא: `--db`, ‏`SESSIONS_DB_URL`, ‏`AGENT_SESSIONS_DB`, או `db_path`
-  בקונפיג. בשרת, `heavy` נקרא מה־namespace הנפרד רק כש־`SESSIONS_DB_HEAVY_URL` מוגדר.
+  בקונפיג. בארכיוני שרת ישנים ניתן לקרוא `heavy` מה־namespace הנפרד באמצעות `SESSIONS_DB_HEAVY_URL`.
 - **הדוח** נכתב ל־`~/.local/state/sessions-scrub/` (הרשאות 600; משתנה `SESSIONS_SCRUB_STATE`
   לשינוי). אין בו ערכים, רק ספירות לפי כלל, שדה ומכונה, רשימת סשנים מושפעים,
   וטביעות (8 תווים מ־sha256) לטוקנים אקראיים. טביעה שמופיעה בכמה סשנים או מכונות
@@ -34,7 +34,7 @@ bun scrub.ts apply [--db PATH] --apply [--writers-stopped] [--optimize-fts] [--v
 2. אם מזהה חדש כבר קיים, כלומר ייצוא חוזר כבר הכניס את הגרסה הנקייה, השורה הישנה
    נמחקת.
 3. אחרת: מחיקה מ־FTS עם הטקסט הישן, עדכון `text`, ‏`content_hash`, ‏`id`, ‏`extra`
-   (ו־`heavy` במסד מקומי) ו־`updated_at`, והכנסה ל־FTS עם הטקסט החדש.
+   (ו־`heavy` במסד מקומי) ו־`updated_at`, והכנסה מחדש לאינדקסי ה־FTS שבהם ההודעה הופיעה.
 4. בשרת: שלב נפרד עובר על כל `message_heavy`, מנקה ומעביר למזהה החדש לפי יומן
    ההעברות (`journal-*.jsonl` בתיקיית המצב). אפשר להריץ שוב אחרי הפסקה.
 5. כותרת ו־`meta` של סשנים מנוקים במקום.

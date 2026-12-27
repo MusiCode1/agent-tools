@@ -42,7 +42,7 @@ const filterSources = {
   project: ["sessions"], cli: ["sessions"], role: ["sessions"],
   since: ["sessions", "comms"], channel: ["comms"], chat: ["comms"],
   sender: ["comms"], until: ["comms"], live: ["comms"],
-  include_tools: ["sessions"], all_matches: ["sessions"],
+  all_matches: ["sessions"],
   kind: ["knowledge"], space: ["knowledge"], entity: ["knowledge"],
   lifecycle: ["knowledge"], runbooks: ["knowledge"],
   document_media: ["knowledge"], document_since: ["knowledge"],
@@ -78,7 +78,6 @@ export interface SearchArgs {
   document_media: boolean;
   document_since: string | null;
   document_proof_prefix: string[];
-  include_tools: boolean;
   all_matches: boolean;
   max_output: number;
   channel: string | null;
@@ -116,7 +115,7 @@ type Option = { key: string; type: "flag" | "integer" | "text" | "append"; choic
 type Options = Record<string, Option>;
 
 const searchOptions: Options = {};
-for (const name of [...SOURCES, "runbooks", "original", "document-media", "include-tools", "all-matches",
+for (const name of [...SOURCES, "runbooks", "original", "document-media", "all-matches",
   "live", "no-word", "stem", "json", "compact", "status"]) {
   searchOptions["--" + name] = { key: name.replaceAll("-", "_"), type: "flag" };
 }
@@ -295,7 +294,7 @@ export function searchSources(args: SearchInput, fields: Field[], sources: reado
   return { used, excluded };
 }
 
-const filterFlags: Record<string, string> = { sender: "--from", include_tools: "--include-tools", all_matches: "--all-matches" };
+const filterFlags: Record<string, string> = { sender: "--from", all_matches: "--all-matches" };
 
 export function appliedFilters(args: SearchInput, used: Source[]): Partial<Record<Source, string[]>> {
   const ignored: Partial<Record<Source, string[]>> = {};
@@ -406,7 +405,7 @@ export function parseArgs(argv: string[], sources: readonly Source[] | null): Co
     command: "search", term: positional?.trim() ?? null, knowledge: false, sessions: false, comms: false, diary: false,
     src: null, intent: null, runbooks: false, kind: null, space: null, entity: null, lifecycle: null,
     original: false, document_media: false, document_since: null, document_proof_prefix: [],
-    include_tools: false, all_matches: false, max_output: 320000, channel: null, chat: null,
+    all_matches: false, max_output: 320000, channel: null, chat: null,
     sender: null, until: null, live: false, limit: 0, context: 12, project: null, cli: null, role: null,
     since: null, no_word: false, stem: false, json: false, compact: false, status: false, ...values,
   };

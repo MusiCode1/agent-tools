@@ -21,7 +21,7 @@
  * שחזור: ‏zcat dumps/*.sql.gz | sqlite3 new.db
  */
 import type { InValue } from "@libsql/client";
-import { dbTarget, openHeavy, openIndex, serverTargetKey } from "./connection";
+import { dbTarget, openLegacyHeavy, openIndex, serverTargetKey } from "./connection";
 import { MESSAGE_COLUMNS, SESSION_COLUMNS, isTextColumn, sqlBytes } from "./columns";
 import { WRITE_BATCH_BYTES } from "./write-batch";
 import { acquireWriterLock, SCHEMA, INDEXES } from "./db.ts";
@@ -129,9 +129,9 @@ function syncDirectory(path: string) {
 try {
   const db = openIndex(target);
   try {
-    const heavy = target.path === undefined ? openHeavy(target) : undefined;
+    const heavy = openLegacyHeavy(target);
     try {
-      if (!heavy && !DRY) await db.execute("CREATE TABLE IF NOT EXISTS export_state (key TEXT PRIMARY KEY, value TEXT)");
+      if (!statePath && !DRY) await db.execute("CREATE TABLE IF NOT EXISTS export_state (key TEXT PRIMARY KEY, value TEXT)");
       const prior = flag("since") ?? (statePath
         ? (existsSync(statePath) ? readFileSync(statePath, "utf8").trim() : -1)
         : (await db.execute({ sql: "SELECT value FROM export_state WHERE key = ?", args: [WM_KEY] })).rows[0]?.value ?? -1);
@@ -140,7 +140,7 @@ try {
       // Writers assign updated_at inside their index transaction. New commits
       // sort after this bound. A row enriched mid-dump belongs to a later delta.
       const upper = (await db.execute("SELECT MAX(updated_at) AS ceiling FROM messages")).rows[0].ceiling;
-      const messageColumns = heavy ? MESSAGE_COLUMNS.filter(c => c !== "heavy") : MESSAGE_COLUMNS;
+      const messageColumns = statePath ? MESSAGE_COLUMNS.filter(c => c !== "heavy") : MESSAGE_COLUMNS;
       const pageSize = 100;
       const sessIdsSeen = new Set<string>();
       const runStamp = new Date().toISOString().replace(/[:T.]/g, "-").slice(0, -1) + "-" + randomUUID().slice(0, 8);
@@ -254,7 +254,8 @@ try {
             const sid = row.session_id === null ? "" : Buffer.from(row.session_id as ArrayBuffer).toString("base64");
 
             const sessionLine = sessions.get(sid);
-            const messageLine = insert("messages", MESSAGE_COLUMNS, heavy ? { ...row, heavy: heavyById.get(id) ?? null } : row);
+            const messageLine = insert("messages", heavy ? MESSAGE_COLUMNS : messageColumns,
+              heavy ? { ...row, heavy: heavyById.get(id) ?? null } : row);
             const lineBytes = (line: string) => Buffer.byteLength(line) + 1;
             const addBytes = lineBytes(messageLine) + (sessionLine && !chunk.sessions.has(sid) ? lineBytes(sessionLine) : 0);
             if (chunk.messages && chunk.bytes + addBytes > MAX_MB * 1e6) saveChunk();

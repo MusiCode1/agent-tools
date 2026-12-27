@@ -71,6 +71,29 @@ test("an unreachable database hides nothing that is already known", async () => 
   expect(events.map((e) => e.event)).toEqual(["appeared", "appeared", "appeared", "appeared", "db-unreachable", "gone", "gone"]);
 });
 
+test("health counts dialogue without marker rows or Guardian review sessions", async () => {
+  const temp = mkdtempSync(join(home, "filtered-"));
+  const sid = "01a00000-0000-7000-8000-000000000001";
+  const review = "01a00000-0000-7000-8000-000000000002";
+  const codex = join(temp, ".codex");
+  const sessions = join(codex, "archived_sessions");
+  mkdirSync(sessions, { recursive: true });
+  const put = (id: string, records: unknown[]) => {
+    const path = join(sessions, `rollout-2026-01-01T00-00-00-${id}.jsonl`);
+    writeFileSync(path, records.map(record => JSON.stringify(record)).join("\n") + "\n");
+    utimesSync(path, (NOW - 5 * HOUR) / 1000, (NOW - 5 * HOUR) / 1000);
+  };
+  const item = (payload: unknown) => ({ type: "response_item", timestamp: "2026-01-01T00:00:00Z", payload });
+  const dialogue = item({ type: "message", role: "user", content: [{ type: "input_text", text: "Question" }] });
+  put(sid, [dialogue, item({ type: "function_call", name: "test", arguments: "{}" }),
+    item({ type: "message", role: "assistant", content: [{ type: "output_text", text: "[thinking: omitted]" }] })]);
+  put(review, [dialogue]);
+  writeFileSync(join(codex, "session_index.jsonl"), JSON.stringify({ id: review, thread_name: "Guardian review" }) + "\n");
+  const health = await check(temp, db({ [sid]: 1 }), NOW);
+  expect(health.problems).toEqual([]);
+  expect(health.sources.codex).toMatchObject({ inDb: 1, noTalk: 1 });
+});
+
 test("Cursor SDK stores are read with their agent id and workspace", () => {
   const [st] = findStores(home);
   expect(st!.kind).toBe("sdk");
