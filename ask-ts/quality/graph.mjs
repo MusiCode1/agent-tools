@@ -45,10 +45,10 @@ export function graph(files) {
     }
   }
   const forbidden = forbiddenEdges(edges);
-  // This leaf has a fixed data dependency. Helpers or live dependencies require a boundary review.
-  forbidden.push(...edges.filter(e => e.from === "engine/text.ts" && e.to !== "engine/html-entities.json"
-    && !forbidden.includes(e)));
-  if (forbidden.length || dynamic.includes("engine/text.ts")) {
+  // The text helpers have no runtime dependencies other than the entity table.
+  const allowed = new Map([["engine/text.ts", ["engine/html-entities.json"]], ["engine/session-text.ts", []]]);
+  forbidden.push(...edges.filter(e => allowed.has(e.from) && !allowed.get(e.from).includes(e.to) && !forbidden.includes(e)));
+  if (forbidden.length || dynamic.some(file => allowed.has(file))) {
     throw Error("Runtime boundary: " + JSON.stringify({forbidden, dynamic}));
   }
   return {edges, dynamic, runtime: files.filter(production)};

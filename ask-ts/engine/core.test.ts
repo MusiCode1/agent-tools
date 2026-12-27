@@ -116,3 +116,58 @@ test("search cancellation prevents new lookups and follow-up status reads", asyn
     expect(calls).toEqual(expected);
   }
 });
+
+test("session text keeps real requests and discards injected context before selecting a snippet", async () => {
+  const { conversationText } = await import("./session-text");
+  expect(conversationText("<system-reminder>internalonly</system-reminder>answer")).toBe("answer");
+  expect(conversationText("<rules>internalonly</rules>")).toBe("");
+  expect(conversationText("<rules>partial")).toBe("");
+  expect(conversationText("tail of context", true)).toBe("");
+  expect(conversationText("context<user_request>real</user_request>", true)).toBe("real");
+  expect(conversationText("<user_query>question</user_query>")).toBe("question");
+  expect(conversationText("plain")).toBe("plain");
+});
+
+test("session search rejects hidden matches in both the CLI and the server", async () => {
+  const { Database } = await import("bun:sqlite");
+  const { mkdtempSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { pathToFileURL } = await import("node:url");
+  const { searchSessions } = await import("./sessions-cli");
+  const { Sessions } = await import("../server/sessions");
+  const root = mkdtempSync(join(tmpdir(), "ask-session-test-"));
+  const path = join(root, "fixture.db");
+  const previous = process.env.SESSIONS_DB_URL;
+  try {
+    process.env.SESSIONS_DB_URL = pathToFileURL(path).href;
+    const db = new Database(path, { create: true });
+    try {
+      db.exec(`
+        create table sessions (session_id text, project text, cli text, title text, cwd text);
+        create table messages (session_id text, role text, ts integer, text text);
+        create virtual table messages_fts using fts5(text, content='messages', content_rowid='rowid', tokenize='trigram');
+        insert into sessions values ('example', 'project', 'cli', 'Title', '/fixture');
+        insert into messages values ('example', 'user', 1, '<system-reminder>internalonly</system-reminder>genuineanswer');
+        insert into messages values ('example', 'user', 2, '<user_info>internalonly</user_info><user_request>realquery</user_request>');
+        insert into messages_fts(messages_fts) values ('rebuild');
+      `);
+    } finally {
+      db.close();
+    }
+    const server = new Sessions();
+    for (const term of ["internalonly", "genuineanswer", "realquery"]) {
+      const expected = term === "internalonly" ? [] : [term];
+      const args = parseArgs([term, "--sessions"], null);
+      if (args.command !== "search") throw new Error("expected a search");
+      const cli = await searchSessions(args, 12);
+      expect(cli.error).toBeUndefined();
+      expect(cli.hits?.map(hit => hit.text)).toEqual(expected);
+      expect((await server.search(term, "", 10)).map(hit => hit.text)).toEqual(expected);
+    }
+  } finally {
+    if (previous === undefined) delete process.env.SESSIONS_DB_URL;
+    else process.env.SESSIONS_DB_URL = previous;
+    rmSync(root, { recursive: true, force: true });
+  }
+});

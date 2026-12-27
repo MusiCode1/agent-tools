@@ -77,7 +77,7 @@ do not trigger ASK checks.
   runtime edges and runs core contracts for engine or policy edits.
 - The push hook checks the outgoing revision of each affected branch or release tag.
   `npm run check` repeats the full lint, type, scope, graph and focused test checks.
-  The text leaf can import its entity table. Runtime code cannot import test or tool code.
+  The text helpers can import only the declared entity table. Runtime code cannot import test or tool code.
 - CI runs `npm run quality:ci` from a clean checkout before native verification.
   It also checks targeted mutations and uploads the evidence for 14 days.
 

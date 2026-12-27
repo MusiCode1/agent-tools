@@ -4,6 +4,8 @@ import { resolve } from "node:path";
 import { createInstrumenter } from "istanbul-lib-instrument";
 
 const mutations = [
+  { file: "server/sessions.ts", before: "const visible = readable(raw, Boolean(mixed));",
+    after: 'const visible = raw ?? "";', test: "engine/core.test.ts", title: "session search rejects hidden matches" },
   { file: "engine/engine.ts", before: "signal?.throwIfAborted();\n    let result: SourceResult;",
     after: "let result: SourceResult;", test: "engine/core.test.ts", title: "search cancellation prevents new lookups" },
   { file: "engine/text.ts", before: 'const GERSHAYIM = "״"', after: 'const GERSHAYIM = "X"',

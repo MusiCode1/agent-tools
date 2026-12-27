@@ -1,3 +1,4 @@
+import { conversationText, INJECTED, MIXED } from "./session-text";
 import { isAbsolute } from "node:path";
 import { die, CliExit, pythonRepr, type SearchArgs } from "./args";
 import { SessionsConnectionError, SessionsPermissionError, withConnection, type Row, type SqlParam } from "./sessions-db";
@@ -9,22 +10,8 @@ import { encodeJson } from "../server/json";
 const SCAN_STEPS = [40, 200, 800];
 const COUNT_CAP = 10000;
 const STATUS_SECONDS = 3600;
-const MIXED = ["# AGENTS.md instructions", "<t3_code_instructions>", "<user_info>", "<environment_context>",
-  "<system-reminder>", "<system_reminder>", "<INSTRUCTIONS>", "<agent_skills>", "<rules>", "<git_status>"];
-const INJECTED = ["<model_switch>", "<skills_instructions>", "<recommended_plugins>", "<permissions", "<collaboration_mode>",
-  "<local-command-", "<command-name>", "[tool_result", "[Tool:", "[reasoning:", "[thinking:", "Base directory for this skill",
-  "The following is the Codex agent", "<turn_aborted>", "[Previous conversation summary]",
-  "This session is being continued", "Context handoff"];
-const REQUEST = /<(user_query|user_request)>\s*(.*?)(?:<\/\1>|$)/s;
-const WRAPPER = /<(system-reminder|system_reminder|environment_context|t3_code_instructions|user_info|agent_skills|rules|git_status|INSTRUCTIONS)\b[^>]*>.*?<\/\1>/gs;
 const SEARCH_FIELDS = "m.session_id, m.role, s.project, s.cli, m.ts, s.title, s.cwd";
 const SEARCH_TABLES = "from messages_fts f join messages m on m.rowid=f.rowid join sessions s on s.session_id=m.session_id ";
-
-function conversationText(text: string): string {
-  const request = REQUEST.exec(text);
-  if (request) return request[2].trim();
-  return [...text.matchAll(WRAPPER)][0]?.index === 0 ? text.replace(WRAPPER, "").trim() : "";
-}
 
 export function shortSid(sid: string): string {
   const tail = sid.slice(sid.lastIndexOf("/") + 1);
@@ -107,7 +94,9 @@ export async function searchSessions(args: SearchArgs, ctx: number, signal?: Abo
             [string, string, string | null, string | null, number | null, string | null, string | null, number, string | null];
           let txt: string;
           if (isMixed) {
-            txt = conversationText(text ?? "");
+            const tail = text ?? "";
+            const completeWrapper = tail.startsWith("<") && MIXED.some(prefix => tail.startsWith(prefix));
+            txt = conversationText(tail, !completeWrapper);
             const matches = regs.map((re) => re.test(txt));
             if (!txt || regs.length && !(any ? matches.some(Boolean) : matches.every(Boolean))) continue;
             txt = window(txt, regs, ctx);

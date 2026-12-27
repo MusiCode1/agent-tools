@@ -395,6 +395,31 @@ class Contract(unittest.TestCase):
         self.assertEqual(len(reply["messages"][-1]["text"]), 30_000)
         self.assertEqual(server.api("session", id="absent")[0], 404)
 
+    def test_search_only_matches_the_visible_part_of_mixed_messages(self):
+        path = self.session_db()
+        self.add_session(path, "plain", [("user", 1, "ordinary phrase")])
+        self.add_session(path, "notice", [("user", 2, "<system-reminder>internalonly</system-reminder>")])
+        self.add_session(path, "answer", [("user", 3, "<system-reminder>" + "padding " * 90 +
+                                           "internalonly</system-reminder>actualanswer")])
+        self.add_session(path, "request", [("user", 4, "<t3_code_instructions>" + "padding " * 1200 +
+                                            "internalonly</t3_code_instructions><user_request>genuinequery</user_request>")])
+        self.add_session(path, "reminder", [("user", 5, "<rules>internalonly</rules>afterrules")])
+        self.add_session(path, "scoped", [("user", 6, "# AGENTS.md instructions\ninternalonly")])
+        server = self.start(extra_env={"SESSIONS_DB_URL": path.as_uri()})
+        server.pair()
+
+        def matches(term):
+            code, reply = server.api("search", src="sessions", q=term)
+            self.assertEqual(code, 200, reply)
+            return [(hit["id"], hit["text"]) for hit in reply["hits"]]
+
+        self.assertEqual(matches("internalonly"), [])
+        self.assertEqual(matches("internalonly actualanswer"), [])
+        for key, text in (("plain", "ordinary phrase"), ("answer", "actualanswer"),
+                          ("request", "genuinequery"), ("reminder", "afterrules")):
+            self.assertEqual(matches(text), [(key, text)])
+            self.assertEqual(server.api("session", id=key)[1]["messages"][0]["text"], text)
+
     def test_hrana_http_and_source_status(self):
         path = self.session_db()
         self.add_session(path, "fixture", [("user", 1, "network word")])
