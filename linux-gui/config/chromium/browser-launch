@@ -55,6 +55,12 @@ chrome_args=(
   "$url"
 )
 
+# Optional per-profile Chrome switches, one per line. Survives container recreation.
+if [[ -f "$profile_dir/linux-gui-flags" ]]; then
+  mapfile -t profile_flags < <(grep -E '^--' "$profile_dir/linux-gui-flags" || true)
+  chrome_args=("${profile_flags[@]}" "${chrome_args[@]}")
+fi
+
 if [[ -S "$XDG_RUNTIME_DIR/wayland-0" ]]; then
   export WAYLAND_DISPLAY=wayland-0
   chrome_args=("--ozone-platform=wayland" "${chrome_args[@]}")
