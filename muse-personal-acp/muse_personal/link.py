@@ -10,6 +10,8 @@ from pathlib import Path
 from musegadget import __version__, config, link_client, muse_api, server_hosts, service
 from musegadget.muse_turn import MuseTurn, Reply
 
+from . import wake
+
 
 class LinkError(Exception):
     """Sanitized for display over ACP."""
@@ -127,35 +129,82 @@ class Gadget:
         self.lock = lock
         self.refresh = refresh
 
-    async def ask(self, sid, text, image, stream):
-        if not sid:
-            raise LinkError("A side chat ID is required.")
+    @asynccontextmanager
+    async def _attempt(self, data, vm):
+        link = link_client.LinkSession(
+            noise_host=server_hosts.noise_host(data.get("noise_host")),
+            vm_id=muse_api.vm_session_id(vm),
+            vm_auth_token=vm["vm_auth_token"],
+            device=link_client.DeviceDescription(data["node_id"], "Muse Gadget", __version__, {}),
+            # Device callbacks carry no chat identity. All tools go through the ACP turn.
+            run_command=lambda *_: {"ok": False, "error": "Device commands disabled"},
+            owner_guard=lambda: config.pairing_is(self.owner),
+        )
+        stop = asyncio.Event()
+        worker = asyncio.create_task(link.run(stop))
+        try:
+            try:
+                await link.wait_registered(30)
+            except (ConnectionError, TimeoutError):
+                pass
+            else:
+                yield link
+                return
+        finally:
+            stop.set()
+            if not (await asyncio.wait({worker}, timeout=5))[0]:
+                worker.cancel()
+            (outcome,) = await asyncio.gather(worker, return_exceptions=True)
+        if outcome is not link_client.Outcome.UNREACHABLE:
+            raise LinkError("Could not register with Muse. The message was not sent.")
+        yield None
+
+    async def _wake(self, data, vm_id):
+        task = asyncio.create_task(asyncio.to_thread(wake.request, self.lock, self.owner, data, vm_id))
+        try:
+            status = await asyncio.shield(task)
+        except asyncio.CancelledError:
+            # Keep the pairing lock until the worker has persisted the server's cooldown.
+            await task
+            raise
+        if not config.pairing_is(self.owner):
+            raise LinkError("Muse pairing changed. The message was not sent.")
+        if status in (401, 403, 404):
+            return f"Muse declined device wake (HTTP {status})."
+        if status in (429, 503):
+            return "Muse wake is temporarily unavailable."
+        return "Waiting for Muse to become reachable."
+
+    @asynccontextmanager
+    async def connected(self, progress=None):
         async with exclusive(self.lock):
             data, vm = await lookup(self.owner, self.refresh)
-            link = link_client.LinkSession(
-                noise_host=server_hosts.noise_host(data.get("noise_host")),
-                vm_id=muse_api.vm_session_id(vm),
-                vm_auth_token=vm["vm_auth_token"],
-                device=link_client.DeviceDescription(data["node_id"], "Muse Gadget", __version__, {}),
-                # Device callbacks carry no chat identity. All tools go through the ACP turn.
-                run_command=lambda *_: {"ok": False, "error": "Device commands disabled"},
-                owner_guard=lambda: config.pairing_is(self.owner),
-            )
-            stop = asyncio.Event()
-            worker = asyncio.create_task(link.run(stop))
-            try:
-                try:
-                    await link.wait_registered(30)
-                except (ConnectionError, TimeoutError) as exc:
-                    raise LinkError(
-                        "Could not reach Muse. Open the Muse app on your phone, then try again. No message was sent."
-                    ) from exc
-                return await Exchange(link, sid, stream).ask(text, image)
-            finally:
-                stop.set()
-                if not (await asyncio.wait({worker}, timeout=5))[0]:
-                    worker.cancel()
-                await asyncio.gather(worker, return_exceptions=True)
+            async with self._attempt(data, vm) as link:
+                if link is not None:
+                    yield link
+                    return
+
+            vm_id = muse_api.vm_session_id(vm)
+            detail = await self._wake(data, vm_id)
+            if progress:
+                await progress(detail + " You can open Muse now. Reconnecting automatically.")
+            backoff = service.Backoff()
+            for _ in range(4):
+                await asyncio.sleep(backoff.next_delay())
+                data, vm = await lookup(self.owner, self.refresh)
+                if muse_api.vm_session_id(vm) != vm_id:
+                    raise LinkError("Muse environment changed. The message was not sent.")
+                async with self._attempt(data, vm) as link:
+                    if link is not None:
+                        yield link
+                        return
+            raise LinkError(f"{detail} Open Muse and try again. The message was not sent.")
+
+    async def ask(self, sid, text, image, stream, progress=None):
+        if not sid:
+            raise LinkError("A side chat ID is required.")
+        async with self.connected(progress) as link:
+            return await Exchange(link, sid, stream).ask(text, image)
 
 
 async def refresh_token():

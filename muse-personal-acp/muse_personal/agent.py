@@ -229,10 +229,20 @@ class MuseAgent:
                 last = part
                 await self.emit(sid, message("agent", reply_id, part))
 
+        async def progress(detail):
+            await self.emit(
+                sid,
+                s.AgentThoughtUpdate(
+                    session_update="agent_thought",
+                    message_id=str(uuid4()),
+                    content=[s.TextContentBlock(type="text", text=detail)],
+                ),
+            )
+
         for _ in range(16):
             ticket = uuid4().hex
             answer = await self.gadget.ask(
-                sid, text + tools.guide(ticket, session.servers), image, stream
+                sid, text + tools.guide(ticket, session.servers), image, stream, progress
             )
             if answer.partial:
                 raise LinkError("Muse returned an incomplete reply. Check the side chat.")

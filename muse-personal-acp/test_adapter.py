@@ -5,13 +5,14 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from acp.exceptions import RequestError
 from acp.experimental.v2 import schema as s
-from musegadget.link_client import HttpStreamError
+from musegadget.link_client import HttpStreamError, Outcome
+from musegadget.muse_api import WakeAnswer
 
-from muse_personal import tools
+from muse_personal import link, tools, wake
 from muse_personal.agent import MuseAgent
 from muse_personal.history import History
 from muse_personal.link import Answer, Exchange
@@ -23,7 +24,7 @@ class Stub:
         self.confirmed = True
         self.entered = asyncio.Event()
 
-    async def ask(self, sid, text, image, stream):
+    async def ask(self, sid, text, image, stream, progress):
         self.sent.append(sid)
         self.entered.set()
         if text.startswith("wait"):
@@ -205,3 +206,159 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         result = await Exchange(FakeLink(), "mine", observer).ask("test", None)
         self.assertEqual(result, Answer("final", True))
         self.assertEqual([x.args[0] for x in observer.await_args_list], ["part", "final"])
+
+
+class ReconnectTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.lock = Path(tmp.name) / "account.lock"
+        self.data = {"pairing_id": "owner", "node_id": "node", "access_token": "device-token"}
+        self.vm = {"vm_id": "vm", "vm_auth_token": "first"}
+        self.gadget = link.Gadget("owner", self.lock, AsyncMock())
+        self.enterContext(patch.object(link, "pairing", return_value=self.data))
+        self.owned = self.enterContext(patch.object(link.config, "pairing_is", return_value=True))
+        self.fetch = self.enterContext(
+            patch.object(link.muse_api, "fetch_vms_with_status", return_value=([self.vm], 200))
+        )
+        self.wake = self.enterContext(
+            patch.object(link.muse_api, "wake_vm", return_value=WakeAnswer(200))
+        )
+        self.connect = self.enterContext(patch.object(link.link_client, "LinkSession"))
+        self.sleep = self.enterContext(patch.object(link.asyncio, "sleep", new_callable=AsyncMock))
+        self.send = self.enterContext(patch.object(Exchange, "ask", return_value=Answer("ok", True)))
+
+    @staticmethod
+    def session(outcome=None):
+        session = AsyncMock()
+        if outcome:
+            session.run.return_value = outcome
+            session.wait_registered.side_effect = ConnectionError
+        else:
+
+            async def run(stop):
+                await stop.wait()
+                return Outcome.STOPPED
+
+            session.run.side_effect = run
+        return session
+
+    async def ask(self, progress=None):
+        return await self.gadget.ask("side", "hello", None, AsyncMock(), progress)
+
+    async def test_wakes_before_sending_once_with_fresh_vm_lease(self):
+        self.connect.side_effect = [
+            self.session(Outcome.UNREACHABLE),
+            self.session(Outcome.UNREACHABLE),
+            self.session(),
+        ]
+        self.fetch.side_effect = [([self.vm], 200)] * 2 + [([{**self.vm, "vm_auth_token": "new"}], 200)]
+        self.assertEqual(await self.ask(), Answer("ok", True))
+        self.wake.assert_called_once_with("device-token", "vm", link.muse_api.API_BASE)
+        self.assertEqual(self.connect.call_args.kwargs["vm_auth_token"], "new")
+        self.send.assert_awaited_once_with("hello", None)
+
+    async def test_refusal_survives_restart_but_does_not_block_reconnection(self):
+        self.wake.return_value = WakeAnswer(401)
+        self.connect.side_effect = [self.session(Outcome.UNREACHABLE) for _ in range(6)] + [
+            self.session()
+        ]
+        progress = AsyncMock()
+        with self.assertRaisesRegex(link.LinkError, "401.*not sent"):
+            await self.ask(progress)
+        self.assertIn("401", progress.await_args.args[0])
+        self.send.assert_not_awaited()
+        self.gadget.refresh.assert_not_awaited()
+        self.gadget = link.Gadget("owner", self.lock, AsyncMock())
+        await self.ask()
+        self.wake.assert_called_once()
+        self.send.assert_awaited_once()
+
+    async def test_does_not_wake_on_auth_failure_or_retry_after_delivery(self):
+        self.connect.side_effect = [self.session(Outcome.AUTH_REJECTED), self.session()]
+        with self.assertRaisesRegex(link.LinkError, "register"):
+            await self.ask()
+        self.send.side_effect = ConnectionError("lost reply")
+        with self.assertRaises(ConnectionError):
+            await self.ask()
+        self.wake.assert_not_called()
+        self.send.assert_awaited_once()
+        self.assertEqual(self.connect.call_count, 2)
+
+    async def test_cancel_during_backoff_stops_before_send(self):
+        self.connect.return_value = self.session(Outcome.UNREACHABLE)
+        self.sleep.side_effect = asyncio.CancelledError
+        with self.assertRaises(asyncio.CancelledError):
+            await self.ask()
+        self.connect.assert_called_once()
+        self.send.assert_not_awaited()
+
+    async def test_acp_reports_wait_without_inserting_it_into_the_reply(self):
+        self.connect.side_effect = [self.session(Outcome.UNREACHABLE), self.session()]
+        self.wake.return_value = WakeAnswer(403)
+        history = History(self.lock.parent / "history.sqlite")
+        self.addCleanup(history.close)
+        agent = MuseAgent(history, self.gadget)
+        self.addAsyncCleanup(agent.shutdown)
+        client = AsyncMock()
+        agent.on_connect(client)
+        sid = (await agent.new_session(str(self.lock.parent))).session_id
+        await agent.prompt(sid, [s.TextContentBlock(type="text", text="hello")])
+        await agent.session(sid).task
+        updates = [call.kwargs["update"] for call in client.session_update.await_args_list]
+        self.assertEqual(updates[-1].stop_reason, "end_turn")
+        self.assertIn(
+            "403", next(u for u in updates if u.session_update == "agent_thought").content[0].text
+        )
+        self.assertEqual(
+            [u.content[0].text for u in updates if u.session_update == "agent_message"], ["ok"]
+        )
+        self.send.assert_awaited_once()
+
+    async def test_changed_environment_stops_before_send(self):
+        self.connect.return_value = self.session(Outcome.UNREACHABLE)
+        self.fetch.side_effect = [([self.vm], 200), ([{**self.vm, "vm_id": "other"}], 200)]
+        with self.assertRaisesRegex(link.LinkError, "environment changed"):
+            await self.ask()
+        self.send.assert_not_awaited()
+        self.connect.assert_called_once()
+
+    async def test_pairing_replaced_before_wake(self):
+        self.owned.side_effect = [True, False, False]
+        self.connect.return_value = self.session(Outcome.UNREACHABLE)
+        with self.assertRaisesRegex(link.LinkError, "pairing changed"):
+            await self.ask()
+        self.wake.assert_not_called()
+        self.send.assert_not_awaited()
+
+    def test_wake_budget_is_shared_but_limits_are_per_vm(self):
+        clock = self.enterContext(patch.object(wake.time, "time", return_value=1000))
+        self.enterContext(patch.object(wake.random, "uniform", return_value=1))
+        self.wake.side_effect = [
+            WakeAnswer(429, 120),
+            WakeAnswer(200),
+            WakeAnswer(429),
+            WakeAnswer(429),
+        ]
+
+        def request(vm="vm"):
+            return wake.request(self.lock, "owner", self.data, vm)
+
+        self.assertEqual(request(), 429)
+        clock.return_value += 29
+        self.assertIsNone(request("other"))
+        clock.return_value += 1
+        self.assertEqual(request("other"), 200)
+        clock.return_value = 1119
+        self.assertEqual(request(), 429)
+        self.assertEqual(self.wake.call_count, 2)
+        clock.return_value = 1120
+        request()
+        clock.return_value += 59
+        request()
+        self.assertEqual(self.wake.call_count, 3)
+        clock.return_value += 1
+        request()
+        clock.return_value += 119
+        request()
+        self.assertEqual(self.wake.call_count, 4)
