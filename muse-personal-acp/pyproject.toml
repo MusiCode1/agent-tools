@@ -1,0 +1,22 @@
+[project]
+name = "muse-personal-acp"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = [
+  "agent-client-protocol==1.2.0",
+  "mcp>=1.30,<2",
+  "musegadget @ git+https://github.com/meta/muse-gadget-sdk.git@b09e6df2566593e463a9181512e1d3314ec480c9#subdirectory=linux",
+]
+
+[project.scripts]
+muse-personal-acp = "muse_personal.__main__:main"
+
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["muse_personal"]
+
+[tool.ruff]
+line-length = 104
