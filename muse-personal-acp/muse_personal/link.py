@@ -159,18 +159,23 @@ class Gadget:
             raise LinkError("Could not register with Muse. The message was not sent.")
         yield None
 
-    async def _wake(self, data, vm_id):
-        task = asyncio.create_task(asyncio.to_thread(wake.request, self.lock, self.owner, data, vm_id))
+    async def _wake_step(self, action, *args):
+        task = asyncio.create_task(asyncio.to_thread(action, self.lock, self.owner, *args))
         try:
-            status = await asyncio.shield(task)
+            result = await asyncio.shield(task)
         except asyncio.CancelledError:
             # Keep the pairing lock until the worker has persisted the server's cooldown.
             await task
             raise
         if not config.pairing_is(self.owner):
             raise LinkError("Muse pairing changed. The message was not sent.")
-        if status in (401, 403, 404):
-            return f"Muse declined device wake (HTTP {status})."
+        return result
+
+    async def _wake(self, data, vm_id):
+        status = await self._wake_step(wake.request, data, vm_id)
+        if status in wake.REFUSED:
+            detail = await self._wake_step(wake.browser, vm_id)
+            return detail or f"Muse declined device wake (HTTP {status})."
         if status in (429, 503):
             return "Muse wake is temporarily unavailable."
         return "Waiting for Muse to become reachable."
@@ -187,7 +192,7 @@ class Gadget:
             vm_id = muse_api.vm_session_id(vm)
             detail = await self._wake(data, vm_id)
             if progress:
-                await progress(detail + " You can open Muse now. Reconnecting automatically.")
+                await progress(detail + " Reconnecting automatically.")
             backoff = service.Backoff()
             for _ in range(4):
                 await asyncio.sleep(backoff.next_delay())

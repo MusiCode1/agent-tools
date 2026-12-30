@@ -1,5 +1,7 @@
 import asyncio
+import hashlib
 import json
+import os
 import re
 import sys
 import tempfile
@@ -210,6 +212,7 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
 
 class ReconnectTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        self.enterContext(patch.dict(os.environ, MUSE_ACP_WEB_WAKE_HELPER=""))
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.lock = Path(tmp.name) / "account.lock"
@@ -284,6 +287,62 @@ class ReconnectTests(unittest.IsolatedAsyncioTestCase):
         self.wake.assert_not_called()
         self.send.assert_awaited_once()
         self.assertEqual(self.connect.call_count, 2)
+
+    def browser(self, code=0):
+        self.enterContext(
+            patch.dict(
+                os.environ,
+                MUSE_ACP_WEB_WAKE_HELPER="/trusted/helper",
+                MUSE_ACP_WEB_WAKE_VM_SHA256=hashlib.sha256(b"vm").hexdigest(),
+                MUSEGADGET_SDK_TOKEN="private",
+            )
+        )
+        run = self.enterContext(patch.object(wake.subprocess, "run"))
+        run.return_value.returncode = code
+        return run
+
+    async def test_browser_only_after_refusal_for_pinned_vm_and_before_delivery(self):
+        run = self.browser()
+        self.wake.return_value = WakeAnswer(401)
+        self.connect.side_effect = [self.session(Outcome.UNREACHABLE), self.session()] * 2
+        progress = AsyncMock()
+        await self.ask(progress)
+        self.assertIn("accepted", progress.await_args.args[0])
+        self.send.assert_awaited_once()
+        await self.ask()
+        run.assert_called_once()
+        self.assertEqual(run.call_args.args, (["/trusted/helper"],))
+        self.assertEqual(run.call_args.kwargs["input"], b"vm")
+        self.assertNotIn("MUSEGADGET_SDK_TOKEN", run.call_args.kwargs["env"])
+        self.assertEqual(self.send.await_count, 2)
+
+    async def test_browser_never_substitutes_for_auth_or_server_backoff(self):
+        run = self.browser()
+        for answer in (WakeAnswer(200), WakeAnswer(429, 120), WakeAnswer(503, 60)):
+            self.wake.return_value = answer
+            self.connect.side_effect = [self.session(Outcome.UNREACHABLE), self.session()]
+            await self.ask()
+            self.lock.with_suffix(".wake.json").unlink()
+        self.wake.return_value = WakeAnswer(403)
+        self.vm["vm_id"] = "different"
+        self.connect.side_effect = [self.session(Outcome.UNREACHABLE), self.session()]
+        await self.ask()
+        run.assert_not_called()
+
+    async def test_browser_login_expiry_waits_for_real_link_and_throttles_across_restarts(self):
+        run = self.browser(10)
+        clock = self.enterContext(patch.object(wake.time, "time", return_value=1000))
+        self.wake.return_value = WakeAnswer(401)
+        self.connect.return_value = self.session(Outcome.UNREACHABLE)
+        with self.assertRaisesRegex(link.LinkError, "Sign in.*not sent"):
+            await self.ask()
+        self.send.assert_not_awaited()
+        clock.return_value += 60
+        self.gadget = link.Gadget("owner", self.lock, AsyncMock())
+        self.connect.side_effect = [self.session(Outcome.UNREACHABLE), self.session()]
+        await self.ask()
+        run.assert_called_once()
+        self.send.assert_awaited_once()
 
     async def test_cancel_during_backoff_stops_before_send(self):
         self.connect.return_value = self.session(Outcome.UNREACHABLE)
